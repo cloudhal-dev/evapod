@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, num::NonZeroU32, path::Path, path::PathBuf};
 
 use anyhow::Context;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     transport::{PeerKey, RelayUrl},
@@ -84,6 +84,9 @@ pub struct GatewayConfig {
     pub listen: SocketAddr,
     /// Where agents connect (UDP).
     pub quic_listen: SocketAddr,
+    /// Where browsers arrive that ask for `http://`, usually port 80. They are sent to HTTPS. Without
+    /// a value nobody listens there.
+    pub redirect_listen: Option<SocketAddr>,
     pub secret_key_file: PathBuf,
     /// Where `evapod status` asks. Without a value: next to the secret key, with the ending `.sock`.
     pub status_socket: Option<PathBuf>,
@@ -119,6 +122,9 @@ pub struct JoinConfig {
     pub state_dir: PathBuf,
     /// Where agents reach `quic_listen` from outside, for example `gateway.example.com:443`.
     pub addresses: Vec<String>,
+    /// Names for `evapod share` are made below this one. `share.example.com` needs a record for
+    /// `*.share.example.com` in the DNS.
+    pub share_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -194,9 +200,24 @@ pub struct EvapodConfig {
     /// quarter of the machine's memory, and at least 128 MB.
     pub waiting_bytes: Option<u64>,
     #[serde(default)]
+    pub bandwidth: BandwidthConfig,
+    #[serde(default)]
     pub transport: TransportSettings,
     #[serde(rename = "site")]
     pub sites: Vec<SiteConfig>,
+}
+
+/// How much of the agent's internet connection all visitors together may use, in megabits per second.
+/// Without a value there is no limit. It counts what visitors get and send; what the connection to
+/// the gateway needs for itself comes on top, a few percent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BandwidthConfig {
+    /// Pages and downloads. They take the upload side of the internet connection, which is the narrow
+    /// one in most homes.
+    pub to_visitors_mbit: Option<NonZeroU32>,
+    /// What visitors upload.
+    pub from_visitors_mbit: Option<NonZeroU32>,
 }
 
 /// From 1 to [`MAX_CONNECTIONS`].
@@ -312,6 +333,7 @@ mod tests {
             kind = "evapod"
             secret_key_file = "agent.key"
             gateway = {{ id = "{KEY}", addresses = ["gateway.example.com:443"] }}
+            bandwidth = {{ to_visitors_mbit = 20 }}
 
             [[connector.site]]
             hostname = "app.example.com"
@@ -325,6 +347,8 @@ mod tests {
         };
         assert_eq!(config.sites[0].rules[1].path, "/");
         assert_eq!(config.connections.get(), 4);
+        assert_eq!(config.bandwidth.to_visitors_mbit, NonZeroU32::new(20));
+        assert_eq!(config.bandwidth.from_visitors_mbit, None);
     }
 
     #[test]

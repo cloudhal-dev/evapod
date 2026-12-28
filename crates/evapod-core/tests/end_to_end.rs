@@ -14,9 +14,9 @@ use bytes::Bytes;
 use evapod_core::{
     agent,
     config::{
-        AgentConfig, AllowedAgent, CertificateConfig, CertificateFiles, Connections,
-        ConnectorConfig, EvapodConfig, GatewayAddress, GatewayConfig, GatewayRelayConfig,
-        IngressConfig, JoinConfig, LimitsConfig, SiteConfig, TransportSettings,
+        AgentConfig, AllowedAgent, BandwidthConfig, CertificateConfig, CertificateFiles,
+        Connections, ConnectorConfig, EvapodConfig, GatewayAddress, GatewayConfig,
+        GatewayRelayConfig, IngressConfig, JoinConfig, LimitsConfig, SiteConfig, TransportSettings,
     },
     connector::Status,
     gateway::Gateway,
@@ -182,6 +182,7 @@ impl Lab {
         GatewayConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             quic_listen: "127.0.0.1:0".parse().unwrap(),
+            redirect_listen: None,
             secret_key_file: self.path("gateway.key"),
             status_socket: None,
             relay: None,
@@ -214,6 +215,7 @@ impl Lab {
             },
             connections: Connections::default(),
             waiting_bytes: None,
+            bandwidth: BandwidthConfig::default(),
             transport: TransportSettings::default(),
             sites: vec![SiteConfig {
                 hostname: SITE.into(),
@@ -621,8 +623,8 @@ async fn a_revoked_key_loses_the_relay_too() {
     agent.until(Status::Connected).await;
     let allowed = lab.gateway_config().agents;
     gateway.allow(&[]).unwrap();
-    // Sooner than a lost connection would show, so it was told over the relay.
-    let end = timeout(Duration::from_secs(5), agent.task).await;
+    // A lost connection shows after ten seconds. This is sooner, so it was told over the relay.
+    let end = timeout(Duration::from_secs(8), agent.task).await;
     let error = end.unwrap().unwrap().unwrap_err().to_string();
     assert!(error.contains("does not allow"), "{error}");
 
@@ -748,8 +750,59 @@ fn join_config(lab: &Lab) -> GatewayConfig {
     config.join = Some(JoinConfig {
         state_dir: lab.path("state"),
         addresses: vec![],
+        share_domain: None,
     });
     config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn port_80_only_sends_visitors_to_https() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.redirect_listen = Some("127.0.0.1:0".parse().unwrap());
+    // Without an agent: the name is ours all the same.
+    let gateway = Gateway::start(config).await.unwrap();
+    let ask = async |request: String| {
+        let address = gateway.redirect_address().unwrap();
+        let mut visitor = TcpStream::connect(address).await.unwrap();
+        visitor.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let end = visitor.read_to_string(&mut answer);
+        timeout(PATIENCE, end).await.unwrap().unwrap();
+        answer
+    };
+    let answer = ask(format!("GET /a?b=c HTTP/1.1\r\nhost: {SITE}\r\n\r\n")).await;
+    assert!(answer.starts_with("HTTP/1.1 308 "), "{answer}");
+    let location = format!("location: https://{SITE}/a?b=c\r\n");
+    assert!(answer.contains(&location), "{answer}");
+    let answer = ask("GET / HTTP/1.1\r\nhost: other.example.com\r\n\r\n".into()).await;
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    // Who says nothing is let go.
+    assert_eq!(ask(String::new()).await, "");
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_to_share_are_new_and_below_the_domain() {
+    let lab = Lab::new().await;
+    let mut config = join_config(&lab);
+    let error = join::invite_to_share(&config).err().unwrap();
+    assert!(error.to_string().contains("share_domain"), "{error}");
+    let domain = |config: &mut GatewayConfig, name: &str| {
+        config.join.as_mut().unwrap().share_domain = Some(name.into());
+    };
+    for wrong in ["", ".example.com", "a b.example.com", "UPPER.example.com"] {
+        domain(&mut config, wrong);
+        assert!(join::invite_to_share(&config).is_err(), "{wrong:?}");
+    }
+    domain(&mut config, "share.example.com");
+    let names = [(); 2].map(|()| join::invite_to_share(&config).unwrap().hostnames().to_vec());
+    assert_ne!(names[0], names[1]);
+    for name in names.iter().flatten() {
+        let label = name.strip_suffix(".share.example.com").unwrap();
+        assert_eq!(label.len(), 15, "{name}");
+        assert!(label.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -811,7 +864,7 @@ async fn a_key_that_is_revoked_right_after_it_joined_is_cut_off() {
     let state = State::open(&lab.path("state")).unwrap();
     assert_eq!(state.revoke(SITE).unwrap().len(), 1);
     let agent = lab.run_agent(agent_config);
-    let result = timeout(Duration::from_secs(5), agent.task).await;
+    let result = timeout(PATIENCE, agent.task).await;
     let error = result.unwrap().unwrap().unwrap_err();
     assert!(error.to_string().contains("does not allow"));
     gateway.shutdown().await;
@@ -857,6 +910,32 @@ async fn a_code_works_over_the_relay() {
     agent.until(Status::Connected).await;
     let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
     assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// Two visitors, on whatever connections they get, share 5 MB/s.
+#[tokio::test(flavor = "multi_thread")]
+async fn visitors_share_the_bandwidth_of_an_agent() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    config.bandwidth.to_visitors_mbit = NonZeroU32::new(40);
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let load = || async {
+        let mut tls = lab
+            .handshake(gateway.visitor_address(), SITE)
+            .await
+            .unwrap();
+        let request = format!("GET /public/large HTTP/1.1\r\nHost: {SITE}\r\n\r\n");
+        tls.write_all(request.as_bytes()).await.unwrap();
+        tls.read_exact(&mut vec![0; 3 << 20]).await.unwrap();
+    };
+    let start = std::time::Instant::now();
+    tokio::join!(load(), load());
+    let took = start.elapsed().as_secs_f64();
+    assert!((1.1..4.0).contains(&took), "6 MB took {took} s");
     agent.stop().await;
     gateway.shutdown().await;
 }

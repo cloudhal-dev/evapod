@@ -33,8 +33,9 @@ step 4 of the roadmap.
 **On the server**, a file `gateway.toml`:
 
 ```toml
-listen = "0.0.0.0:443"        # visitors, TCP
-quic_listen = "0.0.0.0:443"   # agents, UDP
+listen = "0.0.0.0:443"           # visitors, TCP
+quic_listen = "0.0.0.0:443"      # agents, UDP
+redirect_listen = "0.0.0.0:80"   # sends http:// to https://
 secret_key_file = "gateway.key"
 
 [join]
@@ -75,8 +76,43 @@ record points to the gateway:
 evapod status my-agent/agent.toml
 ```
 
+Visitors can use all of your internet connection, unless you set a limit. In `my-agent/agent.toml`, in
+megabits per second:
+
+```toml
+[connector.bandwidth]
+to_visitors_mbit = 20      # pages and downloads: your upload
+from_visitors_mbit = 50    # what visitors upload: your download
+```
+
 `evapod gateway agents gateway.toml` shows who may serve what, and
 `evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
+
+## Showing a page for an hour
+
+To show somebody what runs on your machine, without setting up a site. The gateway needs a domain for such
+addresses, and a wildcard record in the DNS (`*.share.example.com`) that points to it:
+
+```toml
+[join]
+share_domain = "share.example.com"
+```
+
+The owner of the gateway makes a code, once for each person who shares:
+
+```bash
+evapod gateway invite gateway.toml --share
+```
+
+With it you get an address. The next time, `evapod share 3000` is enough, and the address is the same:
+
+```bash
+evapod share 3000 --code <code>
+```
+
+It is shown until you press Ctrl-C. **The address is random, but it is not a secret:** every certificate is
+published together with the name in it, so strangers can find it. Share nothing that they must not see. Some
+development servers refuse a name they do not know; there it has to be added to their settings.
 
 ## What the gateway can see
 
@@ -93,6 +129,11 @@ and certificates, which prove who somebody is, are [not post-quantum yet](docs/r
 
 This is about the `evapod` connector only. With `cloudflare`, visitors' TLS ends at Cloudflare, which can read
 and change everything that passes.
+
+## Help on the command line
+
+`evapod help` shows all commands, and every one of them has its own `--help`. `evapod completions zsh` prints a
+script with which your shell completes them; bash, fish and others work too.
 
 ## Build and test
 

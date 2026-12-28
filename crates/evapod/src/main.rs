@@ -1,10 +1,13 @@
 //! The `evapod` command.
 
+mod share;
 mod status;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use evapod_core::{
     config::{self, AgentConfig, GatewayConfig},
     connector::{Connector, Status},
@@ -18,63 +21,169 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "\
-evapod: a tunnel with your own gateway (early development, not for use)
+/// A tunnel with your own gateway (early development, not for use).
+#[derive(Parser)]
+#[command(
+    name = "evapod",
+    version,
+    propagate_version = true,
+    max_term_width = 100
+)]
+#[command(after_help = "EVAPOD_LOG sets the log level, for example EVAPOD_LOG=debug.")]
+struct Arguments {
+    #[command(subcommand)]
+    command: Command,
+}
 
-On the server:
-  evapod gateway <config>                     forward visitors to the agents that serve their host
-                                              names; SIGHUP makes it read its list of agents again
-  evapod gateway invite <config> <host>...    print a code with which one agent can join; it works
-                                              once and for ten minutes
-  evapod gateway agents <config>              show who may serve what
-  evapod gateway revoke <config> <host|key>   take the rights of an agent that joined
+#[derive(Subcommand)]
+enum Command {
+    /// On the server: forward visitors to the agents that serve their host names
+    ///
+    /// SIGHUP makes it read the agents in its configuration again.
+    Gateway(GatewayArguments),
+    /// On your machine: set up an agent in a new folder
+    Join {
+        /// What `evapod gateway invite` printed
+        code: String,
+        /// Your web server, for example http://127.0.0.1:3000
+        origin: String,
+        /// The new folder for the key, the configuration and the certificates
+        folder: PathBuf,
+    },
+    /// On your machine: serve the sites in the configuration
+    Run { config: PathBuf },
+    /// On your machine: show a local port to others until you press Ctrl-C
+    ///
+    /// The address stays the same the next time. It is random but NOT a secret: every certificate is
+    /// published, with the name in it. Whoever finds the address can see what you share.
+    Share {
+        /// A port on this machine, or a web server such as http://127.0.0.1:3000
+        what: String,
+        /// Needed the first time only: what `evapod gateway invite --share` printed
+        #[arg(long)]
+        code: Option<String>,
+        /// Where the address and its certificate are kept [default: .evapod/share in your home]
+        #[arg(long)]
+        folder: Option<PathBuf>,
+    },
+    /// On both: show how the running gateway or agent is doing
+    ///
+    /// Ends with an error when nothing answers or the agent is not connected.
+    Status {
+        /// For programs
+        #[arg(long)]
+        json: bool,
+        config: PathBuf,
+    },
+    /// On both: create a secret key and print its public key
+    Keygen { file: PathBuf },
+    /// Print a script with which your shell completes evapod's commands
+    Completions { shell: Shell },
+}
 
-On your machine:
-  evapod join <code> <origin> <folder>        set up an agent in a new folder; the origin is your web
-                                              server, for example http://127.0.0.1:3000
-  evapod run <config>                         serve the sites in the configuration
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct GatewayArguments {
+    #[command(subcommand)]
+    command: Option<GatewayCommand>,
+    /// Run the gateway with this configuration
+    #[arg(required = true)]
+    config: Option<PathBuf>,
+}
 
-On both:
-  evapod status [--json] <config>             show how the running gateway or agent is doing; ends
-                                              with an error when the agent is not connected
-  evapod keygen <file>                        create a secret key and print its public key
-
-EVAPOD_LOG sets the log level, for example EVAPOD_LOG=debug.";
+#[derive(Subcommand)]
+enum GatewayCommand {
+    /// Print a code with which one agent can join
+    ///
+    /// The code works once and for ten minutes.
+    Invite {
+        config: PathBuf,
+        /// What the agent may serve
+        #[arg(required_unless_present = "share")]
+        hostnames: Vec<String>,
+        /// For `evapod share`: make a random name below the share_domain in the configuration
+        #[arg(long, conflicts_with = "hostnames")]
+        share: bool,
+    },
+    /// Show who may serve what
+    Agents { config: PathBuf },
+    /// Take the rights of an agent that joined
+    Revoke {
+        config: PathBuf,
+        /// A host name or the key of an agent
+        name_or_key: String,
+    },
+}
 
 fn main() -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_env("EVAPOD_LOG")
-        .unwrap_or_else(|_| EnvFilter::new("warn,evapod=info,evapod_core=info,cloudflared=info"));
+    let Arguments { command } = Arguments::parse();
+    let usual = match command {
+        // It says itself how it is doing.
+        Command::Share { .. } => "error",
+        _ => "warn,evapod=info,evapod_core=info,cloudflared=info",
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(
+            EnvFilter::try_from_env("EVAPOD_LOG").unwrap_or_else(|_| EnvFilter::new(usual)),
+        )
         .with_writer(std::io::stderr)
         .init();
 
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    // File names may be anything, all else must be text.
-    let words: Vec<_> = arguments.iter().map(|word| word.to_str()).collect();
-    let file = |index: usize| PathBuf::from(&arguments[index]);
-    match words.as_slice() {
-        [Some("keygen"), _] => println!("{}", keys::create(&file(1))?),
-        [Some("gateway"), Some("invite"), _, hostnames @ ..] => {
-            let hostnames = hostnames.iter().map(|name| name.map(Into::into));
-            let hostnames = hostnames.collect::<Option<_>>().context(USAGE)?;
-            println!("{}", join::invite(&config::load(&file(2))?, hostnames)?);
+    match command {
+        Command::Gateway(GatewayArguments { command, config }) => match (command, config) {
+            (Some(command), _) => change_gateway(command)?,
+            (None, Some(config)) => runtime()?.block_on(gateway(&config))?,
+            (None, None) => unreachable!("clap asks for one of them"),
+        },
+        Command::Join {
+            code,
+            origin,
+            folder,
+        } => runtime()?.block_on(join(&code, &origin, &folder))?,
+        Command::Run { config } => {
+            runtime()?.block_on(run(config::load(&config)?, std::future::pending()))?;
+        }
+        Command::Share { what, code, folder } => {
+            runtime()?.block_on(share::share(&what, code.as_deref(), folder))?;
+        }
+        Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
+        Command::Keygen { file } => println!("{}", keys::create(&file)?),
+        Command::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Arguments::command(),
+                "evapod",
+                &mut std::io::stdout(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn change_gateway(command: GatewayCommand) -> anyhow::Result<()> {
+    match command {
+        GatewayCommand::Invite {
+            config,
+            hostnames,
+            share,
+        } => {
+            let config = config::load(&config)?;
+            let code = match share {
+                true => join::invite_to_share(&config)?,
+                false => join::invite(&config, hostnames)?,
+            };
+            println!("{code}");
+            eprintln!("For {}.", code.hostnames().join(", "));
             eprintln!("The code works once and for ten minutes. Until then it is a secret.");
+            if share {
+                eprintln!("Use it with: evapod share <port> --code <code>");
+            }
         }
-        [Some("gateway"), Some("agents"), _] => agents(&config::load(&file(2))?)?,
-        [Some("gateway"), Some("revoke"), _, Some(name_or_key)] => {
-            revoke(&config::load(&file(2))?, name_or_key)?;
-        }
-        [Some("gateway"), _] => runtime()?.block_on(gateway(&file(1)))?,
-        [Some("join"), Some(code), Some(origin), _] => {
-            runtime()?.block_on(join(code, origin, &file(3)))?;
-        }
-        [Some("status"), _] => runtime()?.block_on(status::show(&file(1), false))?,
-        [Some("status"), Some("--json"), _] => {
-            runtime()?.block_on(status::show(&file(2), true))?;
-        }
-        [Some("run"), _] => runtime()?.block_on(run(&file(1)))?,
-        _ => bail!("{USAGE}"),
+        GatewayCommand::Agents { config } => agents(&config::load(&config)?)?,
+        GatewayCommand::Revoke {
+            config,
+            name_or_key,
+        } => revoke(&config::load(&config)?, &name_or_key)?,
     }
     Ok(())
 }
@@ -174,8 +283,8 @@ async fn reload_on_signal(file: &Path, gateway: &Gateway) -> anyhow::Result<()> 
     std::future::pending().await
 }
 
-async fn run(file: &Path) -> anyhow::Result<()> {
-    let config: AgentConfig = config::load(file)?;
+/// Runs the connector until a signal comes. `meanwhile` goes on next to it.
+async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow::Result<()> {
     let (status, mut changes) = watch::channel(Status::Connecting);
     let stop = CancellationToken::new();
     let connector = Connector::from(config.connector).run(status, stop.clone());
@@ -188,6 +297,7 @@ async fn run(file: &Path) -> anyhow::Result<()> {
     tokio::select! {
         result = &mut connector => return result,
         result = stop_signal() => result?,
+        () = async { meanwhile.await; std::future::pending().await } => {}
     }
     stop.cancel();
     connector.await

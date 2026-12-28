@@ -10,6 +10,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    certs::CertificateState,
+    config::BandwidthConfig,
     connector::Status,
     transport::{Connection, POST_QUANTUM, PeerKey},
 };
@@ -48,6 +50,7 @@ pub struct AgentReport {
     pub links: Vec<Link>,
     pub sites: Vec<SiteReport>,
     pub visitors: VisitorCounts,
+    pub bandwidth: BandwidthConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ pub struct SiteReport {
     pub hostname: String,
     /// The gateway sends its visitors here.
     pub served: bool,
-    pub certificate: String,
+    pub certificate: CertificateState,
 }
 
 /// Visitor connections of one agent. Those that never finished their TLS handshake are in `now` only.

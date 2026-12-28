@@ -26,6 +26,7 @@ use crate::{
     config::{AllowedAgent, GatewayConfig, LimitsConfig},
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
+    redirect,
     splice::{CHUNK, splice},
     state::{State, now},
     status::{self, GatewayReport, Report, ServingAgent},
@@ -69,6 +70,10 @@ impl AllowList {
 
     pub fn knows(&self, key: &PeerKey) -> bool {
         self.0.contains_key(key)
+    }
+
+    fn names(&self, hostname: &str) -> bool {
+        self.0.values().any(|names| names.contains(hostname))
     }
 
     /// Sorts what an agent asks for into what it may serve and what it may not.
@@ -142,7 +147,16 @@ struct Shared {
     relay: Option<RelayServer>,
     limits: LimitsConfig,
     visitors: Arc<ConnectionCap>,
+    rate: ArrivalRate,
     waiting_room: Arc<WaitingRoom>,
+}
+
+/// Where a visitor came in.
+#[derive(Clone, Copy)]
+enum Door {
+    Https,
+    /// Port 80, where nobody gets further than a redirect.
+    Http,
 }
 
 impl Shared {
@@ -219,6 +233,7 @@ fn allow_list(
 pub struct Gateway {
     endpoint: Endpoint,
     visitor_address: SocketAddr,
+    redirect_address: Option<SocketAddr>,
     shared: Arc<Shared>,
     stop: CancellationToken,
     tasks: JoinSet<()>,
@@ -259,6 +274,15 @@ impl Gateway {
             .await
             .with_context(|| format!("cannot listen on {} (TCP)", config.listen))?;
         let visitor_address = listener.local_addr()?;
+        let redirect = match config.redirect_listen {
+            Some(address) => Some(
+                TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("cannot listen on {address} for the redirect"))?,
+            ),
+            None => None,
+        };
+        let redirect_address = redirect.as_ref().map(TcpListener::local_addr).transpose()?;
 
         let endpoint_relay = config.relay.as_ref().map(|relay| Relay {
             url: &relay.url,
@@ -286,12 +310,25 @@ impl Gateway {
                 config.limits.max_visitors,
                 config.limits.max_visitors_per_address,
             ),
+            rate: ArrivalRate::new(
+                config.limits.new_visitors_per_second,
+                config.limits.new_visitors_burst,
+            ),
             limits: config.limits,
             waiting_room,
         });
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
-        tasks.spawn(accept_visitors(listener, shared.clone(), stop.clone()));
+        for (listener, door) in [(Some(listener), Door::Https), (redirect, Door::Http)] {
+            if let Some(listener) = listener {
+                tasks.spawn(accept_visitors(
+                    listener,
+                    door,
+                    shared.clone(),
+                    stop.clone(),
+                ));
+            }
+        }
         tasks.spawn(accept_agents(endpoint.clone(), shared.clone()));
         tasks.spawn(watch_state(shared.clone()));
         let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
@@ -303,6 +340,7 @@ impl Gateway {
         Ok(Self {
             endpoint,
             visitor_address,
+            redirect_address,
             shared,
             stop,
             tasks,
@@ -315,6 +353,10 @@ impl Gateway {
 
     pub fn visitor_address(&self) -> SocketAddr {
         self.visitor_address
+    }
+
+    pub fn redirect_address(&self) -> Option<SocketAddr> {
+        self.redirect_address
     }
 
     pub fn quic_addresses(&self) -> Vec<SocketAddr> {
@@ -401,11 +443,12 @@ async fn watch_state(shared: Arc<Shared>) {
     }
 }
 
-async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: CancellationToken) {
-    let rate = ArrivalRate::new(
-        shared.limits.new_visitors_per_second,
-        shared.limits.new_visitors_burst,
-    );
+async fn accept_visitors(
+    listener: TcpListener,
+    door: Door,
+    shared: Arc<Shared>,
+    stop: CancellationToken,
+) {
     let mut visitors = JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -414,12 +457,12 @@ async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: Cance
             () = stop.cancelled() => return,
         };
         match accepted {
-            Ok((_, address)) if !rate.admit(address.ip(), Instant::now()) => {
+            Ok((_, address)) if !shared.rate.admit(address.ip(), Instant::now()) => {
                 debug!(%address, "refused a visitor: too many new connections");
             }
             Ok((stream, address)) => match shared.visitors.enter(address.ip()) {
                 Some(place) => {
-                    visitors.spawn(serve_visitor(stream, address, shared.clone(), place));
+                    visitors.spawn(serve_visitor(stream, address, door, shared.clone(), place));
                 }
                 None => debug!(%address, "refused a visitor: too many connections"),
             },
@@ -432,8 +475,26 @@ async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: Cance
     }
 }
 
-async fn serve_visitor(stream: TcpStream, address: SocketAddr, shared: Arc<Shared>, _place: Place) {
-    if let Err(error) = forward_visitor(stream, address, &shared).await {
+async fn serve_visitor(
+    stream: TcpStream,
+    address: SocketAddr,
+    door: Door,
+    shared: Arc<Shared>,
+    _place: Place,
+) {
+    let served = match door {
+        Door::Https => forward_visitor(stream, address, &shared).await,
+        Door::Http => {
+            let within = Duration::from_millis(shared.limits.hello_timeout_ms);
+            // A name counts as ours also while its agent is away.
+            redirect::answer(stream, within, |host| {
+                let agents = shared.agents.read().expect("no panic while held");
+                agents.allowed.names(host)
+            })
+            .await
+        }
+    };
+    if let Err(error) = served {
         debug!(%address, error = format!("{error:#}"), "a visitor connection ended early");
     }
 }
