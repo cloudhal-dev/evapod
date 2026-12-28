@@ -40,6 +40,9 @@ impl Ingress {
 
     /// The origin for a request path, or `None` for a 404.
     pub fn origin(&self, path: &str) -> Option<&Authority> {
+        if climbs(path) {
+            return None;
+        }
         self.rules
             .iter()
             .find(|rule| matches_prefix(&rule.prefix, path))
@@ -53,6 +56,23 @@ fn matches_prefix(prefix: &str, path: &str) -> bool {
         Some(rest) => prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/'),
         None => false,
     }
+}
+
+/// True for a path with a `.` or `..` segment, however it is written. The rules look at the path as
+/// it was sent, but an origin may resolve it: `/public/../private` would pass a rule for `/public`.
+/// Browsers resolve such paths before they send them, so nobody else needs one.
+fn climbs(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let path = path
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .replace('\\', "/");
+    path.split('/').any(|segment| {
+        // Some origins cut off what follows a semicolon.
+        let name = segment.split(';').next().unwrap_or_default();
+        name == "." || name == ".."
+    })
 }
 
 fn parse_origin(origin: &str) -> anyhow::Result<Authority> {
@@ -129,6 +149,36 @@ mod tests {
         assert!(ingress.origin("/public/a").is_some());
         for path in ["/", "/public", "/private", "*", ""] {
             assert!(ingress.origin(path).is_none(), "{path:?}");
+        }
+    }
+
+    /// The origin may resolve these itself, and then it answers with a page no rule names.
+    #[test]
+    fn a_path_that_climbs_out_of_its_rule_has_no_origin() {
+        let ingress = ingress(&[("/public", "http://127.0.0.1:1")]).unwrap();
+        for path in [
+            "/public/../private",
+            "/public/..",
+            "/public/./../private",
+            "/public/%2e%2e/private",
+            "/public/.%2E/private",
+            "/public/..%2fprivate",
+            "/public/x%2F..%2F..%2Fprivate",
+            "/public/..%5Cprivate",
+            "/public/..\\private",
+            "/public/..;/private",
+        ] {
+            assert!(ingress.origin(path).is_none(), "{path:?}");
+        }
+        for path in [
+            "/public/a..b",
+            "/public/...",
+            "/public/.well-known/x",
+            "/public/a%2Fb",
+            "/public/50%",
+            "/public/%zz",
+        ] {
+            assert!(ingress.origin(path).is_some(), "{path:?}");
         }
     }
 

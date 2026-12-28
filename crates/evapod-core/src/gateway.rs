@@ -4,7 +4,10 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -68,11 +71,12 @@ impl AllowList {
     }
 
     /// Sorts what an agent asks for into what it may serve and what it may not.
-    pub fn check(&self, key: &EndpointId, request: Register) -> Registered {
+    pub fn check(&self, key: &EndpointId, hostnames: Vec<String>) -> Registered {
         let allowed = self.0.get(key);
-        let (accepted, refused) = request
-            .hostnames
+        let mut seen = HashSet::new();
+        let (accepted, refused) = hostnames
             .into_iter()
+            .filter(|name| seen.insert(name.clone()))
             .partition(|name| allowed.is_some_and(|names| names.contains(name)));
         Registered { accepted, refused }
     }
@@ -134,10 +138,19 @@ impl Relay {
     }
 }
 
+/// One connection of an agent, with the run of the agent it belongs to.
+#[derive(Clone)]
+struct Served {
+    run: u64,
+    connection: Connection,
+}
+
 struct Shared {
     allowed: AllowList,
-    /// The newest connection of a host name is last and is tried first.
-    agents: RwLock<HashMap<String, Vec<Connection>>>,
+    /// The newest connection of a host name is last.
+    agents: RwLock<HashMap<String, Vec<Served>>>,
+    /// Counts visitors, so the connections of one run take turns.
+    turn: AtomicUsize,
     relay: Option<Relay>,
     limits: LimitsConfig,
 }
@@ -185,6 +198,7 @@ impl Gateway {
         let shared = Arc::new(Shared {
             allowed,
             agents: RwLock::default(),
+            turn: AtomicUsize::new(0),
             relay,
             limits: config.limits,
         });
@@ -220,13 +234,21 @@ impl Gateway {
         agents.keys().cloned().collect()
     }
 
+    /// How many connections serve this host name now.
+    pub fn connections(&self, hostname: &str) -> usize {
+        let agents = self.shared.agents.read().expect("no panic while held");
+        agents.get(hostname).map_or(0, Vec::len)
+    }
+
     /// Tells every agent that the gateway goes away, so they reconnect at once instead of waiting
     /// for a timeout.
     pub async fn shutdown(mut self) {
         self.stop.cancel();
         let agents = std::mem::take(&mut *self.shared.agents.write().expect("no panic while held"));
-        for connection in agents.into_values().flatten() {
-            connection.close(close::SHUTDOWN.into(), b"the gateway is stopping");
+        for served in agents.into_values().flatten() {
+            served
+                .connection
+                .close(close::SHUTDOWN.into(), b"the gateway is stopping");
         }
         self.endpoint.close().await;
         if let Some(relay) = &self.shared.relay {
@@ -295,6 +317,7 @@ async fn forward_visitor(
         let agents = shared.agents.read().expect("no panic while held");
         agents.get(&hello.server_name).cloned()
     };
+    let turn = shared.turn.fetch_add(1, Ordering::Relaxed);
     let Some(candidates) = candidates else {
         refuse(stream, hello::ALERT_UNRECOGNIZED_NAME).await;
         anyhow::bail!("no agent serves {:?}", hello.server_name);
@@ -304,9 +327,9 @@ async fn forward_visitor(
         server_name: hello.server_name,
     }
     .encode();
-    for agent in candidates.iter().rev() {
+    for agent in order(candidates, |served| served.run, turn) {
         let opened = timeout(OPEN_STREAM, async {
-            let (mut send, recv) = agent.open_bi().await?;
+            let (mut send, recv) = agent.connection.open_bi().await?;
             send.write_all(&header).await?;
             anyhow::Ok((send, recv))
         });
@@ -317,6 +340,20 @@ async fn forward_visitor(
     }
     refuse(stream, hello::ALERT_INTERNAL_ERROR).await;
     anyhow::bail!("no agent took the connection")
+}
+
+/// The order in which to try the connections of a host name, given oldest first. Those of the
+/// newest run take turns at being first. Older runs come last: an agent that was killed looks alive
+/// until its idle timeout.
+fn order<T>(mut candidates: Vec<T>, run: impl Fn(&T) -> u64, turn: usize) -> Vec<T> {
+    let Some(newest) = candidates.last().map(&run) else {
+        return candidates;
+    };
+    candidates.reverse();
+    candidates.sort_by_key(|candidate| run(candidate) != newest);
+    let same = candidates.iter().filter(|c| run(c) == newest).count();
+    candidates[..same].rotate_left(turn % same);
+    candidates
 }
 
 /// Tells a visitor why there is no answer. The ClientHello is still unread, and closing a socket
@@ -353,11 +390,10 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
         };
         let shared = shared.clone();
         agents.spawn(async move {
-            match timeout(AGENT_HANDSHAKE, admit_agent(incoming, &shared)).await {
-                Ok(Ok((connection, hostnames))) => {
+            match timeout(AGENT_HANDSHAKE, admit_agent(incoming, shared)).await {
+                Ok(Ok((connection, _registration))) => {
                     drop(permit);
                     let reason = connection.closed().await;
-                    remove_agent(&shared, &connection, &hostnames);
                     info!(agent = %connection.remote_id().fmt_short(), %reason, "an agent left");
                 }
                 Ok(Err(error)) => warn!(error = format!("{error:#}"), "refused an agent"),
@@ -369,8 +405,8 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
 
 async fn admit_agent(
     incoming: Incoming,
-    shared: &Shared,
-) -> anyhow::Result<(Connection, Vec<String>)> {
+    shared: Arc<Shared>,
+) -> anyhow::Result<(Connection, Registration)> {
     let connection = incoming.accept()?.await?;
     let key = connection.remote_id();
     if !shared.allowed.knows(&key) {
@@ -378,31 +414,51 @@ async fn admit_agent(
         anyhow::bail!("the key {key} is not on the allow-list");
     }
     let (mut send, mut recv) = connection.accept_bi().await?;
-    let answer = shared
-        .allowed
-        .check(&key, wire::read_message(&mut recv).await?);
-    add_agent(shared, &connection, &answer.accepted);
+    let request: Register = wire::read_message(&mut recv).await?;
+    let answer = shared.allowed.check(&key, request.hostnames);
+    // Before the answer, so an agent that hears it is already reachable.
+    let registration = Registration::new(shared, &connection, request.run, &answer.accepted);
     wire::write_message(&mut send, &answer).await?;
     send.finish()?;
     info!(agent = %key.fmt_short(), accepted = ?answer.accepted, refused = ?answer.refused, "an agent registered");
-    Ok((connection, answer.accepted))
+    Ok((connection, registration))
 }
 
-fn add_agent(shared: &Shared, connection: &Connection, hostnames: &[String]) {
-    let mut agents = shared.agents.write().expect("no panic while held");
-    for hostname in hostnames {
-        let connections = agents.entry(hostname.clone()).or_default();
-        connections.push(connection.clone());
+/// The host names one connection serves. Dropping it takes them back, however the connection or its
+/// registration ended.
+struct Registration {
+    shared: Arc<Shared>,
+    connection: usize,
+    hostnames: Vec<String>,
+}
+
+impl Registration {
+    fn new(shared: Arc<Shared>, connection: &Connection, run: u64, hostnames: &[String]) -> Self {
+        let mut agents = shared.agents.write().expect("no panic while held");
+        for hostname in hostnames {
+            agents.entry(hostname.clone()).or_default().push(Served {
+                run,
+                connection: connection.clone(),
+            });
+        }
+        drop(agents);
+        Self {
+            shared,
+            connection: connection.stable_id(),
+            hostnames: hostnames.to_vec(),
+        }
     }
 }
 
-fn remove_agent(shared: &Shared, connection: &Connection, hostnames: &[String]) {
-    let mut agents = shared.agents.write().expect("no panic while held");
-    for hostname in hostnames {
-        if let Some(connections) = agents.get_mut(hostname) {
-            connections.retain(|other| other.stable_id() != connection.stable_id());
-            if connections.is_empty() {
-                agents.remove(hostname);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut agents = self.shared.agents.write().expect("no panic while held");
+        for hostname in &self.hostnames {
+            if let Some(served) = agents.get_mut(hostname) {
+                served.retain(|other| other.connection.stable_id() != self.connection);
+                if served.is_empty() {
+                    agents.remove(hostname);
+                }
             }
         }
     }
@@ -423,10 +479,31 @@ mod tests {
         AllowList::new(&agents)
     }
 
-    fn ask(names: &[&str]) -> Register {
-        Register {
-            hostnames: names.iter().map(|name| name.to_string()).collect(),
-        }
+    fn ask(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn connections_of_the_newest_run_take_turns() {
+        // Run 1 was killed and came back as run 2 with three connections.
+        let all = vec![(1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')];
+        let tried = |turn| -> String {
+            let order = order(all.clone(), |(run, _)| *run, turn);
+            order.into_iter().map(|(_, name)| name).collect()
+        };
+        assert_eq!(tried(0), "edcba");
+        assert_eq!(tried(1), "dceba");
+        assert_eq!(tried(2), "cedba");
+        assert_eq!(tried(3), "edcba");
+        assert!(order(Vec::<(u64, char)>::new(), |(run, _)| *run, 1).is_empty());
+    }
+
+    #[test]
+    fn a_name_asked_for_twice_counts_once() {
+        let key = SecretKey::generate().public();
+        let list = list(&[(key, &["a.example"])]).unwrap();
+        let answer = list.check(&key, ask(&["a.example", "a.example"]));
+        assert_eq!(answer.accepted, ["a.example"]);
     }
 
     #[test]

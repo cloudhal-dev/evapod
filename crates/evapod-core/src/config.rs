@@ -1,6 +1,6 @@
 //! The two configuration files. Unknown fields are errors, so a typo never passes silently.
 
-use std::{net::SocketAddr, path::Path, path::PathBuf};
+use std::{net::SocketAddr, num::NonZeroU8, path::Path, path::PathBuf};
 
 use anyhow::Context;
 use iroh::{EndpointId, RelayUrl};
@@ -137,6 +137,10 @@ pub enum ConnectorConfig {
 pub struct EvapodConfig {
     pub secret_key_file: PathBuf,
     pub gateway: GatewayAddress,
+    /// How many connections to keep to the gateway. A lost packet slows down only the visitors of
+    /// the connection it was lost on.
+    #[serde(default = "one")]
+    pub connections: NonZeroU8,
     #[serde(default)]
     pub transport: TransportSettings,
     #[serde(rename = "site")]
@@ -191,6 +195,10 @@ pub struct IngressConfig {
     pub path: String,
     /// `http://host:port`
     pub origin: String,
+}
+
+fn one() -> NonZeroU8 {
+    NonZeroU8::MIN
 }
 
 fn root() -> String {

@@ -10,7 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The application protocol. A change to anything in this file needs a new one.
-pub const ALPN: &[u8] = b"evapod/0";
+pub const ALPN: &[u8] = b"evapod/1";
 
 /// Codes sent when a connection is closed.
 pub mod close {
@@ -33,6 +33,9 @@ const MAX_NAME: usize = 253;
 #[serde(deny_unknown_fields)]
 pub struct Register {
     pub hostnames: Vec<String>,
+    /// Differs for every start of an agent. The gateway shares visitors between the connections of
+    /// one run, and prefers the newest run to one that may already be dead.
+    pub run: u64,
 }
 
 /// The gateway's answer.

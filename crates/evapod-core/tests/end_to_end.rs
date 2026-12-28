@@ -4,6 +4,7 @@ use std::{
     convert::Infallible,
     fs,
     net::SocketAddr,
+    num::NonZeroU8,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -19,7 +20,7 @@ use evapod_core::{
     },
     connector::Status,
     gateway::Gateway,
-    keys, transport,
+    keys, transport, wire,
 };
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
@@ -173,6 +174,7 @@ impl Lab {
                 relay_url: None,
                 relay_ca_file: None,
             },
+            connections: NonZeroU8::MIN,
             transport: TransportSettings::default(),
             sites: vec![SiteConfig {
                 hostname: SITE.into(),
@@ -320,6 +322,68 @@ async fn an_agent_does_not_get_a_name_of_somebody_else() {
     agent.until(Status::Waiting).await;
     assert!(gateway.served().is_empty());
     agent.stop().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_several_connections_serves_on_all_of_them() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    config.connections = NonZeroU8::new(3).unwrap();
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    timeout(PATIENCE, async {
+        while gateway.connections(SITE) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Two full rounds.
+    for _ in 0..6 {
+        let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+        assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+    }
+    agent.stop().await;
+    timeout(PATIENCE, async {
+        while gateway.connections(SITE) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_that_fails_halfway_leaves_nothing_behind() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let key = keys::load(&lab.path("agent.key")).unwrap();
+    let endpoint = transport::builder(key, None, &TransportSettings::default())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let address = gateway
+        .quic_addresses()
+        .into_iter()
+        .fold(iroh::EndpointAddr::new(lab.gateway_id), |address, ip| {
+            address.with_ip_addr(ip)
+        });
+    let connection = endpoint.connect(address, wire::ALPN).await.unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    // It asks and refuses to hear the answer, so the gateway fails after it has added the name.
+    recv.stop(0u32.into()).unwrap();
+    let request = serde_json::json!({ "hostnames": [SITE], "run": 1 });
+    wire::write_message(&mut send, &request).await.unwrap();
+    // The gateway lets go of the connection only when nothing holds it any more.
+    timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("the gateway still holds the connection");
+    assert!(gateway.served().is_empty());
+    endpoint.close().await;
     gateway.shutdown().await;
 }
 

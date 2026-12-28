@@ -1,10 +1,14 @@
 //! The private side. It dials out to the gateway, keeps that connection and serves the visitors
 //! that arrive on it.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, ensure};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::try_join_all};
 use iroh::{
     Endpoint, EndpointAddr, TransportAddr,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
@@ -57,10 +61,13 @@ pub async fn run(
         gateway: config.gateway,
         sites: Arc::new(sites),
         proxy: Proxy::default(),
+        // It only has to differ from the run before.
+        run: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
         status,
     };
+    let connections = (0..config.connections.get()).map(|number| agent.keep_connected(number));
     let result = tokio::select! {
-        result = agent.keep_connected() => result,
+        result = try_join_all(connections) => result.map(|_| ()),
         () = stop.cancelled() => Ok(()),
     };
     // Sends the close, so the gateway stops choosing this agent at once.
@@ -73,18 +80,25 @@ struct Agent {
     gateway: GatewayAddress,
     sites: Arc<HashMap<String, Arc<Site>>>,
     proxy: Proxy,
+    run: u64,
     status: watch::Sender<Status>,
 }
 
 impl Agent {
-    async fn keep_connected(&self) -> anyhow::Result<()> {
+    /// Keeps one of the connections. The first one speaks for all in the status.
+    async fn keep_connected(&self, number: u8) -> anyhow::Result<()> {
+        let report = |status| {
+            if number == 0 {
+                self.status.send_replace(status);
+            }
+        };
         let mut retry = FIRST_RETRY;
         loop {
-            self.status.send_replace(Status::Connecting);
+            report(Status::Connecting);
             match timeout(CONNECT, self.connect()).await {
                 Ok(Ok(connection)) => {
                     retry = FIRST_RETRY;
-                    self.status.send_replace(Status::Connected);
+                    report(Status::Connected);
                     let reason = self.serve(&connection).await;
                     warn!(%reason, "lost the gateway");
                     stop_if_refused(&reason)?;
@@ -97,7 +111,7 @@ impl Agent {
                 }
                 Err(_) => warn!("cannot reach the gateway in time"),
             }
-            self.status.send_replace(Status::Waiting);
+            report(Status::Waiting);
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(LONGEST_RETRY);
         }
@@ -120,7 +134,11 @@ impl Agent {
         let connection = self.endpoint.connect(address, wire::ALPN).await?;
         let (mut send, mut recv) = connection.open_bi().await?;
         let hostnames = self.sites.keys().cloned().collect();
-        wire::write_message(&mut send, &Register { hostnames }).await?;
+        let request = Register {
+            hostnames,
+            run: self.run,
+        };
+        wire::write_message(&mut send, &request).await?;
         let answer: Registered = match wire::read_message(&mut recv).await {
             Ok(answer) => answer,
             // The reason for a refusal is on the connection, not on the stream.
