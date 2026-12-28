@@ -10,7 +10,8 @@ start is an issue, not a large pull request.
 
 ## Checks
 
-These run for every pull request on Linux and macOS, and all of them must pass:
+These run for every pull request on Linux and macOS, and all of them must pass. Only when GitHub has no Mac
+for a job, it is enough that somebody ran the tests on one:
 
 ```bash
 cargo fmt --all --check
