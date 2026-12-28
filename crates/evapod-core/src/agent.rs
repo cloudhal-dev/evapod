@@ -301,6 +301,7 @@ async fn serve_visitor(
         .get(&header.server_name)
         .with_context(|| format!("no site {:?} here", header.server_name))?;
     let visitor = Visitor::new(header.address.ip(), room);
-    let io = tokio::io::join(Reader::new(visitor.clone(), recv), send);
+    let reader = Reader::new(visitor.clone(), recv, send.stopped());
+    let io = tokio::io::join(reader, send);
     proxy.serve(io, visitor, site.clone()).await
 }

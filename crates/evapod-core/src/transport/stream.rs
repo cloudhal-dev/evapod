@@ -50,6 +50,20 @@ impl SendStream {
         self.0.finish().map_err(ended)
     }
 
+    /// Returns when the peer reads no further or the connection is gone. After a normal end it never
+    /// returns.
+    ///
+    /// There is something like it for the other direction, but it must not be used next to reading:
+    /// when it is dropped and the next read finds the end, the connection keeps its waker for good.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let stopped = self.0.stopped();
+        async move {
+            if let Ok(None) = stopped.await {
+                std::future::pending().await
+            }
+        }
+    }
+
     /// Cuts the direction, so the peer does not take the end for a normal one. `code` is one of
     /// [`crate::wire::reset`].
     pub fn reset(&mut self, code: u32) {
@@ -63,14 +77,6 @@ impl RecvStream {
     pub async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, ReadError> {
         let read = self.0.read_chunk(max).await;
         read.map_err(|error| ReadError(error.to_string()))
-    }
-
-    /// Returns when the peer has cut the stream or the connection is gone. Unlike reading, it notices
-    /// that while data still waits here. After a normal end it never returns.
-    pub async fn cut(&mut self) {
-        if let Ok(None) = self.0.received_reset().await {
-            std::future::pending().await
-        }
     }
 
     /// Tells the peer to send no more and drops what waits here.

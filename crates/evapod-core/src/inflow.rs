@@ -129,9 +129,16 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(visitor: Arc<Visitor>, mut recv: RecvStream) -> Self {
+    /// `gone` returns when the visitor has left. The gateway then cuts both directions, and the other
+    /// one shows it also while data waits in this one.
+    pub fn new(
+        visitor: Arc<Visitor>,
+        mut recv: RecvStream,
+        gone: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let (sender, chunks) = mpsc::channel(1);
         tokio::spawn(async move {
+            let mut gone = pin!(gone);
             loop {
                 let read = tokio::select! {
                     read = recv.read_chunk(CHUNK) => read,
@@ -149,7 +156,7 @@ impl Reader {
                         }
                     }
                     // The one who should take the data may itself be stuck, and would not notice.
-                    () = recv.cut(), if !last => return visitor.left.cancel(),
+                    () = &mut gone, if !last => return visitor.left.cancel(),
                 }
             }
         });

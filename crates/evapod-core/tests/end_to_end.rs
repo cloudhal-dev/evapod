@@ -139,8 +139,24 @@ async fn origin() -> SocketAddr {
     address
 }
 
+/// A panic in a task of the gateway or the agent ends only that task, and no test would notice.
+fn no_panic_goes_unseen() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            print(panic);
+            let in_a_test = |place: &std::panic::Location| place.file().contains("end_to_end");
+            if !panic.location().is_some_and(in_a_test) {
+                std::process::abort();
+            }
+        }));
+    });
+}
+
 impl Lab {
     async fn new() -> Self {
+        no_panic_goes_unseen();
         let dir = tempfile::tempdir().unwrap();
         write_certificates(dir.path(), &[SITE, "localhost"]);
         Self {
@@ -306,6 +322,24 @@ async fn a_visitor_reaches_the_origin_and_only_what_the_rules_name() {
         "{error}"
     );
 
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// The end of a visitor's stream comes together with its last bytes then. With an earlier version the
+/// agent's connection kept something of about every second one, for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn visitors_that_say_goodbye_leave_nothing_behind() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    for _ in 0..100 {
+        let tls = lab.handshake(gateway.visitor_address(), SITE).await;
+        let mut tls = tls.unwrap();
+        tls.shutdown().await.unwrap();
+        let _ = tls.read(&mut [0; 16]).await;
+    }
     agent.stop().await;
     gateway.shutdown().await;
 }
@@ -668,8 +702,9 @@ async fn both_sides_tell_how_they_are_doing() {
     assert_eq!((g.agents[0].key, g.agents[0].runs), (lab.agent_id, 1));
     for link in a.links.iter().chain(&g.agents[0].links) {
         assert!(link.post_quantum, "{link:?}");
+        // Not always over loopback: the two can also find each other's address in the local network.
         assert!(
-            link.way.as_ref().unwrap().starts_with("direct, 127.0.0.1:"),
+            link.way.as_ref().unwrap().starts_with("direct, "),
             "{link:?}"
         );
     }
