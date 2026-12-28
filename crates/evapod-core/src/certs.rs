@@ -1,6 +1,9 @@
 //! TLS server certificates, from files or by ACME.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Context;
 use futures_util::StreamExt;
@@ -10,7 +13,9 @@ use rustls::{
     server::{Accepted, ResolvesServerCert},
 };
 use tokio::task::AbortHandle;
-use tokio_rustls_acme::{AcmeConfig as AcmeClient, acme::ACME_TLS_ALPN_NAME, caches::DirCache};
+use tokio_rustls_acme::{
+    AcmeConfig as AcmeClient, EventOk, acme::ACME_TLS_ALPN_NAME, caches::DirCache,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -50,6 +55,7 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
 pub struct SiteCertificate {
     visitors: Arc<ServerConfig>,
     acme: Option<Acme>,
+    state: Arc<Mutex<String>>,
 }
 
 #[derive(Debug)]
@@ -72,6 +78,7 @@ impl SiteCertificate {
             CertificateConfig::Files(files) => Ok(Self {
                 visitors: from_files(files, HTTP_ALPN)?,
                 acme: None,
+                state: Arc::new(Mutex::new("from files".into())),
             }),
             CertificateConfig::Acme(config) => Self::order(hostname, config),
         }
@@ -95,11 +102,25 @@ impl SiteCertificate {
             .state();
         let resolver = state.resolver();
         let hostname = hostname.to_owned();
+        let shown = Arc::new(Mutex::new("ordered, not there yet".to_owned()));
+        let show = shown.clone();
         let task = tokio::spawn(async move {
+            let show = |text: String| *show.lock().expect("no panic while held") = text;
             while let Some(event) = state.next().await {
                 match event {
-                    Ok(event) => info!(hostname, ?event, "certificate"),
-                    Err(error) => warn!(hostname, ?error, "certificate"),
+                    Ok(event) => {
+                        info!(hostname, ?event, "certificate");
+                        if matches!(
+                            event,
+                            EventOk::DeployedCachedCert | EventOk::DeployedNewCert
+                        ) {
+                            show("there, and renewed by itself".into());
+                        }
+                    }
+                    Err(error) => {
+                        warn!(hostname, ?error, "certificate");
+                        show(format!("a problem: {error}"));
+                    }
                 }
             }
         });
@@ -109,7 +130,13 @@ impl SiteCertificate {
                 challenge: with_resolver(resolver, &[ACME_TLS_ALPN_NAME]),
                 task: task.abort_handle(),
             }),
+            state: shown,
         })
+    }
+
+    /// In words, for `evapod status`.
+    pub fn state(&self) -> String {
+        self.state.lock().expect("no panic while held").clone()
     }
 
     /// Picks the settings for one connection. The second value is true when the connection is a

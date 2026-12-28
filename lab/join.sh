@@ -1,5 +1,5 @@
 #!/bin/bash
-# The commands a person types to set up a site, on loopback: invite, join, run, agents, revoke.
+# The commands a person types to set up a site, on loopback: invite, join, run, status, agents, revoke.
 # It asks no certificate authority: the certificate in the written file is replaced by one of ours.
 source "$(dirname "$0")/common.sh"
 setup; start_origin
@@ -32,6 +32,14 @@ own="certificate = { from = \"files\", cert_file = \"$RUN/certs/$SITE.pem\", key
 sed "s|^certificate = .*|$own|" "$RUN/my-agent/agent.toml" > "$RUN/agent.toml"
 start_agent
 expect "a visitor" 200 "$(visit)"
+evapod status "$RUN/agent.toml"; expect "the agent's status" 0 $?
+evapod status "$RUN/gateway.toml"; expect "the gateway's status" 0 $?
+kill -9 $AGENT_PID; wait $AGENT_PID 2>/dev/null
+evapod status "$RUN/agent.toml"; expect "the status of a killed agent" 1 $?
+start_agent
+for _ in $(seq 50); do evapod status "$RUN/agent.toml" >/dev/null 2>&1 && break; sleep 0.1; done
+expect "every connection is post-quantum" "4 0" \
+  "$(evapod status --json "$RUN/agent.toml" | awk '/"post_quantum": true/ { yes++ } /"post_quantum": false/ { no++ } END { print yes+0, no+0 }')"
 evapod gateway revoke "$RUN/gateway.toml" $SITE; expect "revoke" 0 $?
 start=$(now_ms); wait $AGENT_PID; expect "the agent ends" 1 $?
 echo "the agent ended $(($(now_ms) - start)) ms after the command"

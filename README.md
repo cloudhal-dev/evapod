@@ -68,6 +68,13 @@ evapod join <code> http://127.0.0.1:3000 my-agent
 evapod run my-agent/agent.toml
 ```
 
+Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
+record points to the gateway:
+
+```bash
+evapod status my-agent/agent.toml
+```
+
 `evapod gateway agents gateway.toml` shows who may serve what, and
 `evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
 
@@ -79,6 +86,10 @@ evapod run my-agent/agent.toml
 > Whoever takes control of the gateway or of the DNS could obtain a certificate of their own and answer in
 > your place. A CAA record that names your ACME account prevents that at every authority that honours
 > `accounturi`.
+
+The connection between agent and gateway always uses a post-quantum key exchange (X25519MLKEM768), and so does
+every visitor whose browser can. What somebody records today stays unreadable for a later quantum computer. Keys
+and certificates, which prove who somebody is, are [not post-quantum yet](docs/rfcs/0001-evapod.md#13-post-quantum-cryptography).
 
 This is about the `evapod` connector only. With `cloudflare`, visitors' TLS ends at Cloudflare, which can read
 and change everything that passes.

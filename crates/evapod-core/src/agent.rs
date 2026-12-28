@@ -20,6 +20,8 @@ use crate::{
     keys,
     limits::{self, WaitingRoom},
     proxy::{Proxy, Site},
+    state::now,
+    status::{self, AgentReport, Health, Report, SiteReport},
     transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream},
     wire::{self, Register, Registered, VisitorHeader, close},
 };
@@ -65,13 +67,19 @@ pub async fn run(
         proxy: Proxy::default(),
         // A later start has a higher number, as far as the clock is right.
         run: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
-        connected: Mutex::new(0),
+        state: Mutex::new(State {
+            links: Vec::new(),
+            since: now(),
+            problem: None,
+        }),
         status,
     };
+    let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
     let connections = (0..config.connections.get()).map(|_| agent.keep_connected());
     let result = tokio::select! {
         result = try_join_all(connections) => result.map(|_| ()),
         () = stop.cancelled() => Ok(()),
+        () = status::serve(socket, || Report::Agent(agent.tell())) => unreachable!("it never ends"),
     };
     // Sends the close, so the gateway stops choosing this agent at once.
     endpoint.close().await;
@@ -85,55 +93,115 @@ struct Agent {
     proxy: Proxy,
     waiting_room: Arc<WaitingRoom>,
     run: u64,
-    /// How many connections there are now.
-    connected: Mutex<usize>,
+    state: Mutex<State>,
     status: watch::Sender<Status>,
 }
 
+struct State {
+    /// The connections there are now, with the host names that the gateway accepted on each.
+    links: Vec<(Connection, Vec<String>)>,
+    /// When the first of them came or the last one went.
+    since: u64,
+    problem: Option<String>,
+}
+
 impl Agent {
-    /// Says how one connection is doing. As long as another one is up, the agent is connected.
-    fn report(&self, status: Status, change: isize) {
-        let mut connected = self.connected.lock().expect("no panic while held");
-        *connected = connected.saturating_add_signed(change);
-        self.status.send_replace(match *connected {
-            0 => status,
-            _ => Status::Connected,
+    /// Changes the state and says how one connection is doing. As long as another one is up, the agent
+    /// is connected.
+    fn report(&self, status: Status, change: impl FnOnce(&mut State)) {
+        let mut state = self.state.lock().expect("no panic while held");
+        let was_connected = !state.links.is_empty();
+        change(&mut state);
+        let is_connected = !state.links.is_empty();
+        if was_connected != is_connected {
+            state.since = now();
+        }
+        self.status.send_replace(match is_connected {
+            true => Status::Connected,
+            false => status,
         });
+    }
+
+    /// For `evapod status`.
+    fn tell(&self) -> AgentReport {
+        let state = self.state.lock().expect("no panic while held");
+        let served = |hostname| {
+            state
+                .links
+                .iter()
+                .any(|(_, names)| names.contains(hostname))
+        };
+        let mut sites: Vec<_> = self
+            .sites
+            .values()
+            .map(|site| SiteReport {
+                hostname: site.hostname.clone(),
+                served: served(&site.hostname),
+                certificate: site.certificate.state(),
+            })
+            .collect();
+        sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+        AgentReport {
+            health: Health {
+                state: *self.status.borrow(),
+                since: state.since,
+                problem: state.problem.clone(),
+            },
+            gateway: self.gateway.id,
+            links: state.links.iter().map(|(link, _)| link.into()).collect(),
+            sites,
+            visitors: self.proxy.visitors(),
+        }
     }
 
     /// Keeps one of the connections.
     async fn keep_connected(&self) -> anyhow::Result<()> {
         let mut retry = FIRST_RETRY;
         loop {
-            self.report(Status::Connecting, 0);
-            match timeout(CONNECT, self.connect()).await {
-                Ok(Ok(connection)) => {
+            self.report(Status::Connecting, |_| {});
+            let problem = match timeout(CONNECT, self.connect()).await {
+                Ok(Ok((connection, accepted))) => {
                     retry = FIRST_RETRY;
-                    self.report(Status::Connected, 1);
+                    self.report(Status::Connected, |state| {
+                        state.links.push((connection.clone(), accepted));
+                        state.problem = None;
+                    });
                     let reason = self.serve(&connection).await;
-                    self.report(Status::Waiting, -1);
-                    if is_closed_with(&reason, close::PUSHED_ASIDE) {
-                        error!("another agent with this key is running, and it is newer");
+                    self.report(Status::Waiting, |state| {
+                        state.links.retain(|(link, _)| link.id() != connection.id());
+                    });
+                    let problem = if is_closed_with(&reason, close::PUSHED_ASIDE) {
+                        let problem = "another agent with this key is running, and it is newer";
+                        error!("{problem}");
+                        problem.into()
                     } else {
                         warn!(%reason, "lost a connection to the gateway");
-                    }
+                        format!("lost a connection to the gateway: {reason}")
+                    };
                     stop_if_refused(&reason)?;
+                    problem
                 }
                 Ok(Err(error)) => {
                     if let Some(reason) = error.downcast_ref::<Closed>() {
                         stop_if_refused(reason)?;
                     }
-                    warn!(error = format!("{error:#}"), "cannot reach the gateway");
+                    let error = format!("{error:#}");
+                    warn!(error, "cannot reach the gateway");
+                    format!("cannot reach the gateway: {error}")
                 }
-                Err(_) => warn!("cannot reach the gateway in time"),
-            }
-            self.report(Status::Waiting, 0);
+                Err(_) => {
+                    warn!("cannot reach the gateway in time");
+                    "cannot reach the gateway in time".into()
+                }
+            };
+            self.report(Status::Waiting, |state| state.problem = Some(problem));
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(LONGEST_RETRY);
         }
     }
 
-    async fn connect(&self) -> anyhow::Result<Connection> {
+    /// Returns the host names that the gateway accepted, too.
+    async fn connect(&self) -> anyhow::Result<(Connection, Vec<String>)> {
         let mut addresses = Vec::new();
         for name in &self.gateway.addresses {
             // Resolved on every try, so a gateway that moved is found again.
@@ -162,7 +230,7 @@ impl Agent {
             "the gateway accepted no host name"
         );
         info!(accepted = ?answer.accepted, "connected to the gateway");
-        Ok(connection)
+        Ok((connection, answer.accepted))
     }
 
     async fn register(&self, connection: &Connection) -> anyhow::Result<Registered> {

@@ -1,5 +1,7 @@
 //! The `evapod` command.
 
+mod status;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
@@ -32,6 +34,9 @@ On your machine:
                                               server, for example http://127.0.0.1:3000
   evapod run <config>                         serve the sites in the configuration
 
+On both:
+  evapod status [--json] <config>             show how the running gateway or agent is doing; ends
+                                              with an error when the agent is not connected
   evapod keygen <file>                        create a secret key and print its public key
 
 EVAPOD_LOG sets the log level, for example EVAPOD_LOG=debug.";
@@ -63,6 +68,10 @@ fn main() -> anyhow::Result<()> {
         [Some("gateway"), _] => runtime()?.block_on(gateway(&file(1)))?,
         [Some("join"), Some(code), Some(origin), _] => {
             runtime()?.block_on(join(code, origin, &file(3)))?;
+        }
+        [Some("status"), _] => runtime()?.block_on(status::show(&file(1), false))?,
+        [Some("status"), Some("--json"), _] => {
+            runtime()?.block_on(status::show(&file(2), true))?;
         }
         [Some("run"), _] => runtime()?.block_on(run(&file(1)))?,
         _ => bail!("{USAGE}"),
@@ -121,6 +130,8 @@ async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
     println!("Joined. This agent may serve {}.", hostnames.join(", "));
     println!("The configuration is in {}. Start it with:", file.display());
     println!("  evapod run {}", file.display());
+    println!("And see how it is doing with:");
+    println!("  evapod status {}", file.display());
     Ok(())
 }
 

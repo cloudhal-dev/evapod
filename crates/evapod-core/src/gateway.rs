@@ -27,7 +27,8 @@ use crate::{
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
     splice::{CHUNK, splice},
-    state::State,
+    state::{State, now},
+    status::{self, GatewayReport, Report, ServingAgent},
     transport::{Connection, Endpoint, Incoming, PeerKey, Relay, RelayServer, SecretKey},
     wire::{self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close},
 };
@@ -140,10 +141,40 @@ struct Shared {
     turn: AtomicUsize,
     relay: Option<RelayServer>,
     limits: LimitsConfig,
+    visitors: Arc<ConnectionCap>,
     waiting_room: Arc<WaitingRoom>,
 }
 
 impl Shared {
+    /// For `evapod status`.
+    fn tell(&self, key: PeerKey, since: u64) -> GatewayReport {
+        let agents = self.agents.read().expect("no panic while held");
+        let mut told: Vec<_> = agents
+            .allowed
+            .0
+            .iter()
+            .map(|(key, names)| {
+                let served = agents.by_key.get(key).map_or(&[][..], Vec::as_slice);
+                let runs: HashSet<_> = served.iter().map(|served| served.run).collect();
+                let mut hostnames: Vec<_> = names.iter().cloned().collect();
+                hostnames.sort();
+                ServingAgent {
+                    key: *key,
+                    hostnames,
+                    links: served.iter().map(|s| (&s.connection).into()).collect(),
+                    runs: runs.len(),
+                }
+            })
+            .collect();
+        told.sort_by(|a, b| a.hostnames.cmp(&b.hostnames));
+        GatewayReport {
+            key,
+            since,
+            visitors: self.visitors.open(),
+            agents: told,
+        }
+    }
+
     /// Reads again who joined. Returns what is wrong with single files.
     fn reload(self: &Arc<Self>) -> anyhow::Result<Vec<String>> {
         let configured = self.configured.lock().expect("no panic while held");
@@ -251,6 +282,10 @@ impl Gateway {
             agents,
             turn: AtomicUsize::new(0),
             relay,
+            visitors: ConnectionCap::new(
+                config.limits.max_visitors,
+                config.limits.max_visitors_per_address,
+            ),
             limits: config.limits,
             waiting_room,
         });
@@ -259,6 +294,11 @@ impl Gateway {
         tasks.spawn(accept_visitors(listener, shared.clone(), stop.clone()));
         tasks.spawn(accept_agents(endpoint.clone(), shared.clone()));
         tasks.spawn(watch_state(shared.clone()));
+        let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
+        let (told, key, since) = (shared.clone(), endpoint.key(), now());
+        tasks.spawn(status::serve(socket, move || {
+            Report::Gateway(told.tell(key, since))
+        }));
         info!(id = %endpoint.key(), visitors = %visitor_address, "the gateway is running");
         Ok(Self {
             endpoint,
@@ -281,10 +321,10 @@ impl Gateway {
         self.endpoint.bound_addresses()
     }
 
-    /// Changes the agents that the configuration names. A key that is no longer on the list is cut off at once, together
-    /// with its visitors. One that has other names than before is cut off too and registers again.
-    /// All others notice nothing, and neither do the agents that joined with a code. After an error
-    /// the old list still holds.
+    /// Changes the agents that the configuration names. A key that is no longer on the list is cut off
+    /// at once, together with its visitors. One that has other names than before is cut off too and
+    /// registers again. All others notice nothing, and neither do the agents that joined with a code.
+    /// After an error the old list still holds.
     pub fn allow(&self, agents: &[AllowedAgent]) -> anyhow::Result<()> {
         let mut configured = self.shared.configured.lock().expect("no panic while held");
         self.shared.allow(agents)?;
@@ -362,10 +402,6 @@ async fn watch_state(shared: Arc<Shared>) {
 }
 
 async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: CancellationToken) {
-    let cap = ConnectionCap::new(
-        shared.limits.max_visitors,
-        shared.limits.max_visitors_per_address,
-    );
     let rate = ArrivalRate::new(
         shared.limits.new_visitors_per_second,
         shared.limits.new_visitors_burst,
@@ -381,7 +417,7 @@ async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: Cance
             Ok((_, address)) if !rate.admit(address.ip(), Instant::now()) => {
                 debug!(%address, "refused a visitor: too many new connections");
             }
-            Ok((stream, address)) => match cap.enter(address.ip()) {
+            Ok((stream, address)) => match shared.visitors.enter(address.ip()) {
                 Some(place) => {
                     visitors.spawn(serve_visitor(stream, address, shared.clone(), place));
                 }

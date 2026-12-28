@@ -2,7 +2,7 @@
 //!
 //! Only the supervision is here. Creating the tunnel, its host names and its token is not.
 
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::Mutex, time::Duration};
 
 use anyhow::Context;
 use tokio::{
@@ -14,7 +14,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::{config::CloudflareConfig, connector::Status, keys};
+use crate::{
+    config::CloudflareConfig,
+    connector::Status,
+    keys,
+    state::now,
+    status::{self, CloudflareReport, Health, Report},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -65,32 +71,71 @@ pub async fn run(
     status: watch::Sender<Status>,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
+    let report = Mutex::new(CloudflareReport {
+        health: Health {
+            state: Status::Connecting,
+            since: now(),
+            problem: None,
+        },
+        starts: 0,
+    });
+    let tell = || {
+        let report = report.lock().expect("no panic while held");
+        Report::Cloudflare(report.clone())
+    };
+    let socket = status::socket(config.status_socket.as_deref(), &config.token_file);
+    tokio::select! {
+        result = supervise(&config, timing, &status, &report, stop) => result,
+        () = status::serve(socket, tell) => unreachable!("it never ends"),
+    }
+}
+
+async fn supervise(
+    config: &CloudflareConfig,
+    timing: Timing,
+    status: &watch::Sender<Status>,
+    report: &Mutex<CloudflareReport>,
+    stop: CancellationToken,
+) -> anyhow::Result<()> {
+    let set = |state: Status, change: &dyn Fn(&mut CloudflareReport)| {
+        let mut report = report.lock().expect("no panic while held");
+        if (report.health.state == Status::Connected) != (state == Status::Connected) {
+            report.health.since = now();
+        }
+        report.health.state = state;
+        change(&mut report);
+        status.send_replace(state);
+    };
     let mut retry = timing.first_retry;
     loop {
-        status.send_replace(Status::Connecting);
+        set(Status::Connecting, &|_| {});
         keys::require_private(&config.token_file)?;
         // A binary that cannot start will not start later either.
-        let mut child = command(&config)
+        let mut child = command(config)
             .spawn()
             .with_context(|| format!("cannot start {}", config.binary.display()))?;
         let started = Instant::now();
         info!(pid = child.id(), "started cloudflared");
         log_lines(child.stdout.take());
         log_lines(child.stderr.take());
-        status.send_replace(Status::Connected);
+        // The last problem stays: a child that ends again and again is always up for a moment.
+        set(Status::Connected, &|report| report.starts += 1);
 
-        tokio::select! {
-            ended = child.wait() => warn!(status = %ended?, "cloudflared ended"),
+        let ended = tokio::select! {
+            ended = child.wait() => ended?,
             () = stop.cancelled() => {
                 terminate(&mut child, timing.grace).await?;
                 return Ok(());
             }
-        }
+        };
+        warn!(status = %ended, "cloudflared ended");
 
         if started.elapsed() >= timing.stable {
             retry = timing.first_retry;
         }
-        status.send_replace(Status::Waiting);
+        set(Status::Waiting, &|report| {
+            report.health.problem = Some(format!("cloudflared ended: {ended}"));
+        });
         tokio::select! {
             () = tokio::time::sleep(retry) => {}
             () = stop.cancelled() => return Ok(()),

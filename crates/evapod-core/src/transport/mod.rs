@@ -25,8 +25,8 @@ use iroh::{
     TransportAddr,
     dns::DnsResolver,
     endpoint::{
-        Builder, ConnectionError, IncomingAddr, PortmapperConfig, QuicTransportConfig, VarInt,
-        presets,
+        Builder, ConnectionError, IncomingAddr, PathList, PortmapperConfig, QuicTransportConfig,
+        VarInt, presets,
     },
     tls::CaTlsConfig,
 };
@@ -323,16 +323,24 @@ impl Connection {
 
     /// The way the packets take now, and again whenever that is looked at anew.
     pub fn ways(&self) -> impl Stream<Item = Way> + Unpin {
-        self.0.paths_stream().filter_map(|paths| {
-            let selected = paths.iter().find(|path| path.is_selected());
-            let way = selected.map(|path| match path.remote_addr() {
-                TransportAddr::Ip(address) => Way::Direct(*address),
-                TransportAddr::Relay(url) => Way::Relay(RelayUrl(url.clone())),
-                other => Way::Other(format!("{other:?}")),
-            });
-            std::future::ready(way)
-        })
+        self.0
+            .paths_stream()
+            .filter_map(|paths| std::future::ready(selected(&paths)))
     }
+
+    /// The way the packets take now.
+    pub fn way(&self) -> Option<Way> {
+        selected(&self.0.paths())
+    }
+}
+
+fn selected(paths: &PathList<'_>) -> Option<Way> {
+    let path = paths.iter().find(|path| path.is_selected())?;
+    Some(match path.remote_addr() {
+        TransportAddr::Ip(address) => Way::Direct(*address),
+        TransportAddr::Relay(url) => Way::Relay(RelayUrl(url.clone())),
+        other => Way::Other(format!("{other:?}")),
+    })
 }
 
 /// How packets reach the other side.

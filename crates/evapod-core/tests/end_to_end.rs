@@ -22,6 +22,7 @@ use evapod_core::{
     gateway::Gateway,
     join, keys,
     state::State,
+    status::{self, Report},
     transport::{self, Endpoint, PeerKey, RelayUrl},
     wire,
 };
@@ -166,6 +167,7 @@ impl Lab {
             listen: "127.0.0.1:0".parse().unwrap(),
             quic_listen: "127.0.0.1:0".parse().unwrap(),
             secret_key_file: self.path("gateway.key"),
+            status_socket: None,
             relay: None,
             join: None,
             limits: LimitsConfig {
@@ -183,6 +185,7 @@ impl Lab {
     fn agent_config(&self, gateway: &Gateway) -> EvapodConfig {
         EvapodConfig {
             secret_key_file: self.path("agent.key"),
+            status_socket: None,
             gateway: GatewayAddress {
                 id: self.gateway_id,
                 addresses: gateway
@@ -613,6 +616,74 @@ async fn a_revoked_key_loses_the_relay_too() {
     assert!(!connect().await, "the relay still carries its packets");
     endpoint.close().await;
     gateway.shutdown().await;
+}
+
+async fn ask(lab: &Lab, secret: &str) -> anyhow::Result<Report> {
+    status::ask(&status::socket(None, &lab.path(secret))).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_tell_how_they_are_doing() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    let mut other = config.sites[0].clone();
+    other.hostname = "other.example.com".into();
+    config.sites.push(other);
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    // All four connections, and the visitor below has left.
+    let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+    assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+    let told = async {
+        loop {
+            let (a, g) = (ask(&lab, "agent.key").await, ask(&lab, "gateway.key").await);
+            if let (Ok(Report::Agent(a)), Ok(Report::Gateway(g))) = (a, g)
+                && a.links.len() == 4
+                && g.agents[0].links.len() == 4
+                && a.links
+                    .iter()
+                    .chain(&g.agents[0].links)
+                    .all(|link| link.way.is_some())
+                && (a.visitors.now, g.visitors) == (0, 0)
+            {
+                return (a, g);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (a, g) = timeout(PATIENCE, told).await.unwrap();
+    assert_eq!(
+        (a.health.state, a.health.problem),
+        (Status::Connected, None)
+    );
+    assert_eq!((a.gateway, g.key), (gateway.id(), gateway.id()));
+    let served: Vec<_> = a
+        .sites
+        .iter()
+        .map(|site| (&*site.hostname, site.served))
+        .collect();
+    assert_eq!(served, [(SITE, true), ("other.example.com", false)]);
+    assert_eq!((a.visitors.since_start, a.visitors.post_quantum), (1, 1));
+    assert_eq!((g.agents[0].key, g.agents[0].runs), (lab.agent_id, 1));
+    for link in a.links.iter().chain(&g.agents[0].links) {
+        assert!(link.post_quantum, "{link:?}");
+        assert!(
+            link.way.as_ref().unwrap().starts_with("direct, 127.0.0.1:"),
+            "{link:?}"
+        );
+    }
+
+    gateway.shutdown().await;
+    agent.until(Status::Waiting).await;
+    let Report::Agent(a) = ask(&lab, "agent.key").await.unwrap() else {
+        panic!("not an agent");
+    };
+    assert_ne!(a.health.state, Status::Connected);
+    assert!(a.health.problem.is_some());
+    assert!(!a.sites[0].served);
+    agent.stop().await;
+    assert!(ask(&lab, "agent.key").await.is_err());
 }
 
 /// Joins like the command does. The certificate is ours, so no authority is asked.

@@ -1,5 +1,6 @@
 //! The closed list of ways an agent reaches the internet.
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -9,7 +10,8 @@ use crate::{
 };
 
 /// What a connector is doing now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Status {
     Connecting,
     /// Connected, or for a child process: running.

@@ -20,5 +20,6 @@ pub mod limits;
 pub mod proxy;
 mod splice;
 pub mod state;
+pub mod status;
 pub mod transport;
 pub mod wire;
