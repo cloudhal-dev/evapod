@@ -25,6 +25,52 @@ service run by its authors.
 evapod never changes from one to the other by itself. If you lose one, whatever the reason, you can move to the
 other: you change the connector and the DNS record, and the rules for your sites are meant to stay as they are.
 
+## Setting up a site
+
+This works today, but with certificates from a test directory that browsers do not trust. Real ones come with
+step 4 of the roadmap.
+
+**On the server**, a file `gateway.toml`:
+
+```toml
+listen = "0.0.0.0:443"        # visitors, TCP
+quic_listen = "0.0.0.0:443"   # agents, UDP
+secret_key_file = "gateway.key"
+
+[join]
+state_dir = "state"
+addresses = ["gateway.example.com:443"]
+```
+
+```bash
+evapod keygen gateway.key
+```
+
+```bash
+evapod gateway gateway.toml
+```
+
+In a second terminal, as the same user, make a code. It works once and for ten minutes:
+
+```bash
+evapod gateway invite gateway.toml app.example.com
+```
+
+Point `app.example.com` to the server in your DNS.
+
+**On your machine**, with the code and the address of your web server:
+
+```bash
+evapod join <code> http://127.0.0.1:3000 my-agent
+```
+
+```bash
+evapod run my-agent/agent.toml
+```
+
+`evapod gateway agents gateway.toml` shows who may serve what, and
+`evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
+
 ## What the gateway can see
 
 > The gateway forwards encrypted connections. It has no certificate for your site, and it cannot read what

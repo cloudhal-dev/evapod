@@ -14,13 +14,14 @@ use bytes::Bytes;
 use evapod_core::{
     agent,
     config::{
-        AllowedAgent, CertificateConfig, CertificateFiles, Connections, EvapodConfig,
-        GatewayAddress, GatewayConfig, GatewayRelayConfig, IngressConfig, LimitsConfig, SiteConfig,
-        TransportSettings,
+        AgentConfig, AllowedAgent, CertificateConfig, CertificateFiles, Connections,
+        ConnectorConfig, EvapodConfig, GatewayAddress, GatewayConfig, GatewayRelayConfig,
+        IngressConfig, JoinConfig, LimitsConfig, SiteConfig, TransportSettings,
     },
     connector::Status,
     gateway::Gateway,
-    keys,
+    join, keys,
+    state::State,
     transport::{self, Endpoint, PeerKey, RelayUrl},
     wire,
 };
@@ -166,6 +167,7 @@ impl Lab {
             quic_listen: "127.0.0.1:0".parse().unwrap(),
             secret_key_file: self.path("gateway.key"),
             relay: None,
+            join: None,
             limits: LimitsConfig {
                 hello_timeout_ms: 300,
                 ..Default::default()
@@ -610,6 +612,139 @@ async fn a_revoked_key_loses_the_relay_too() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(!connect().await, "the relay still carries its packets");
     endpoint.close().await;
+    gateway.shutdown().await;
+}
+
+/// Joins like the command does. The certificate is ours, so no authority is asked.
+async fn joined(lab: &Lab, code: &str, folder: &str) -> anyhow::Result<EvapodConfig> {
+    let (folder, ca) = (lab.path(folder), lab.path("ca.pem"));
+    let origin = format!("http://{}", lab.origin);
+    join::set_up(code, &origin, &folder, Some(&ca)).await?;
+    let config: AgentConfig = evapod_core::config::load(&folder.join("agent.toml"))?;
+    let ConnectorConfig::Evapod(mut config) = config.connector else {
+        panic!("the wrong connector");
+    };
+    config.sites[0].certificate = CertificateConfig::Files(lab.certificate(SITE));
+    Ok(config)
+}
+
+/// Nobody is in the configuration, and agents can join.
+fn join_config(lab: &Lab) -> GatewayConfig {
+    let mut config = lab.gateway_config();
+    config.agents.clear();
+    config.join = Some(JoinConfig {
+        state_dir: lab.path("state"),
+        addresses: vec![],
+    });
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_joins_with_a_code_that_works_once() {
+    let lab = Lab::new().await;
+    let mut config = join_config(&lab);
+    let gateway = Gateway::start(config.clone()).await.unwrap();
+    let addresses = gateway.quic_addresses();
+    let addresses = addresses.iter().map(ToString::to_string).collect();
+    config.join.as_mut().unwrap().addresses = addresses;
+
+    let code = join::invite(&config, vec![SITE.into()])
+        .unwrap()
+        .to_string();
+    let error = joined(&lab, &code[..code.len() - 9], "a").await;
+    assert!(error.unwrap_err().to_string().contains("complete code"));
+    let agent_config = joined(&lab, &code, "a").await.unwrap();
+    let mut agent = lab.run_agent(agent_config);
+    agent.until(Status::Connected).await;
+    let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+    assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+
+    let error = joined(&lab, &code, "b").await.unwrap_err();
+    assert!(error.to_string().contains("works once"), "{error:#}");
+    assert!(!lab.path("b").exists(), "nothing stays of a failed try");
+    let error = join::invite(&config, vec![SITE.into()]).err().unwrap();
+    assert!(format!("{error:#}").contains("two keys"), "{error:#}");
+
+    // Rights that were given with a code survive a new list in the configuration, and a restart.
+    gateway.allow(&[]).unwrap();
+    assert_eq!(gateway.served(), [SITE]);
+    agent.stop().await;
+    gateway.shutdown().await;
+    let gateway = Gateway::start(join_config(&lab)).await.unwrap();
+    let mut agent_config = lab.agent_config(&gateway);
+    agent_config.secret_key_file = lab.path("a/agent.key");
+    let mut agent = lab.run_agent(agent_config);
+    agent.until(Status::Connected).await;
+
+    // The command changes only files. The gateway has to notice.
+    let state = State::open(&lab.path("state")).unwrap();
+    assert_eq!(state.revoke(SITE).unwrap().len(), 1);
+    let result = timeout(PATIENCE, agent.task).await.unwrap().unwrap();
+    assert!(result.unwrap_err().to_string().contains("does not allow"));
+    gateway.shutdown().await;
+}
+
+/// The gateway looks at the files once a second, and here they are the same before and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_is_revoked_right_after_it_joined_is_cut_off() {
+    let lab = Lab::new().await;
+    let mut config = join_config(&lab);
+    let gateway = Gateway::start(config.clone()).await.unwrap();
+    let addresses = gateway.quic_addresses();
+    let addresses = addresses.iter().map(ToString::to_string).collect();
+    config.join.as_mut().unwrap().addresses = addresses;
+    let code = join::invite(&config, vec![SITE.into()]).unwrap();
+    let agent_config = joined(&lab, &code.to_string(), "a").await.unwrap();
+    let state = State::open(&lab.path("state")).unwrap();
+    assert_eq!(state.revoke(SITE).unwrap().len(), 1);
+    let agent = lab.run_agent(agent_config);
+    let result = timeout(Duration::from_secs(5), agent.task).await;
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(error.to_string().contains("does not allow"));
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_codes_for_a_name_let_one_agent_in() {
+    let lab = Lab::new().await;
+    let mut config = join_config(&lab);
+    let gateway = Gateway::start(config.clone()).await.unwrap();
+    let addresses = gateway.quic_addresses();
+    let addresses = addresses.iter().map(ToString::to_string).collect();
+    config.join.as_mut().unwrap().addresses = addresses;
+    let code = || {
+        join::invite(&config, vec![SITE.into()])
+            .unwrap()
+            .to_string()
+    };
+    let (first, second) = (code(), code());
+    let both = tokio::join!(joined(&lab, &first, "a"), joined(&lab, &second, "b"));
+    assert!(both.0.is_ok() != both.1.is_ok(), "{both:?}");
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_works_over_the_relay() {
+    let lab = Lab::new().await;
+    let mut config = join_config(&lab);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    config.listen.set_port(port);
+    config.relay = Some(GatewayRelayConfig {
+        url: format!("https://localhost:{port}").parse().unwrap(),
+        certificate: lab.certificate("localhost"),
+        ca_file: Some(lab.path("ca.pem")),
+    });
+    let gateway = Gateway::start(config.clone()).await.unwrap();
+    let code = join::invite(&config, vec![SITE.into()]).unwrap();
+    let agent_config = joined(&lab, &code.to_string(), "a").await.unwrap();
+    let mut agent = lab.run_agent(agent_config);
+    agent.until(Status::Connected).await;
+    let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+    assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+    agent.stop().await;
     gateway.shutdown().await;
 }
 

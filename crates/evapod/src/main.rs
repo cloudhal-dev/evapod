@@ -2,12 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use evapod_core::{
     config::{self, AgentConfig, GatewayConfig},
     connector::{Connector, Status},
     gateway::Gateway,
-    keys,
+    join, keys,
+    state::State,
+    transport::PeerKey,
 };
 use tokio::{signal, sync::watch};
 use tokio_util::sync::CancellationToken;
@@ -15,12 +17,22 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "\
-evapod: a tunnel with your own gateway (spike, not for use)
+evapod: a tunnel with your own gateway (early development, not for use)
 
-  evapod keygen <file>     create a secret key and print its public key
-  evapod gateway <config>  forward visitors to the agents that serve their host names;
-                           SIGHUP makes it read the list of agents again
-  evapod run <config>      serve the sites in the configuration
+On the server:
+  evapod gateway <config>                     forward visitors to the agents that serve their host
+                                              names; SIGHUP makes it read its list of agents again
+  evapod gateway invite <config> <host>...    print a code with which one agent can join; it works
+                                              once and for ten minutes
+  evapod gateway agents <config>              show who may serve what
+  evapod gateway revoke <config> <host|key>   take the rights of an agent that joined
+
+On your machine:
+  evapod join <code> <origin> <folder>        set up an agent in a new folder; the origin is your web
+                                              server, for example http://127.0.0.1:3000
+  evapod run <config>                         serve the sites in the configuration
+
+  evapod keygen <file>                        create a secret key and print its public key
 
 EVAPOD_LOG sets the log level, for example EVAPOD_LOG=debug.";
 
@@ -33,19 +45,83 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let [command, file] = arguments.as_slice() else {
-        bail!("{USAGE}");
-    };
-    let file = PathBuf::from(file);
-    match command.to_str() {
-        Some("keygen") => {
-            println!("{}", keys::create(&file)?);
-            Ok(())
+    // File names may be anything, all else must be text.
+    let words: Vec<_> = arguments.iter().map(|word| word.to_str()).collect();
+    let file = |index: usize| PathBuf::from(&arguments[index]);
+    match words.as_slice() {
+        [Some("keygen"), _] => println!("{}", keys::create(&file(1))?),
+        [Some("gateway"), Some("invite"), _, hostnames @ ..] => {
+            let hostnames = hostnames.iter().map(|name| name.map(Into::into));
+            let hostnames = hostnames.collect::<Option<_>>().context(USAGE)?;
+            println!("{}", join::invite(&config::load(&file(2))?, hostnames)?);
+            eprintln!("The code works once and for ten minutes. Until then it is a secret.");
         }
-        Some("gateway") => runtime()?.block_on(gateway(&file)),
-        Some("run") => runtime()?.block_on(run(&file)),
+        [Some("gateway"), Some("agents"), _] => agents(&config::load(&file(2))?)?,
+        [Some("gateway"), Some("revoke"), _, Some(name_or_key)] => {
+            revoke(&config::load(&file(2))?, name_or_key)?;
+        }
+        [Some("gateway"), _] => runtime()?.block_on(gateway(&file(1)))?,
+        [Some("join"), Some(code), Some(origin), _] => {
+            runtime()?.block_on(join(code, origin, &file(3)))?;
+        }
+        [Some("run"), _] => runtime()?.block_on(run(&file(1)))?,
         _ => bail!("{USAGE}"),
     }
+    Ok(())
+}
+
+fn state(config: &GatewayConfig) -> anyhow::Result<Option<State>> {
+    let join = config.join.as_ref();
+    join.map(|join| State::open(&join.state_dir)).transpose()
+}
+
+fn agents(config: &GatewayConfig) -> anyhow::Result<()> {
+    let show = |key: &PeerKey, hostnames: &[String], how: &str| {
+        println!("{key}  {how:<13}  {}", hostnames.join(" "));
+    };
+    for agent in &config.agents {
+        show(&agent.key, &agent.hostnames, "configuration");
+    }
+    let Some(state) = state(config)? else {
+        return Ok(());
+    };
+    let loaded = state.load()?;
+    for agent in &loaded.agents {
+        show(&agent.key, &agent.hostnames, "joined");
+    }
+    for (key, invitation) in state.invitations()? {
+        show(&key, &invitation.hostnames, "invited");
+    }
+    for problem in loaded.problems {
+        error!(problem, "an agent that joined has no rights now");
+    }
+    Ok(())
+}
+
+fn revoke(config: &GatewayConfig, name_or_key: &str) -> anyhow::Result<()> {
+    let state = state(config)?;
+    let revoked = state.map(|state| state.revoke(name_or_key)).transpose()?;
+    let revoked = revoked.unwrap_or_default();
+    for key in &revoked {
+        println!("revoked {key}");
+    }
+    let mut configured = config.agents.iter();
+    ensure!(
+        !configured.any(|agent| agent.key.to_string() == name_or_key
+            || agent.hostnames.iter().any(|name| name == name_or_key)),
+        "the configuration file gives rights to {name_or_key}; remove them there and send SIGHUP"
+    );
+    ensure!(!revoked.is_empty(), "nobody has rights for {name_or_key}");
+    Ok(())
+}
+
+async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
+    let hostnames = join::set_up(code, origin, folder, None).await?;
+    let file = folder.join("agent.toml");
+    println!("Joined. This agent may serve {}.", hostnames.join(", "));
+    println!("The configuration is in {}. Start it with:", file.display());
+    println!("  evapod run {}", file.display());
+    Ok(())
 }
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {

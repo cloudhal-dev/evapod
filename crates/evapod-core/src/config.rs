@@ -69,6 +69,8 @@ pub struct GatewayConfig {
     pub quic_listen: SocketAddr,
     pub secret_key_file: PathBuf,
     pub relay: Option<GatewayRelayConfig>,
+    /// Lets agents join with a code. Without it, only the ones in this file have rights.
+    pub join: Option<JoinConfig>,
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
@@ -91,6 +93,16 @@ pub struct GatewayRelayConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinConfig {
+    /// Where the gateway keeps invitations and the agents that joined. Whoever can write there
+    /// decides who may serve what.
+    pub state_dir: PathBuf,
+    /// Where agents reach `quic_listen` from outside, for example `gateway.example.com:443`.
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedAgent {
     pub key: PeerKey,

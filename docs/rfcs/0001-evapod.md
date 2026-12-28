@@ -101,7 +101,12 @@ number is part of the registration.
 - **One name belongs to one key.** Two keys for a name are a configuration error.
 - **Joining.** `evapod gateway invite app.example.com` prints a code that works once and for ten minutes.
   `evapod join <code>` makes a key on the agent's machine and sends only the public half. The code carries
-  the gateway's key, so the agent knows whom it talks to from the first packet on.
+  the gateway's key, so the agent knows whom it talks to from the first packet on. It also carries a secret key
+  made for this one purpose, with which the new agent dials. So joining works over the relay too, and the gateway
+  keeps nothing secret about an invitation.
+- **Where that is kept.** Invitations and agents that joined are small files in a folder of the gateway. The
+  commands change the files, and the gateway looks every second. Agents can still be named in the
+  configuration instead.
 - **Revoking** takes effect at once: the gateway closes the key's connections, without a restart. Its visitors
   are cut off with it, and the relay cuts it off too. A key whose names change is cut off for a moment and
   registers again; no other agent notices.

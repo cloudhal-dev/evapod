@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     certs,
@@ -27,13 +27,15 @@ use crate::{
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
     splice::{CHUNK, splice},
+    state::State,
     transport::{Connection, Endpoint, Incoming, PeerKey, Relay, RelayServer, SecretKey},
-    wire::{self, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close},
+    wire::{self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close},
 };
 
 const AGENT_HANDSHAKE: Duration = Duration::from_secs(10);
 const OPEN_STREAM: Duration = Duration::from_secs(5);
 const REFUSE: Duration = Duration::from_secs(1);
+const WATCH_STATE: Duration = Duration::from_secs(1);
 /// Agent handshakes under way at once. More are refused, so a flood cannot pile them up, and one
 /// address cannot keep all agents out. An agent begins up to [`MAX_CONNECTIONS`] at once.
 const MAX_HANDSHAKES: usize = 256;
@@ -128,12 +130,58 @@ impl Agents {
 }
 
 struct Shared {
+    /// The agents in the configuration file. Whoever changes rights holds this until it is done, so
+    /// that an older list never replaces a newer one.
+    configured: Mutex<Vec<AllowedAgent>>,
+    /// Where the others are, who joined with a code.
+    state: Option<State>,
     agents: Arc<RwLock<Agents>>,
     /// Counts visitors, so the connections of one run take turns.
     turn: AtomicUsize,
     relay: Option<RelayServer>,
     limits: LimitsConfig,
     waiting_room: Arc<WaitingRoom>,
+}
+
+impl Shared {
+    /// Reads again who joined. Returns what is wrong with single files.
+    fn reload(self: &Arc<Self>) -> anyhow::Result<Vec<String>> {
+        let configured = self.configured.lock().expect("no panic while held");
+        self.allow(&configured)
+    }
+
+    /// The caller holds `configured`.
+    fn allow(self: &Arc<Self>, configured: &[AllowedAgent]) -> anyhow::Result<Vec<String>> {
+        let (list, problems) = allow_list(configured, self.state.as_ref())?;
+        let mut agents = self.agents.write().expect("no panic while held");
+        for key in agents.allow(list) {
+            let known = agents.allowed.knows(&key);
+            info!(agent = %key.short(), allowed = known, "the rights of an agent have changed");
+            let (code, reason) = match known {
+                true => (close::NAMES_CHANGED, "the host names of this key changed"),
+                false => (close::UNKNOWN_KEY, "this key is not allowed here any more"),
+            };
+            for served in agents.by_key.get(&key).cloned().unwrap_or_default() {
+                served.connection.close(code, reason);
+                agents.remove(&served.connection);
+            }
+            if !known {
+                tokio::spawn(leave_relay(self.clone(), key));
+            }
+        }
+        Ok(problems)
+    }
+}
+
+/// The agents in the configuration and those that joined, and what is wrong with single files.
+fn allow_list(
+    configured: &[AllowedAgent],
+    state: Option<&State>,
+) -> anyhow::Result<(AllowList, Vec<String>)> {
+    let joined = state.map(State::load).transpose()?.unwrap_or_default();
+    let mut agents = configured.to_vec();
+    agents.extend(joined.agents);
+    Ok((AllowList::new(&agents)?, joined.problems))
 }
 
 /// A running gateway.
@@ -152,17 +200,23 @@ impl Gateway {
     }
 
     async fn start_with_key(config: GatewayConfig, key: SecretKey) -> anyhow::Result<Self> {
+        let state = config.join.as_ref();
+        let state = state.map(|join| State::open(&join.state_dir)).transpose()?;
         let agents = Arc::new(RwLock::new(Agents {
-            allowed: AllowList::new(&config.agents)?,
+            allowed: allow_list(&config.agents, state.as_ref())?.0,
             ..Default::default()
         }));
         let relay = match &config.relay {
             Some(relay) => {
                 let tls = certs::from_files(&relay.certificate, &[])?;
-                let (gateway, agents) = (key.public(), agents.clone());
+                let (gateway, agents, state) = (key.public(), agents.clone(), state.clone());
                 let known = move |key: &PeerKey| {
-                    let agents = agents.read().expect("no panic while held");
-                    *key == gateway || agents.allowed.knows(key)
+                    let is_agent = |key| {
+                        let agents = agents.read().expect("no panic while held");
+                        agents.allowed.knows(key)
+                    };
+                    let is_invited = |key| state.as_ref()?.invitation(key);
+                    *key == gateway || is_agent(key) || is_invited(key).is_some()
                 };
                 Some(RelayServer::new(&relay.url, tls, known)?)
             }
@@ -192,6 +246,8 @@ impl Gateway {
             "the memory for visitors that read slowly"
         );
         let shared = Arc::new(Shared {
+            configured: Mutex::new(config.agents),
+            state,
             agents,
             turn: AtomicUsize::new(0),
             relay,
@@ -202,6 +258,7 @@ impl Gateway {
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_visitors(listener, shared.clone(), stop.clone()));
         tasks.spawn(accept_agents(endpoint.clone(), shared.clone()));
+        tasks.spawn(watch_state(shared.clone()));
         info!(id = %endpoint.key(), visitors = %visitor_address, "the gateway is running");
         Ok(Self {
             endpoint,
@@ -224,27 +281,14 @@ impl Gateway {
         self.endpoint.bound_addresses()
     }
 
-    /// Changes who may serve what. A key that is no longer on the list is cut off at once, together
+    /// Changes the agents that the configuration names. A key that is no longer on the list is cut off at once, together
     /// with its visitors. One that has other names than before is cut off too and registers again.
-    /// All others notice nothing. After an error the old list still holds.
+    /// All others notice nothing, and neither do the agents that joined with a code. After an error
+    /// the old list still holds.
     pub fn allow(&self, agents: &[AllowedAgent]) -> anyhow::Result<()> {
-        let list = AllowList::new(agents)?;
-        let mut agents = self.shared.agents.write().expect("no panic while held");
-        for key in agents.allow(list) {
-            let known = agents.allowed.knows(&key);
-            info!(agent = %key.short(), allowed = known, "the rights of an agent have changed");
-            let (code, reason) = match known {
-                true => (close::NAMES_CHANGED, "the host names of this key changed"),
-                false => (close::UNKNOWN_KEY, "this key is not allowed here any more"),
-            };
-            for served in agents.by_key.get(&key).cloned().unwrap_or_default() {
-                served.connection.close(code, reason);
-                agents.remove(&served.connection);
-            }
-            if !known {
-                tokio::spawn(leave_relay(self.shared.clone(), key));
-            }
-        }
+        let mut configured = self.shared.configured.lock().expect("no panic while held");
+        self.shared.allow(agents)?;
+        *configured = agents.to_vec();
         Ok(())
     }
 
@@ -292,6 +336,28 @@ async fn leave_relay(shared: Arc<Shared>, key: PeerKey) {
         && !agents.allowed.knows(&key)
     {
         relay.disconnect(&key);
+    }
+}
+
+/// Notices when the command has changed who joined. It puts the list in force every time and does not
+/// ask whether the files have changed: who joins and is revoked between two looks has rights here,
+/// and the files look as before.
+async fn watch_state(shared: Arc<Shared>) {
+    if shared.state.is_none() {
+        return;
+    }
+    let mut known_problems = Vec::new();
+    loop {
+        let problems = shared
+            .reload()
+            .unwrap_or_else(|error| vec![format!("nothing changed: {error:#}")]);
+        if problems != known_problems {
+            for problem in &problems {
+                error!(problem, "the agents that joined");
+            }
+            known_problems = problems;
+        }
+        tokio::time::sleep(WATCH_STATE).await;
     }
 }
 
@@ -429,7 +495,8 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
         let shared = shared.clone();
         agents.spawn(async move {
             match timeout(AGENT_HANDSHAKE, admit_agent(incoming, shared)).await {
-                Ok(Ok((connection, _registration))) => {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some((connection, _registration)))) => {
                     drop(place);
                     let reason = connection.closed().await;
                     info!(agent = %connection.peer().short(), %reason, "an agent left");
@@ -444,7 +511,7 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
 async fn admit_agent(
     incoming: Incoming,
     shared: Arc<Shared>,
-) -> anyhow::Result<(Connection, Registration)> {
+) -> anyhow::Result<Option<(Connection, Registration)>> {
     let connection = incoming.accept().await?;
     let key = connection.peer();
     let known = || {
@@ -452,6 +519,11 @@ async fn admit_agent(
         agents.allowed.knows(&key)
     };
     if !known() {
+        if let Some(state) = &shared.state
+            && state.invitation(&key).is_some()
+        {
+            return let_join(&connection, state, &shared).await.map(|()| None);
+        }
         connection.close(close::UNKNOWN_KEY, "this key is not allowed here");
         anyhow::bail!("the key {key} is not on the allow-list");
     }
@@ -465,7 +537,55 @@ async fn admit_agent(
     wire::write_message(&mut send, &answer).await?;
     send.finish()?;
     info!(agent = %key.short(), accepted = ?answer.accepted, refused = ?answer.refused, "an agent registered");
-    Ok((connection, registration))
+    Ok(Some((connection, registration)))
+}
+
+/// Serves somebody who dialed with the key of an invitation.
+async fn let_join(
+    connection: &Connection,
+    state: &State,
+    shared: &Arc<Shared>,
+) -> anyhow::Result<()> {
+    let (mut send, mut recv) = connection.accept().await?;
+    let Join { key } = wire::read_message(&mut recv).await?;
+    let invited = connection.peer();
+    if let Err(error) = give_rights(&invited, key, state, shared) {
+        let reason = "the gateway cannot let this agent join; its log says why";
+        connection.close(close::NOT_JOINED, reason);
+        return Err(error.context("an invitation could not be used"));
+    }
+    info!(agent = %key, "an agent joined");
+    wire::write_message(&mut send, &Joined {}).await?;
+    send.finish()?;
+    tokio::spawn(leave_relay(shared.clone(), invited));
+    // The other side closes once it has the answer.
+    connection.closed().await;
+    Ok(())
+}
+
+fn give_rights(
+    invited: &PeerKey,
+    key: PeerKey,
+    state: &State,
+    shared: &Arc<Shared>,
+) -> anyhow::Result<()> {
+    let configured = shared.configured.lock().expect("no panic while held");
+    let invitation = state.invitation(invited).context("it is used or too old")?;
+    // Others have seen the code.
+    ensure!(key != *invited, "the key of the code cannot be the agent's");
+    let mut agents = configured.clone();
+    agents.extend(state.load()?.agents);
+    // Joining would replace the names it has.
+    let is_new = agents.iter().all(|agent| agent.key != key);
+    ensure!(is_new, "the key {key} has rights already");
+    agents.push(AllowedAgent {
+        key,
+        hostnames: invitation.hostnames,
+    });
+    // Somebody else may have got a name since the invitation.
+    AllowList::new(&agents)?;
+    state.join(invited, key)?;
+    shared.allow(&configured).map(drop)
 }
 
 /// The host names one connection serves. Dropping it takes them back, however the connection or its

@@ -36,7 +36,7 @@ use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, pem::PemObject},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{Congestion, TransportSettings},
@@ -65,6 +65,14 @@ impl SecretKey {
         PeerKey(self.0.public())
     }
 
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self(iroh::SecretKey::from_bytes(bytes))
+    }
+
     /// What [`FromStr`] reads.
     pub fn to_hex(&self) -> String {
         let bytes = self.0.to_bytes();
@@ -88,9 +96,33 @@ impl FromStr for SecretKey {
 pub struct PeerKey(iroh::EndpointId);
 
 impl PeerKey {
+    pub fn to_bytes(&self) -> [u8; 32] {
+        *self.0.as_bytes()
+    }
+
+    /// `None` when these bytes are no key.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
+        iroh::EndpointId::from_bytes(bytes).ok().map(Self)
+    }
+
     /// Enough of the key to tell agents apart in a log.
     pub fn short(&self) -> impl fmt::Display + use<'_> {
         self.0.fmt_short()
+    }
+}
+
+impl FromStr for PeerKey {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        Ok(Self(text.parse()?))
+    }
+}
+
+/// As text in every format, like a configuration file has it.
+impl Serialize for PeerKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -107,7 +139,7 @@ impl fmt::Debug for PeerKey {
 }
 
 /// Where a relay is, for example `https://relay.example.com`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RelayUrl(iroh::RelayUrl);
 
