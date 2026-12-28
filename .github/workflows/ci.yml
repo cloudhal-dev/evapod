@@ -38,12 +38,16 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        include:
+          # GitHub has too few Macs with Apple's processor: 8 of 9 jobs never got one (December 2026).
+          # Run the tests on such a Mac yourself before a release.
+          - { os: macos-15, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
