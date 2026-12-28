@@ -622,8 +622,8 @@ async fn a_revoked_key_loses_the_relay_too() {
     agent.until(Status::Connected).await;
     let allowed = lab.gateway_config().agents;
     gateway.allow(&[]).unwrap();
-    // Sooner than a lost connection would show, so it was told over the relay.
-    let end = timeout(Duration::from_secs(5), agent.task).await;
+    // A lost connection shows after ten seconds. This is sooner, so it was told over the relay.
+    let end = timeout(Duration::from_secs(8), agent.task).await;
     let error = end.unwrap().unwrap().unwrap_err().to_string();
     assert!(error.contains("does not allow"), "{error}");
 
@@ -812,7 +812,7 @@ async fn a_key_that_is_revoked_right_after_it_joined_is_cut_off() {
     let state = State::open(&lab.path("state")).unwrap();
     assert_eq!(state.revoke(SITE).unwrap().len(), 1);
     let agent = lab.run_agent(agent_config);
-    let result = timeout(Duration::from_secs(5), agent.task).await;
+    let result = timeout(PATIENCE, agent.task).await;
     let error = result.unwrap().unwrap().unwrap_err();
     assert!(error.to_string().contains("does not allow"));
     gateway.shutdown().await;
