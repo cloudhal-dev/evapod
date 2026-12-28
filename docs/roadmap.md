@@ -5,7 +5,7 @@ not on a date. There is no release before all of them are done.
 
 | Step | Done when | State |
 |---|---|---|
-| 1. Transport behind our own types, several connections, limits in total | the tests pass, and only one module names iroh | in review |
+| 1. Transport behind our own types, several connections, limits in total | the tests pass, and only one module names iroh | done |
 | 2. Linux, on a real server | function, speed, packet loss and a week's memory are measured between a home network and a small server, with a real browser | next |
 | 3. Joining, revoking, reload, status, the agent's own limits | a person can set up a site from the README alone, in ten minutes | |
 | 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | |

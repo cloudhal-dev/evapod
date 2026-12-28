@@ -3,10 +3,11 @@
 use std::{fs, io::Write, path::Path};
 
 use anyhow::{Context, ensure};
-use iroh::{EndpointId, SecretKey};
+
+use crate::transport::{PeerKey, SecretKey};
 
 /// Creates a key file that only its owner can read. Never overwrites one.
-pub fn create(path: &Path) -> anyhow::Result<EndpointId> {
+pub fn create(path: &Path) -> anyhow::Result<PeerKey> {
     let key = SecretKey::generate();
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -15,8 +16,7 @@ pub fn create(path: &Path) -> anyhow::Result<EndpointId> {
     let mut file = options
         .open(path)
         .with_context(|| format!("cannot create {}", path.display()))?;
-    let text: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    writeln!(file, "{text}")?;
+    writeln!(file, "{}", key.to_hex())?;
     Ok(key.public())
 }
 

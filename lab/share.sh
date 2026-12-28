@@ -1,8 +1,8 @@
 #!/bin/bash
-# All visitors of an agent share its one connection. With packet loss, do four of them together get
-# more than one alone? They take turns without a pause, because after a quiet time the sender starts
+# The visitors of an agent share its connections. With packet loss, do four of them together get more
+# than one alone? They take turns without a pause, because after a quiet time the sender starts
 # much faster than it can keep up, as the last two lines show.
-# Usage: [CONNECTIONS=4] [BYTES=..] [ROUNDS=..] [PAUSES=..] share.sh   (25 ms each way, 1% loss)
+# Usage: [CONNECTIONS=1] [BYTES=..] [ROUNDS=..] [PAUSES=..] share.sh   (25 ms each way, 1% loss)
 source "$(dirname "$0")/common.sh"
 FAR=127.0.0.1:7553; setup; start_origin
 "$BIN/evapod-lab" udp-delay $FAR $GATEWAY 25 1 & agent_config $FAR ""

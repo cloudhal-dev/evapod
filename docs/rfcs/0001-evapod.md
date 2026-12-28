@@ -73,8 +73,7 @@ need the rest of it, because the gateway has a public address (spike §5).
 We use it as a library, unmodified, and keep the way out open:
 
 - **Only the transport module may name a type of iroh.** The rest sees our own `Connection`, `Stream`,
-  `PeerKey` and `Endpoint`. A test in CI enforces this. In the spike most modules still use iroh's types
-  directly, so this is work to do.
+  `PeerKey` and `Endpoint`. A test in CI enforces this. `tests/boundary.rs` is that test.
 - The version is pinned exactly. An update is a reviewed change with the whole test suite.
 - No public relay, no address lookup, no port mapping, and **no fallback name servers**: without that last
   setting, iroh asks public resolvers when the system's do not answer (spike §3). A test runs both sides with
@@ -105,7 +104,8 @@ number is part of the registration.
   the gateway's key, so the agent knows whom it talks to from the first packet on.
 - **Revoking** takes effect at once: the gateway closes the key's connections, without a restart.
 - **A second run of the same key is allowed and shown.** It is what a restart looks like, and also what a stolen
-  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error.
+  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error. That happens when the key has 16 connections: the newer run takes the places
+  of the older one, never the other way round.
 
 ### 5. Certificates
 
@@ -154,12 +154,22 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | Connections per key | 16 |
 | Window per visitor | 2 MiB |
 | **Memory for waiting data, in total** | a quarter of the machine's memory, at least 128 MB |
-| A visitor that stops reading | kept for 30 minutes; the longest waiting go first when the memory limit is reached |
+| A visitor that stops reading | kept for 30 minutes; when the memory limit is reached, one goes: of the address with the most of them, the one that has waited longest |
+| Agent handshakes under way | 256 in total, 32 per address |
 | Time until a silent peer counts as gone | 10 s |
 
 The total is new. In the spike memory is bounded only per visitor, and 4,096 stalled ones could take about
-10 GB (spike §3). With a total, a paused video no longer has to be cut off after two minutes. The new figures
-in this table are proposals and have not been tested under load.
+10 GB (spike §3). With a total, a paused video no longer has to be cut off after two minutes. Nobody can see how
+much waits for one visitor, so each one that waits counts with a full window; a gateway with 1 GB of memory has
+room for about 120. The address with the most of them loses one first, because otherwise a single address
+could push out everybody who is only paused.
+
+`lab/waiting.sh` tests the total with 100 visitors on one machine. The other new figures in this table have not
+been tested under load.
+
+**The total covers the gateway, not the agent.** While an origin is slow to read uploads, up to one window per
+visitor waits in the agent's memory. The agent gets its own total together with its limit on bandwidth, in
+step 3.
 
 ### 9. One process
 
@@ -199,7 +209,7 @@ Each step ends with something that can be checked.
 |---|---|
 | 1. Transport behind our own types, several connections, limits in total | the tests pass, and the check that only one module names iroh is on |
 | 2. **Linux, on a real server** | function, throughput, loss and a week's memory are measured between a home network and a small server; a real browser was used |
-| 3. Joining, revoking, reload, status, the bandwidth limit | a person can set up a site from the README alone, in ten minutes |
+| 3. Joining, revoking, reload, status, the agent's limits on bandwidth and memory | a person can set up a site from the README alone, in ten minutes |
 | 4. Certificates against a real authority | issued and renewed in its staging environment; the CAA record tested |
 | 5. `evapod share` and the redirect on port 80 | |
 | 6. `cloudflare` connector complete | tested with the real `cloudflared` |

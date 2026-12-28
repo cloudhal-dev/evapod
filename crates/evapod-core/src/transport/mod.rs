@@ -1,0 +1,397 @@
+//! The connection between a gateway and its agents, in our own types.
+//!
+//! **This folder is the only place that may name iroh.** The test `tests/boundary.rs` checks it, so
+//! that iroh can be replaced without touching the rest (RFC 0001, section 2).
+//!
+//! The endpoint starts from `presets::Minimal`, which sets only the crypto provider: no public
+//! relay, no address lookup service. With the resolver below, the only hosts it contacts are the
+//! system's name servers and the ones in the configuration.
+
+mod relay;
+mod stream;
+
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::Context;
+use futures_util::{Stream, StreamExt};
+use iroh::{
+    EndpointAddr, NetReportConfig, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
+    TransportAddr,
+    dns::DnsResolver,
+    endpoint::{
+        Builder, ConnectionError, IncomingAddr, PortmapperConfig, QuicTransportConfig, VarInt,
+        presets,
+    },
+    tls::CaTlsConfig,
+};
+use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig};
+use rustls::{
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+use serde::Deserialize;
+
+use crate::{
+    config::{Congestion, TransportSettings},
+    wire,
+};
+
+pub use relay::RelayServer;
+pub use stream::{ReadError, RecvStream, SendStream, WriteError};
+
+/// The most visitor connections one connection of an agent carries at once.
+const MAX_VISITOR_STREAMS: u32 = 4_096;
+/// An agent opens one stream, to register. What it sent on more of them would wait in the gateway's
+/// memory, and nobody would read it.
+const MAX_AGENT_STREAMS: u32 = 1;
+
+/// The secret that identifies a gateway or an agent.
+#[derive(Debug, Clone)]
+pub struct SecretKey(iroh::SecretKey);
+
+impl SecretKey {
+    pub fn generate() -> Self {
+        Self(iroh::SecretKey::generate())
+    }
+
+    pub fn public(&self) -> PeerKey {
+        PeerKey(self.0.public())
+    }
+
+    /// What [`FromStr`] reads.
+    pub fn to_hex(&self) -> String {
+        let bytes = self.0.to_bytes();
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+impl FromStr for SecretKey {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        // Without the cause: it could repeat a part of the secret.
+        let key = text.parse().map_err(|_| anyhow::anyhow!("not a key"))?;
+        Ok(Self(key))
+    }
+}
+
+/// The public half of a [`SecretKey`]. It says who a gateway or an agent is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(transparent)]
+pub struct PeerKey(iroh::EndpointId);
+
+impl PeerKey {
+    /// Enough of the key to tell agents apart in a log.
+    pub fn short(&self) -> impl fmt::Display + use<'_> {
+        self.0.fmt_short()
+    }
+}
+
+impl fmt::Display for PeerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Debug for PeerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Where a relay is, for example `https://relay.example.com`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct RelayUrl(iroh::RelayUrl);
+
+impl RelayUrl {
+    pub fn host(&self) -> Option<&str> {
+        self.0.host_str()
+    }
+}
+
+impl FromStr for RelayUrl {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        Ok(Self(text.parse()?))
+    }
+}
+
+impl fmt::Display for RelayUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The relay an endpoint uses when UDP does not get through.
+pub struct Relay<'a> {
+    pub url: &'a RelayUrl,
+    pub ca_file: Option<&'a Path>,
+}
+
+/// One side: the gateway listens on it, an agent dials from it.
+#[derive(Debug, Clone)]
+pub struct Endpoint(iroh::Endpoint);
+
+impl Endpoint {
+    /// For an agent. It accepts no connections.
+    pub async fn dialing(
+        key: SecretKey,
+        relay: Option<Relay<'_>>,
+        settings: &TransportSettings,
+    ) -> anyhow::Result<Self> {
+        let builder = builder(key, relay, settings, MAX_VISITOR_STREAMS)?;
+        Ok(Self(builder.bind().await?))
+    }
+
+    /// For a gateway.
+    pub async fn listening(
+        key: SecretKey,
+        address: SocketAddr,
+        relay: Option<Relay<'_>>,
+        settings: &TransportSettings,
+    ) -> anyhow::Result<Self> {
+        let endpoint = builder(key, relay, settings, MAX_AGENT_STREAMS)?
+            .alpns(vec![wire::ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr(address)?
+            .bind()
+            .await
+            .with_context(|| format!("cannot listen on {address} (UDP)"))?;
+        Ok(Self(endpoint))
+    }
+
+    pub fn key(&self) -> PeerKey {
+        PeerKey(self.0.id())
+    }
+
+    pub fn bound_addresses(&self) -> Vec<SocketAddr> {
+        self.0.bound_sockets()
+    }
+
+    /// Dials `peer` on every address at once and uses the way that works best. Nobody else can
+    /// answer: the handshake proves the key.
+    pub async fn connect(
+        &self,
+        peer: PeerKey,
+        addresses: impl IntoIterator<Item = SocketAddr>,
+        relay: Option<&RelayUrl>,
+    ) -> anyhow::Result<Connection> {
+        let mut target = EndpointAddr::new(peer.0);
+        target
+            .addrs
+            .extend(addresses.into_iter().map(TransportAddr::Ip));
+        if let Some(url) = relay {
+            target = target.with_relay_url(url.0.clone());
+        }
+        anyhow::ensure!(!target.is_empty(), "no address of the gateway is known");
+        Ok(Connection(self.0.connect(target, wire::ALPN).await?))
+    }
+
+    /// The next peer that dials, or `None` once the endpoint is closed. A UDP sender has proved its
+    /// address by then, so nobody makes us spend a handshake with a forged one.
+    pub async fn accept(&self) -> Option<Incoming> {
+        loop {
+            let incoming = self.0.accept().await?;
+            let forgeable = matches!(incoming.remote_addr(), IncomingAddr::Ip(_));
+            if !forgeable || incoming.remote_addr_validated() {
+                return Some(Incoming(incoming));
+            }
+            // An error means that it cannot be asked again. Then it is dropped.
+            let _ = incoming.retry();
+        }
+    }
+
+    /// Closes every connection and waits until the other sides know. The UDP port is free a moment
+    /// after that.
+    pub async fn close(&self) {
+        self.0.close().await;
+    }
+}
+
+/// A peer that dials and is not let in yet.
+pub struct Incoming(iroh::endpoint::Incoming);
+
+impl Incoming {
+    pub async fn accept(self) -> anyhow::Result<Connection> {
+        Ok(Connection(self.0.accept()?.await?))
+    }
+
+    pub fn refuse(self) {
+        self.0.refuse();
+    }
+
+    /// `None` when it comes over the relay.
+    pub fn address(&self) -> Option<IpAddr> {
+        match self.0.remote_addr() {
+            IncomingAddr::Ip(address) => Some(address.ip()),
+            _ => None,
+        }
+    }
+}
+
+/// A connection to one peer. Clones are the same connection.
+#[derive(Debug, Clone)]
+pub struct Connection(iroh::endpoint::Connection);
+
+impl Connection {
+    pub fn peer(&self) -> PeerKey {
+        PeerKey(self.0.remote_id())
+    }
+
+    /// Differs from every other connection of this process.
+    pub fn id(&self) -> usize {
+        self.0.stable_id()
+    }
+
+    pub async fn open(&self) -> Result<(SendStream, RecvStream), Closed> {
+        let (send, recv) = self.0.open_bi().await?;
+        Ok((SendStream(send), RecvStream(recv)))
+    }
+
+    pub async fn accept(&self) -> Result<(SendStream, RecvStream), Closed> {
+        let (send, recv) = self.0.accept_bi().await?;
+        Ok((SendStream(send), RecvStream(recv)))
+    }
+
+    /// `code` is one of [`wire::close`].
+    pub fn close(&self, code: u32, reason: &str) {
+        self.0.close(code.into(), reason.as_bytes());
+    }
+
+    pub async fn closed(&self) -> Closed {
+        self.0.closed().await.into()
+    }
+
+    pub fn close_reason(&self) -> Option<Closed> {
+        self.0.close_reason().map(Into::into)
+    }
+
+    /// The way the packets take now, and again whenever that is looked at anew.
+    pub fn ways(&self) -> impl Stream<Item = Way> + Unpin {
+        self.0.paths_stream().filter_map(|paths| {
+            let selected = paths.iter().find(|path| path.is_selected());
+            let way = selected.map(|path| match path.remote_addr() {
+                TransportAddr::Ip(address) => Way::Direct(*address),
+                TransportAddr::Relay(url) => Way::Relay(RelayUrl(url.clone())),
+                other => Way::Other(format!("{other:?}")),
+            });
+            std::future::ready(way)
+        })
+    }
+}
+
+/// How packets reach the other side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    Direct(SocketAddr),
+    Relay(RelayUrl),
+    Other(String),
+}
+
+impl fmt::Display for Way {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct(address) => write!(f, "direct, {address}"),
+            Self::Relay(url) => write!(f, "over the relay {url}"),
+            Self::Other(way) => f.write_str(way),
+        }
+    }
+}
+
+/// Why a connection is over.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Closed {
+    /// The peer closed it, with one of the codes in [`wire::close`].
+    #[error("closed by the other side: {reason} (code {code})")]
+    ByPeer { code: u64, reason: String },
+    #[error("lost: {0}")]
+    Lost(String),
+}
+
+impl From<ConnectionError> for Closed {
+    fn from(error: ConnectionError) -> Self {
+        match error {
+            ConnectionError::ApplicationClosed(closed) => Self::ByPeer {
+                code: closed.error_code.into_inner(),
+                reason: String::from_utf8_lossy(&closed.reason).into_owned(),
+            },
+            other => Self::Lost(other.to_string()),
+        }
+    }
+}
+
+/// The cryptography of every TLS connection here: ring, with a post-quantum key exchange first.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    iroh::tls::default_provider()
+}
+
+fn builder(
+    key: SecretKey,
+    relay: Option<Relay<'_>>,
+    settings: &TransportSettings,
+    streams_from_peer: u32,
+) -> anyhow::Result<Builder> {
+    let idle = Duration::from_millis(settings.idle_timeout_ms);
+    let congestion: Arc<dyn ControllerFactory + Send + Sync> = match settings.congestion {
+        Congestion::Cubic => Arc::new(CubicConfig::default()),
+        Congestion::Bbr => Arc::new(Bbr3Config::default()),
+    };
+    let transport = QuicTransportConfig::builder()
+        .congestion_controller_factory(congestion)
+        // The default of 100 would make the 101st visitor of a connection wait.
+        .max_concurrent_bidi_streams(streams_from_peer.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window(settings.stream_window_bytes.into())
+        // No limit for the whole connection: with one, a few visitors that stop reading would
+        // use it up and block everybody else. In the gateway `limits::WaitingRoom` bounds the
+        // total instead. An agent has no total yet.
+        .receive_window(VarInt::MAX)
+        .max_idle_timeout(Some(idle.try_into()?))
+        .default_path_max_idle_timeout(idle)
+        .default_path_keep_alive_interval(Duration::from_millis(settings.keep_alive_ms))
+        .build();
+
+    let mut net_report = NetReportConfig::default();
+    // It would ask the relay's port 80, which the gateway does not serve.
+    net_report.captive_portal_check = false;
+
+    let mut builder = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(key.0)
+        .transport_config(transport)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(net_report)
+        // The default resolver asks public ones when the system's do not answer.
+        .dns_resolver(
+            DnsResolver::builder()
+                .with_system_defaults()
+                .disable_fallback()
+                .build(),
+        )
+        .min_relay_protocol_version(RelayProtocolVersion::V3);
+    if let Some(relay) = relay {
+        let url = relay.url.0.clone();
+        let map = RelayMap::empty();
+        map.insert(url.clone(), RelayConfig::new(url, None).into());
+        builder = builder.relay_mode(RelayMode::Custom(map));
+        if let Some(path) = relay.ca_file {
+            builder = builder
+                .ca_tls_config(CaTlsConfig::embedded().with_extra_roots(read_certificates(path)?));
+        }
+    }
+    Ok(builder)
+}
+
+pub fn read_certificates(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    CertificateDer::pem_file_iter(path)
+        .and_then(Iterator::collect)
+        .with_context(|| format!("cannot read certificates from {}", path.display()))
+}

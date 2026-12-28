@@ -1,8 +1,9 @@
 # Sourced by the lab scripts: builds a throwaway setup on loopback and knows how to start its parts.
 #
-#   visitor -> gateway 127.0.0.1:7443 (TCP) -> agent (iroh, UDP 7443) -> origin 127.0.0.1:7080
+#   visitor -> gateway 127.0.0.1:7443 (TCP) -> agent (UDP 7443) -> origin 127.0.0.1:7080
 #   visitor -> direct  127.0.0.1:7444 (the agent's proxy without the tunnel) -> the same origin
 #
+# The spike report was measured with CONNECTIONS=1; the default is now the program's own.
 # Needs macOS for the network shims. Changes nothing outside $RUN.
 
 # Other shells leave BASH_SOURCE empty, and then every path below would point somewhere else.
@@ -81,6 +82,9 @@ ca_file = "$CA"
 
 [limits]
 max_visitors_per_address = 1024
+# All visitors come from one address here.
+new_visitors_per_second = 100000
+new_visitors_burst = 100000
 ${LIMITS:-}
 
 ${TRANSPORT:-}
@@ -103,7 +107,7 @@ agent_config() {
 kind = "evapod"
 secret_key_file = "$RUN/agent.key"
 gateway = { id = "$GATEWAY_ID", addresses = [$addresses]$relay }
-connections = ${CONNECTIONS:-1}
+connections = ${CONNECTIONS:-4}
 
 [[connector.site]]
 hostname = "$SITE"
