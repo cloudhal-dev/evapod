@@ -1,0 +1,5 @@
+; Allows network traffic to this machine only. "localhost" in a profile covers all of its addresses.
+(version 1)
+(allow default)
+(deny network-outbound (remote ip "*:*"))
+(allow network-outbound (remote ip "localhost:*"))

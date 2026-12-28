@@ -1,0 +1,6 @@
+; A process under this profile gets "operation not permitted" for every UDP packet it sends.
+; Everything else stays allowed. Used with sandbox-exec, which needs no root. (Denying incoming UDP
+; too would refuse the socket itself, and then the agent does not start.)
+(version 1)
+(allow default)
+(deny network-outbound (remote udp "*:*"))

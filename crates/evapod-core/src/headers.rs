@@ -1,0 +1,239 @@
+//! Header rules between a visitor and an origin.
+
+use std::net::IpAddr;
+
+use http::{
+    HeaderMap, HeaderName, HeaderValue,
+    header::{CONNECTION, COOKIE, UPGRADE},
+};
+
+/// Headers that say who the visitor is or what they asked for. Origins believe them, so a value
+/// the visitor sent must never arrive. `x-forwarded-*` is matched by its prefix.
+const VISITOR_CLAIMS: &[&str] = &[
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "client-ip",
+    "forwarded",
+    "proxy",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "x-original-host",
+    "x-original-url",
+    "x-real-ip",
+    "x-rewrite-url",
+];
+
+/// Headers about one connection, not the message (RFC 9110 section 7.6.1). `expect` is answered
+/// by the agent itself.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "expect",
+    "http2-settings",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Some origins read `X_Real_IP` and `X-Real-IP` as the same variable.
+fn normalized(name: &HeaderName) -> String {
+    name.as_str().replace('_', "-")
+}
+
+fn is_visitor_claim(name: &HeaderName) -> bool {
+    let name = normalized(name);
+    name.starts_with("x-forwarded-") || VISITOR_CLAIMS.contains(&name.as_str())
+}
+
+fn remove_where(headers: &mut HeaderMap, matches: impl Fn(&HeaderName) -> bool) {
+    let names: Vec<_> = headers
+        .keys()
+        .filter(|name| matches(name))
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
+
+fn remove_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<String> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    remove_where(headers, |name| {
+        HOP_BY_HOP.contains(&name.as_str()) || named.iter().any(|n| n == name.as_str())
+    });
+}
+
+/// True when the request asks to become a WebSocket. No other upgrade is passed on.
+pub fn wants_websocket(headers: &HeaderMap) -> bool {
+    let has = |name: HeaderName, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|value| value.trim().eq_ignore_ascii_case(token))
+    };
+    has(CONNECTION, "upgrade") && has(UPGRADE, "websocket")
+}
+
+fn set_websocket(headers: &mut HeaderMap) {
+    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+}
+
+/// Rewrites a visitor's request headers for the origin. `visitor` comes from the gateway's stream
+/// header, the only source of the visitor's address.
+pub fn rewrite_request(headers: &mut HeaderMap, visitor: IpAddr, host: &str, websocket: bool) {
+    remove_hop_by_hop(headers);
+    remove_where(headers, is_visitor_claim);
+    if websocket {
+        set_websocket(headers);
+    }
+
+    // HTTP/2 may split the cookie over several headers; HTTP/1.1 allows one (RFC 9113 8.2.3).
+    if headers.get_all(COOKIE).iter().nth(1).is_some() {
+        let parts: Vec<_> = headers
+            .get_all(COOKIE)
+            .iter()
+            .map(|v| v.as_bytes())
+            .collect();
+        if let Ok(joined) = HeaderValue::from_bytes(&parts.join(b"; ".as_slice())) {
+            headers.insert(COOKIE, joined);
+        }
+    }
+
+    let value = |text: &str| HeaderValue::from_str(text).expect("a checked name or address");
+    headers.insert(http::header::HOST, value(host));
+    headers.insert("x-forwarded-for", value(&visitor.to_string()));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    headers.insert("x-forwarded-host", value(host));
+}
+
+/// Rewrites an origin's response headers for the visitor.
+pub fn rewrite_response(headers: &mut HeaderMap, websocket: bool) {
+    remove_hop_by_hop(headers);
+    if websocket {
+        set_websocket(headers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                HeaderName::try_from(*name).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn rewritten(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = map(pairs);
+        rewrite_request(
+            &mut headers,
+            "192.0.2.7".parse().unwrap(),
+            "app.example.com",
+            false,
+        );
+        headers
+    }
+
+    #[test]
+    fn a_visitor_cannot_claim_an_address() {
+        let headers = rewritten(&[
+            ("X-Forwarded-For", "10.0.0.1"),
+            ("X-Forwarded-For", "10.0.0.2"),
+            ("X_Forwarded_For", "10.0.0.3"),
+            ("X-Forwarded-Proto", "http"),
+            ("X-Forwarded-Host", "evil.example"),
+            ("X-Forwarded-Anything", "1"),
+            ("X-Real-IP", "10.0.0.4"),
+            ("X_Real_IP", "10.0.0.4"),
+            ("Forwarded", "for=10.0.0.5"),
+            ("CF-Connecting-IP", "10.0.0.6"),
+            ("True-Client-IP", "10.0.0.7"),
+            ("Proxy", "http://evil.example"),
+        ]);
+        let mut left: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "host: app.example.com",
+                "x-forwarded-for: 192.0.2.7",
+                "x-forwarded-host: app.example.com",
+                "x-forwarded-proto: https",
+            ]
+        );
+    }
+
+    #[test]
+    fn hop_by_hop_headers_stay_on_their_hop() {
+        let headers = rewritten(&[
+            ("Connection", "keep-alive, X-Secret-Hop"),
+            ("X-Secret-Hop", "1"),
+            ("Transfer-Encoding", "chunked"),
+            ("TE", "trailers"),
+            ("Upgrade", "h2c"),
+            ("Accept", "text/html"),
+        ]);
+        assert!(headers.contains_key("accept"));
+        for gone in [
+            "connection",
+            "x-secret-hop",
+            "transfer-encoding",
+            "te",
+            "upgrade",
+        ] {
+            assert!(!headers.contains_key(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_connection_header_cannot_remove_what_we_set() {
+        let headers = rewritten(&[("Connection", "x-forwarded-for, host")]);
+        assert_eq!(headers["x-forwarded-for"], "192.0.2.7");
+        assert_eq!(headers["host"], "app.example.com");
+    }
+
+    #[test]
+    fn split_cookies_are_joined() {
+        let headers = rewritten(&[("cookie", "a=1"), ("cookie", "b=2")]);
+        let cookies: Vec<_> = headers.get_all(COOKIE).iter().collect();
+        assert_eq!(cookies, ["a=1; b=2"]);
+    }
+
+    #[test]
+    fn only_a_websocket_upgrade_counts() {
+        let websocket = map(&[
+            ("Connection", "keep-alive, Upgrade"),
+            ("Upgrade", "WebSocket"),
+        ]);
+        assert!(wants_websocket(&websocket));
+        assert!(!wants_websocket(&map(&[
+            ("Connection", "Upgrade"),
+            ("Upgrade", "h2c")
+        ])));
+        assert!(!wants_websocket(&map(&[("Upgrade", "websocket")])));
+    }
+}

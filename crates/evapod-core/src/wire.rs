@@ -1,0 +1,171 @@
+//! What the gateway and the agent say to each other inside their QUIC connection.
+//!
+//! The agent opens one stream and sends [`Register`]; the gateway answers with [`Registered`].
+//! After that the gateway opens one stream per visitor connection. It starts with a
+//! [`VisitorHeader`] and then carries the visitor's bytes unchanged, still encrypted by TLS.
+
+use std::net::{IpAddr, SocketAddr};
+
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// The application protocol. A change to anything in this file needs a new one.
+pub const ALPN: &[u8] = b"evapod/0";
+
+/// Codes sent when a connection is closed.
+pub mod close {
+    pub const SHUTDOWN: u32 = 0;
+    pub const UNKNOWN_KEY: u32 = 1;
+    pub const BAD_REGISTRATION: u32 = 2;
+}
+
+/// Codes sent when a visitor stream is reset.
+pub mod reset {
+    pub const VISITOR_GONE: u32 = 1;
+    pub const AGENT_GONE: u32 = 2;
+}
+
+const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_NAME: usize = 253;
+
+/// The agent's request to serve host names.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Register {
+    pub hostnames: Vec<String>,
+}
+
+/// The gateway's answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registered {
+    pub accepted: Vec<String>,
+    pub refused: Vec<String>,
+}
+
+pub async fn write_message<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    message: &T,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_vec(message)?;
+    anyhow::ensure!(body.len() <= MAX_MESSAGE, "the message is too large");
+    stream.write_u32(body.len() as u32).await?;
+    stream.write_all(&body).await?;
+    Ok(())
+}
+
+pub async fn read_message<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> anyhow::Result<T> {
+    let len = stream.read_u32().await? as usize;
+    anyhow::ensure!(len <= MAX_MESSAGE, "the message is too large");
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// Who a visitor is, as the gateway saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisitorHeader {
+    pub address: SocketAddr,
+    pub server_name: String,
+}
+
+impl VisitorHeader {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + self.server_name.len());
+        // An IPv4 visitor on a dual-stack socket is still an IPv4 visitor.
+        match self.address.ip().to_canonical() {
+            IpAddr::V4(ip) => {
+                out.push(4);
+                out.extend(ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                out.push(6);
+                out.extend(ip.octets());
+            }
+        }
+        out.extend(self.address.port().to_be_bytes());
+        out.push(self.server_name.len() as u8);
+        out.extend(self.server_name.as_bytes());
+        out
+    }
+
+    pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Self> {
+        let ip = match stream.read_u8().await? {
+            4 => {
+                let mut octets = [0; 4];
+                stream.read_exact(&mut octets).await?;
+                IpAddr::from(octets)
+            }
+            6 => {
+                let mut octets = [0; 16];
+                stream.read_exact(&mut octets).await?;
+                IpAddr::from(octets)
+            }
+            other => anyhow::bail!("unknown address family {other}"),
+        };
+        let port = stream.read_u16().await?;
+        let len = stream.read_u8().await? as usize;
+        anyhow::ensure!(len <= MAX_NAME, "the server name is too long");
+        let mut name = vec![0; len];
+        stream.read_exact(&mut name).await?;
+        Ok(Self {
+            address: SocketAddr::new(ip, port),
+            server_name: String::from_utf8(name)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn round_trip(address: &str) -> VisitorHeader {
+        let header = VisitorHeader {
+            address: address.parse().unwrap(),
+            server_name: "app.example.com".into(),
+        };
+        VisitorHeader::read(&mut header.encode().as_slice())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_visitor_header_survives_the_wire() {
+        for address in ["192.0.2.7:50000", "[2001:db8::7]:443"] {
+            let header = round_trip(address).await;
+            assert_eq!(header.address.to_string(), address);
+            assert_eq!(header.server_name, "app.example.com");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mapped_address_becomes_ipv4() {
+        let header = round_trip("[::ffff:192.0.2.7]:50000").await;
+        assert_eq!(header.address.to_string(), "192.0.2.7:50000");
+    }
+
+    #[tokio::test]
+    async fn bad_headers_are_errors() {
+        for bytes in [
+            [].as_slice(),
+            &[5, 1, 2, 3, 4, 0, 80, 0],
+            &[4, 1, 2, 3],
+            &[4, 1, 2, 3, 4, 0, 80, 9, b'a'],
+            &[4, 1, 2, 3, 4, 0, 80, 1, 0xff],
+            &[4, 1, 2, 3, 4, 0, 80, 255],
+        ] {
+            assert!(
+                VisitorHeader::read(&mut &*bytes).await.is_err(),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_claims_to_be_huge_is_refused() {
+        let mut bytes = &[0xff, 0xff, 0xff, 0xff, b'{'][..];
+        assert!(read_message::<Register>(&mut bytes).await.is_err());
+    }
+}
