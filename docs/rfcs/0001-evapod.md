@@ -102,10 +102,12 @@ number is part of the registration.
 - **Joining.** `evapod gateway invite app.example.com` prints a code that works once and for ten minutes.
   `evapod join <code>` makes a key on the agent's machine and sends only the public half. The code carries
   the gateway's key, so the agent knows whom it talks to from the first packet on.
-- **Revoking** takes effect at once: the gateway closes the key's connections, without a restart.
+- **Revoking** takes effect at once: the gateway closes the key's connections, without a restart. Its visitors
+  are cut off with it, and the relay cuts it off too. A key whose names change is cut off for a moment and
+  registers again; no other agent notices.
 - **A second run of the same key is allowed and shown.** It is what a restart looks like, and also what a stolen
-  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error. That happens when the key has 16 connections: the newer run takes the places
-  of the older one, never the other way round.
+  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error. That happens
+  when the key has 16 connections: the newer run takes the places of the older one, never the other way round.
 
 ### 5. Certificates
 

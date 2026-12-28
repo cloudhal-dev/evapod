@@ -333,6 +333,56 @@ async fn an_unknown_key_is_refused_for_good() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rights_change_without_a_restart() {
+    let lab = Lab::new().await;
+    let config = lab.gateway_config();
+    let allowed = config.agents.clone();
+    let gateway = Gateway::start(config).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let mut visitor = lab
+        .handshake(gateway.visitor_address(), SITE)
+        .await
+        .unwrap();
+    let mut other_names = allowed.clone();
+    other_names[0].hostnames = vec!["other.example.com".into()];
+    let served = async |names: &[&str]| {
+        let reached = timeout(PATIENCE, async {
+            while gateway.served() != names {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        reached.await.unwrap();
+    };
+
+    // An invalid list changes nothing, and neither does the same one again.
+    let mut invalid = allowed.clone();
+    invalid[0].hostnames.push("Not.Lower.Case".into());
+    assert!(gateway.allow(&invalid).is_err());
+    gateway.allow(&allowed).unwrap();
+    let request = format!("GET /public HTTP/1.1\r\nhost: {SITE}\r\n\r\n");
+    visitor.write_all(request.as_bytes()).await.unwrap();
+    assert!(visitor.read(&mut [0; 1024]).await.unwrap() > 0);
+
+    // The name goes away at once, and comes back without anybody touching the agent.
+    gateway.allow(&other_names).unwrap();
+    assert!(gateway.served().is_empty());
+    let cut = timeout(PATIENCE, visitor.read(&mut [0; 1024])).await;
+    assert!(!matches!(cut.unwrap(), Ok(length) if length > 0));
+    gateway.allow(&allowed).unwrap();
+    served(&[SITE]).await;
+    let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+    assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+
+    // A revoked key is cut off for good.
+    gateway.allow(&[]).unwrap();
+    assert!(gateway.served().is_empty());
+    let result = timeout(PATIENCE, agent.task).await.unwrap().unwrap();
+    assert!(result.unwrap_err().to_string().contains("does not allow"));
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_agent_does_not_get_a_name_of_somebody_else() {
     let lab = Lab::new().await;
     let mut config = lab.gateway_config();
@@ -521,6 +571,45 @@ async fn the_relay_serves_no_strangers() {
     // gateway behind it never answers.
     assert!(!agent.task.is_finished());
     agent.stop().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_key_loses_the_relay_too() {
+    let lab = Lab::new().await;
+    let (gateway, config) = relay_only(&lab).await;
+    let mut agent = lab.run_agent(config.clone());
+    agent.until(Status::Connected).await;
+    let allowed = lab.gateway_config().agents;
+    gateway.allow(&[]).unwrap();
+    // Sooner than a lost connection would show, so it was told over the relay.
+    let end = timeout(Duration::from_secs(5), agent.task).await;
+    let error = end.unwrap().unwrap().unwrap_err().to_string();
+    assert!(error.contains("does not allow"), "{error}");
+
+    // Somebody with the key who does not go away when told to.
+    gateway.allow(&allowed).unwrap();
+    let url = config.gateway.relay_url.unwrap();
+    let ca = config.gateway.relay_ca_file.unwrap();
+    let relay = transport::Relay {
+        url: &url,
+        ca_file: Some(&ca),
+    };
+    let key = keys::load(&lab.path("agent.key")).unwrap();
+    let settings = TransportSettings::default();
+    let endpoint = Endpoint::dialing(key, Some(relay), &settings)
+        .await
+        .unwrap();
+    let connect = async || {
+        let connect = endpoint.connect(lab.gateway_id, [], Some(&url));
+        matches!(timeout(Duration::from_secs(3), connect).await, Ok(Ok(_)))
+    };
+    assert!(connect().await);
+
+    gateway.allow(&[]).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!connect().await, "the relay still carries its packets");
+    endpoint.close().await;
     gateway.shutdown().await;
 }
 

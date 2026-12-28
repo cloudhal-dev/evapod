@@ -39,18 +39,24 @@ const REFUSE: Duration = Duration::from_secs(1);
 const MAX_HANDSHAKES: usize = 256;
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 32;
 
-/// Which key may serve which host names.
+/// Which key may serve which host names. A name belongs to one key.
 #[derive(Debug, Clone, Default)]
 pub struct AllowList(HashMap<PeerKey, HashSet<String>>);
 
 impl AllowList {
     pub fn new(agents: &[AllowedAgent]) -> anyhow::Result<Self> {
         let mut list = HashMap::<_, HashSet<_>>::new();
+        let mut owners = HashMap::new();
         for agent in agents {
             for hostname in &agent.hostnames {
                 ensure!(
                     !hostname.is_empty() && *hostname == hostname.to_ascii_lowercase(),
                     "the host name {hostname:?} must be in lower case"
+                );
+                let owner = *owners.entry(hostname).or_insert(agent.key);
+                ensure!(
+                    owner == agent.key,
+                    "the host name {hostname:?} is given to two keys"
                 );
                 list.entry(agent.key).or_default().insert(hostname.clone());
             }
@@ -81,9 +87,12 @@ struct Served {
     connection: Connection,
 }
 
-/// The connections of agents, by what is asked of them. The newest one is always last.
+/// Who may serve what, and who does: the connections of agents, by what is asked of them. The newest
+/// one is always last. Both are under one lock, so nobody registers with a right that is being taken
+/// away.
 #[derive(Default)]
 struct Agents {
+    allowed: AllowList,
     by_name: HashMap<String, Vec<Served>>,
     by_key: HashMap<PeerKey, Vec<Served>>,
 }
@@ -99,11 +108,27 @@ impl Agents {
         remove_from(&mut self.by_name, connection.id());
         remove_from(&mut self.by_key, connection.id());
     }
+
+    /// Takes all connections out. The list stays: an agent that comes while the gateway stops must
+    /// not hear that its key is unknown, because then it would never try again.
+    fn take(&mut self) -> Vec<Served> {
+        self.by_name.clear();
+        let by_key = std::mem::take(&mut self.by_key);
+        by_key.into_values().flatten().collect()
+    }
+
+    /// Puts a new list in place of the old one and returns the keys whose rights have changed.
+    fn allow(&mut self, list: AllowList) -> Vec<PeerKey> {
+        let old = std::mem::replace(&mut self.allowed, list);
+        let keys: HashSet<_> = old.0.keys().chain(self.allowed.0.keys()).copied().collect();
+        keys.into_iter()
+            .filter(|key| old.0.get(key) != self.allowed.0.get(key))
+            .collect()
+    }
 }
 
 struct Shared {
-    allowed: AllowList,
-    agents: RwLock<Agents>,
+    agents: Arc<RwLock<Agents>>,
     /// Counts visitors, so the connections of one run take turns.
     turn: AtomicUsize,
     relay: Option<RelayServer>,
@@ -127,12 +152,18 @@ impl Gateway {
     }
 
     async fn start_with_key(config: GatewayConfig, key: SecretKey) -> anyhow::Result<Self> {
-        let allowed = AllowList::new(&config.agents)?;
+        let agents = Arc::new(RwLock::new(Agents {
+            allowed: AllowList::new(&config.agents)?,
+            ..Default::default()
+        }));
         let relay = match &config.relay {
             Some(relay) => {
                 let tls = certs::from_files(&relay.certificate, &[])?;
-                let (gateway, agents) = (key.public(), allowed.clone());
-                let known = move |key: &PeerKey| *key == gateway || agents.knows(key);
+                let (gateway, agents) = (key.public(), agents.clone());
+                let known = move |key: &PeerKey| {
+                    let agents = agents.read().expect("no panic while held");
+                    *key == gateway || agents.allowed.knows(key)
+                };
                 Some(RelayServer::new(&relay.url, tls, known)?)
             }
             None => None,
@@ -161,8 +192,7 @@ impl Gateway {
             "the memory for visitors that read slowly"
         );
         let shared = Arc::new(Shared {
-            allowed,
-            agents: RwLock::default(),
+            agents,
             turn: AtomicUsize::new(0),
             relay,
             limits: config.limits,
@@ -194,6 +224,30 @@ impl Gateway {
         self.endpoint.bound_addresses()
     }
 
+    /// Changes who may serve what. A key that is no longer on the list is cut off at once, together
+    /// with its visitors. One that has other names than before is cut off too and registers again.
+    /// All others notice nothing. After an error the old list still holds.
+    pub fn allow(&self, agents: &[AllowedAgent]) -> anyhow::Result<()> {
+        let list = AllowList::new(agents)?;
+        let mut agents = self.shared.agents.write().expect("no panic while held");
+        for key in agents.allow(list) {
+            let known = agents.allowed.knows(&key);
+            info!(agent = %key.short(), allowed = known, "the rights of an agent have changed");
+            let (code, reason) = match known {
+                true => (close::NAMES_CHANGED, "the host names of this key changed"),
+                false => (close::UNKNOWN_KEY, "this key is not allowed here any more"),
+            };
+            for served in agents.by_key.get(&key).cloned().unwrap_or_default() {
+                served.connection.close(code, reason);
+                agents.remove(&served.connection);
+            }
+            if !known {
+                tokio::spawn(leave_relay(self.shared.clone(), key));
+            }
+        }
+        Ok(())
+    }
+
     /// Host names that have at least one agent now.
     pub fn served(&self) -> Vec<String> {
         let agents = self.shared.agents.read().expect("no panic while held");
@@ -210,8 +264,13 @@ impl Gateway {
     /// for a timeout.
     pub async fn shutdown(mut self) {
         self.stop.cancel();
-        let served = std::mem::take(&mut *self.shared.agents.write().expect("no panic while held"));
-        for served in served.by_key.into_values().flatten() {
+        let served = self
+            .shared
+            .agents
+            .write()
+            .expect("no panic while held")
+            .take();
+        for served in served {
             let reason = "the gateway is stopping";
             served.connection.close(close::SHUTDOWN, reason);
         }
@@ -220,6 +279,19 @@ impl Gateway {
             relay.shutdown().await;
         }
         self.tasks.shutdown().await;
+    }
+}
+
+/// Ends a revoked key's connection to the relay, after a moment in which the agent can still hear
+/// over it why it was cut off.
+async fn leave_relay(shared: Arc<Shared>, key: PeerKey) {
+    tokio::time::sleep(REFUSE).await;
+    // Under the lock, so that a key that has just been allowed again stays.
+    let agents = shared.agents.read().expect("no panic while held");
+    if let Some(relay) = &shared.relay
+        && !agents.allowed.knows(&key)
+    {
+        relay.disconnect(&key);
     }
 }
 
@@ -375,16 +447,18 @@ async fn admit_agent(
 ) -> anyhow::Result<(Connection, Registration)> {
     let connection = incoming.accept().await?;
     let key = connection.peer();
-    if !shared.allowed.knows(&key) {
+    let known = || {
+        let agents = shared.agents.read().expect("no panic while held");
+        agents.allowed.knows(&key)
+    };
+    if !known() {
         connection.close(close::UNKNOWN_KEY, "this key is not allowed here");
         anyhow::bail!("the key {key} is not on the allow-list");
     }
     let (mut send, mut recv) = connection.accept().await?;
     let request: Register = wire::read_message(&mut recv).await?;
-    let answer = shared.allowed.check(&key, request.hostnames);
     // Before the answer, so an agent that hears it is already reachable.
-    let Some(registration) = Registration::new(shared, &connection, request.run, &answer.accepted)
-    else {
+    let Some((registration, answer)) = Registration::new(shared, &connection, request) else {
         connection.close(close::TOO_MANY, "this key has too many connections");
         anyhow::bail!("the key {key} has {MAX_CONNECTIONS} connections already");
     };
@@ -406,14 +480,15 @@ impl Registration {
     fn new(
         shared: Arc<Shared>,
         connection: &Connection,
-        run: u64,
-        hostnames: &[String],
-    ) -> Option<Self> {
+        request: Register,
+    ) -> Option<(Self, Registered)> {
+        let run = request.run;
         let served = Served {
             run,
             connection: connection.clone(),
         };
         let mut agents = shared.agents.write().expect("no panic while held");
+        let answer = agents.allowed.check(&connection.peer(), request.hostnames);
         let same_key = agents.by_key.entry(connection.peer()).or_default();
         if same_key.len() >= MAX_CONNECTIONS.into() {
             let runs: Vec<_> = same_key.iter().map(|served| served.run).collect();
@@ -433,15 +508,16 @@ impl Registration {
             );
         }
         same_key.push(served.clone());
-        for hostname in hostnames {
+        for hostname in &answer.accepted {
             let same_name = agents.by_name.entry(hostname.clone()).or_default();
             same_name.push(served.clone());
         }
         drop(agents);
-        Some(Self {
+        let registration = Self {
             shared,
             connection: connection.clone(),
-        })
+        };
+        Some((registration, answer))
     }
 }
 
@@ -537,5 +613,43 @@ mod tests {
         let key = SecretKey::generate().public();
         assert!(list(&[(key, &["App.Example.com"])]).is_err());
         assert!(list(&[(key, &[""])]).is_err());
+    }
+
+    #[test]
+    fn a_name_belongs_to_one_key() {
+        let (a, b) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        assert!(list(&[(a, &["a.example"]), (b, &["a.example"])]).is_err());
+        assert!(list(&[(a, &["a.example"]), (a, &["a.example", "b.example"])]).is_ok());
+    }
+
+    #[test]
+    fn a_gateway_that_stops_still_knows_its_agents() {
+        let key = SecretKey::generate().public();
+        let mut agents = Agents::default();
+        agents.allow(list(&[(key, &["a.example"])]).unwrap());
+        agents.take();
+        assert!(agents.allowed.knows(&key));
+    }
+
+    #[test]
+    fn only_keys_with_other_rights_are_touched() {
+        let [a, b, c, d] = [(); 4].map(|()| SecretKey::generate().public());
+        let mut agents = Agents::default();
+        let old: &[(_, &[&str])] = &[
+            (a, &["a.example"]),
+            (b, &["b.example"]),
+            (c, &["c.example"]),
+        ];
+        agents.allow(list(old).unwrap());
+        let new: &[(_, &[&str])] = &[
+            (a, &["a.example"]),
+            (b, &["b2.example"]),
+            (d, &["c.example"]),
+        ];
+        let changed: HashSet<_> = agents.allow(list(new).unwrap()).into_iter().collect();
+        assert_eq!(changed, HashSet::from([b, c, d]));
     }
 }

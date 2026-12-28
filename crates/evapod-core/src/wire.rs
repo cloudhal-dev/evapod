@@ -23,6 +23,8 @@ pub mod close {
     pub const TOO_MANY: u32 = 2;
     /// A newer run of the same key needed the place.
     pub const PUSHED_ASIDE: u32 = 3;
+    /// The key may now serve other host names than before. The agent should register again.
+    pub const NAMES_CHANGED: u32 = 4;
 }
 
 /// Codes sent when a visitor stream is reset.

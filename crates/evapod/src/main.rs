@@ -11,14 +11,15 @@ use evapod_core::{
 };
 use tokio::{signal, sync::watch};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "\
 evapod: a tunnel with your own gateway (spike, not for use)
 
   evapod keygen <file>     create a secret key and print its public key
-  evapod gateway <config>  forward visitors to the agents that serve their host names
+  evapod gateway <config>  forward visitors to the agents that serve their host names;
+                           SIGHUP makes it read the list of agents again
   evapod run <config>      serve the sites in the configuration
 
 EVAPOD_LOG sets the log level, for example EVAPOD_LOG=debug.";
@@ -57,9 +58,33 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 async fn gateway(file: &Path) -> anyhow::Result<()> {
     let config: GatewayConfig = config::load(file)?;
     let gateway = Gateway::start(config).await?;
-    stop_signal().await?;
+    tokio::select! {
+        result = stop_signal() => result?,
+        result = reload_on_signal(file, &gateway) => result?,
+    }
     gateway.shutdown().await;
     Ok(())
+}
+
+/// Reads the list of agents again at every SIGHUP. Returns only for an error.
+async fn reload_on_signal(file: &Path, gateway: &Gateway) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut hangup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
+        while hangup.recv().await.is_some() {
+            let config = config::load::<GatewayConfig>(file);
+            match config.and_then(|config| gateway.allow(&config.agents)) {
+                Ok(()) => info!("read the list of agents again; everything else needs a restart"),
+                Err(error) => error!(
+                    error = format!("{error:#}"),
+                    "the configuration is not valid, so nothing has changed"
+                ),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, gateway);
+    std::future::pending().await
 }
 
 async fn run(file: &Path) -> anyhow::Result<()> {
