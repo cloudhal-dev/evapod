@@ -23,7 +23,7 @@ use evapod_core::{
     join, keys,
     state::State,
     status::{self, Report},
-    transport::{self, Endpoint, PeerKey, RelayUrl},
+    transport::{self, Endpoint, PeerKey, RelayUrl, Way},
     wire,
 };
 use http::{Request, StatusCode};
@@ -641,13 +641,20 @@ async fn a_revoked_key_loses_the_relay_too() {
         .unwrap();
     let connect = async || {
         let connect = endpoint.connect(lab.gateway_id, [], Some(&url));
-        matches!(timeout(Duration::from_secs(3), connect).await, Ok(Ok(_)))
+        timeout(Duration::from_secs(3), connect).await.ok()?.ok()
     };
-    assert!(connect().await);
+    assert!(connect().await.is_some());
 
     gateway.allow(&[]).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(!connect().await, "the relay still carries its packets");
+    // While it was connected it may have learnt the gateway's own address. There it is let in just far
+    // enough to be told that its key is unknown, and that says nothing about the relay.
+    if let Some(connection) = connect().await {
+        let way = connection.way();
+        assert!(matches!(way, Some(Way::Direct(_))), "still let in: {way:?}");
+        let end = timeout(PATIENCE, connection.closed()).await.unwrap();
+        assert!(end.to_string().contains("not allowed"), "{end}");
+    }
     endpoint.close().await;
     gateway.shutdown().await;
 }
@@ -898,9 +905,18 @@ async fn the_longest_waiting_visitor_makes_room_for_the_next() {
         let handshake = lab.handshake(gateway.visitor_address(), SITE);
         let mut visitor = handshake.await.unwrap();
         visitor.write_all(request.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // Until everything on the way is full and it counts as waiting.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
         visitors.push(visitor);
     }
+    // Reading before that would save the first one, and a slow machine needs a while.
+    let one_left = async {
+        while !matches!(ask(&lab, "gateway.key").await, Ok(Report::Gateway(g)) if g.visitors == 1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let one_left = timeout(PATIENCE, one_left).await;
+    one_left.expect("the second one takes the place of the first");
     let mut received = Vec::new();
     let end = timeout(PATIENCE, visitors[0].read_to_end(&mut received));
     assert!(end.await.unwrap().is_err(), "the first one had to go");
