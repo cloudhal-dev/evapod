@@ -399,7 +399,17 @@ async fn an_agent_comes_back_after_the_gateway_restarts() {
 
     gateway.shutdown().await;
     agent.until(Status::Waiting).await;
-    let gateway = Gateway::start(config).await.unwrap();
+    // The transport lets go of the UDP port a few milliseconds after it has closed. That matters
+    // only here, where both gateways are one process.
+    let gateway = timeout(PATIENCE, async {
+        loop {
+            match Gateway::start(config.clone()).await {
+                Ok(gateway) => break gateway,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    });
+    let gateway = gateway.await.unwrap();
     agent.until(Status::Connected).await;
     let (status, _) = lab
         .visit(gateway.visitor_address(), SITE, get("/public"))
