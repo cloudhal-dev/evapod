@@ -1,0 +1,215 @@
+# RFC 0001: evapod
+
+- Status: **Proposed**, 2026-12-28. Nothing here is accepted, and nothing is released.
+- Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
+
+## Summary
+
+evapod puts a web server that runs on your own machine on a public host name, without opening a port at
+home. A **gateway** on any server with a public address forwards visitors by host name. An **agent** next to
+your web server dials out to it, holds the certificate and passes requests on.
+
+It is one program under Apache-2.0. It needs no account anywhere and no service run by its authors. A person
+who would rather use Cloudflare can choose that as the way out instead, with the same configuration for the
+sites.
+
+## Goals
+
+1. **Nobody is stranded.** Whoever loses one way out, whatever the reason, can move to the other by changing
+   the connector and the DNS record. The rules for the sites stay as they are.
+2. **The gateway cannot read the traffic it forwards.** The exact promise is in "What we promise".
+3. **It works where UDP does not**, without anybody configuring that.
+4. **It says what it does.** Which connector, which way, which names, which key: always visible.
+5. **Two uses, one program:** a site that stays up, and a page shown to somebody for an hour.
+
+## Not in the first version
+
+- Visitors over HTTP/3, raw TCP or UDP services, and wildcard certificates.
+- Load sharing between machines, and more than one gateway for a name.
+- User accounts, access control in front of a site, a web interface.
+- Any fallback from one connector to the other that happens by itself.
+
+## Terms
+
+| Word | Meaning |
+|---|---|
+| Gateway | the public side; runs on a server of yours |
+| Agent | the private side; runs next to the web server |
+| Origin | the web server itself, usually on `localhost` |
+| Connector | how an agent reaches the public: `evapod` or `cloudflare` |
+| Run | one start of an agent, until it stops |
+
+## Design
+
+### 1. Connectors are a closed list, and a person chooses
+
+`evapod` uses a gateway. `cloudflare` starts `cloudflared` as a child process and keeps it running. The
+configuration names exactly one, and evapod **never changes it by itself**: a silent change would send
+visitors through a company or a server that the person did not choose.
+
+What evapod does instead is say so. When a connector has been down for a minute, the log and `evapod status`
+name the reason, and the steps for moving to the other one. **The DNS record is the limit:** a name points to
+one way out, so a move takes as long as DNS does. evapod checks where a name points and shows it.
+
+For `cloudflare`, the person installs `cloudflared`; evapod never downloads it. evapod checks its version at
+the start and refuses one older than a documented minimum. The token is read from a private file and never put
+on a command line. The child must not outlive its parent: on Linux the kernel can end it, elsewhere evapod
+looks for a leftover child when it starts.
+
+### 2. iroh carries the connection, behind one module
+
+iroh gives three things that this design needs: a peer is identified by its public key, a relay carries the
+traffic when UDP is blocked, and a change between the two does not end the connection. The topology does not
+need the rest of it, because the gateway has a public address (spike §5).
+
+We use it as a library, unmodified, and keep the way out open:
+
+- **Only the transport module may name a type of iroh.** The rest sees our own `Connection`, `Stream`,
+  `PeerKey` and `Endpoint`. A test in CI enforces this. In the spike the gateway and the agent still use iroh's types
+  directly, so this is work to do.
+- The version is pinned exactly. An update is a reviewed change with the whole test suite.
+- No public relay, no address lookup, no port mapping, and **no fallback name servers**: without that last
+  setting, iroh asks public resolvers when the system's do not answer (spike §3). A test runs both sides with
+  every other address forbidden.
+- We replace it with a plain QUIC library and our own TCP fallback if an advisory stays unfixed for
+  more than 14 days, or if two updates in a year break the pinned interface.
+
+### 3. Several connections per agent
+
+With one connection, all visitors of an agent share the damage of every lost packet: at 1% loss and a 54 ms
+round trip they got 0.3 MB/s together. Four connections gave four visitors three to five times as much
+(spike §11). So an agent keeps **four connections by default**, and 1 to 16 can be configured.
+
+That does not help a single visitor. BBR congestion control does, and it was faster in nearly every transfer,
+but it varied by a factor of ten and dropped after a pause for reasons we do not know. **Cubic stays the
+default until step 2 has compared both on a real network**, including what BBR does to other traffic on a home line.
+The setting exists from the start.
+
+The gateway gives each new visitor to the next connection of the agent's **newest run**. An older run is used
+only when the newest one takes nobody, because an agent that was killed looks alive until its timeout. The run
+number is part of the registration.
+
+### 4. Names, keys and joining
+
+- **One name belongs to one key.** Two keys for a name are a configuration error.
+- **Joining.** `evapod gateway invite app.example.com` prints a code that works once and for ten minutes.
+  `evapod join <code>` makes a key on the agent's machine and sends only the public half. The code carries
+  the gateway's key, so the agent knows whom it talks to from the first packet on.
+- **Revoking** takes effect at once: the gateway closes the key's connections, without a restart.
+- **A second run of the same key is allowed and shown.** It is what a restart looks like, and also what a stolen
+  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error.
+
+### 5. Certificates
+
+- The agent orders its own certificate with ACME TLS-ALPN-01, through the gateway and without access to the
+  DNS (spike §6). Let's Encrypt is the default; the directory can be changed.
+- Before it orders, it checks that the name points to the gateway. If not, it says which record is missing,
+  and tries again with growing pauses. Failed orders count against limits.
+- `evapod status` shows the CAA record with `accounturi` that ties the name to this agent's ACME account.
+  It is one DNS entry, and the best protection against what the next section admits.
+- The account key and the certificate live in a folder that only the owner can read. An agent refuses to
+  order when that folder cannot be written, because it would order again on every start.
+
+### 6. What we promise
+
+> The gateway forwards encrypted connections. It has no certificate for your site, and it cannot read what
+> passes through it. It does see who connects, to which name, when and how much.
+>
+> Whoever takes control of the gateway or of the DNS could obtain a certificate of their own and answer in
+> your place. The CAA record we show you prevents that at every authority that honours `accounturi`.
+
+The README, the website and the command use this wording and no stronger one.
+
+A consequence: **when no agent is connected, a visitor sees the browser's own error page.** A page of ours would
+need a certificate on the gateway. We keep the promise and accept the ugly page.
+
+### 7. Requests
+
+- Rules are fixed at the start: a path prefix and an origin on `http://`. What no rule names is a 404.
+- **A path with a dot segment has no origin**, encoded or not. The rule would look at one path and
+  the origin might open another. The review of the spike found this.
+- Headers that claim who the visitor is are removed and set again from what the gateway saw.
+- A request for another name on the same connection gets 421.
+- On port 80 the gateway answers with a redirect to HTTPS and nothing else.
+
+### 8. Limits
+
+| What | First version |
+|---|---|
+| Time and size of the ClientHello | 5 s, 16 KB |
+| Visitors | 4,096 in total, 256 per IPv4 address or IPv6 /64 |
+| New visitors per address | 50 per second, with a burst of 200 |
+| Connections per key | 16 |
+| Window per visitor | 2 MiB |
+| **Memory for waiting data, in total** | a quarter of the machine's memory, at least 128 MB |
+| A visitor that stops reading | kept for 30 minutes; the longest waiting go first when the memory limit is reached |
+| Time until a silent peer counts as gone | 10 s |
+
+The total is new. In the spike memory is bounded only per visitor, and 4,096 stalled ones could take about
+10 GB (spike §3). With a total, a paused video no longer has to be cut off after two minutes. The new figures
+in this table are proposals and have not been tested under load.
+
+### 9. One process
+
+Forwarding, the QUIC listener and the relay share a process. Moving the relay out would not protect the rest:
+the QUIC listener is open to everybody as well, and one of the advisories hit exactly that (spike §7). So a crash
+is answered by a restart from the service manager, and agents come back within the timeout. The relay is on
+only when it is configured, and lets in only known keys.
+
+### 10. Updates
+
+The usual tools do not know iroh's advisories (spike §7). So:
+- a daily CI job reads the advisory lists of iroh and noq and opens an issue for each new one;
+- a fix for a high or critical one is released within 72 hours;
+- releases are signed, and the command verifies one before it replaces itself;
+- `evapod gateway` says when it is out of date. It updates itself only when asked to, or when the
+  owner has switched that on.
+
+### 11. Protocol versions
+
+The application protocol name carries the version. A gateway speaks its own version and the one before it for
+at least six months, so a gateway can always be updated first. Until the first release, versions change
+without that promise.
+
+### 12. A page for an hour
+
+`evapod share 3000` publishes a local port under a random name below the gateway's own domain, until the
+command ends. It needs one wildcard DNS record for the gateway and no wildcard certificate, because each
+name gets its own. Two things to know: names in certificates are public, so a random name is **not a secret**;
+and an authority limits how many certificates a domain gets per week, so each agent gets one such name and
+keeps it.
+
+## Order of work
+
+Each step ends with something that can be checked.
+
+| Step | Done when |
+|---|---|
+| 1. Transport behind our own types, several connections, limits in total | the tests pass, and the check that only one module names iroh is on |
+| 2. **Linux, on a real server** | function, throughput, loss and a week's memory are measured between a home network and a small server; a real browser was used |
+| 3. Joining, revoking, reload, status | a person can set up a site from the README alone, in ten minutes |
+| 4. Certificates against a real authority | issued and renewed in its staging environment; the CAA record tested |
+| 5. `evapod share` and the redirect on port 80 | |
+| 6. `cloudflare` connector complete | tested with the real `cloudflared` |
+| 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity |
+| 8. First public release, 0.1 | steps 1 to 7 |
+
+Step 2 can still change this design. Nothing about speed is promised before it.
+
+## Alternatives
+
+- **A plain QUIC library and our own TCP fallback.** Fewer packages and less foreign code, but the identity
+  check and the fallback would be ours to write and keep secure. It is the planned exit, not the start.
+- **Go.** The proxy, the certificates, cross-builds and vulnerability tools are easier there. The connection
+  between gateway and agent, which is the hard part, would be ours to write (spike §5).
+- **Certificates on the gateway.** Simpler, with a readable error page, and the gateway reads everything. It is
+  the reason not to.
+- **Changing connectors automatically.** It cannot work without control of the DNS, and it would route visitors
+  through somebody the owner did not choose.
+
+## Open questions
+
+1. Windows: in the first release, or later? Nothing was tried there.
+2. Is a week long enough for step 2, and on which server?
+3. Cubic or BBR (section 3), decided by step 2.
+4. Does an agent need its own limit on bandwidth, so that visitors cannot fill a home connection?
