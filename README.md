@@ -27,8 +27,8 @@ other: you change the connector and the DNS record, and the rules for your sites
 
 ## Setting up a site
 
-This works today, but with certificates from a test directory that browsers do not trust. Real ones come with
-step 4 of the roadmap.
+Ordering and renewing certificates is tested with the test server of Let's Encrypt, on one machine. Nobody has
+tried it with a real authority yet; that is what is left of step 4 of the roadmap.
 
 **On the server**, a file `gateway.toml`:
 
@@ -68,6 +68,10 @@ evapod join <code> http://127.0.0.1:3000 my-agent
 ```bash
 evapod run my-agent/agent.toml
 ```
+
+The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and renews it by itself. It makes an
+account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
+for you. It orders only when the name leads to it, because failed orders count against limits.
 
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
 record points to the gateway:
@@ -120,8 +124,11 @@ development servers refuse a name they do not know; there it has to be added to 
 > passes through it. It does see who connects, to which name, when and how much.
 >
 > Whoever takes control of the gateway or of the DNS could obtain a certificate of their own and answer in
-> your place. A CAA record that names your ACME account prevents that at every authority that honours
-> `accounturi`.
+> your place. A CAA record that names your ACME account prevents that for the gateway, at every authority that
+> honours `accounturi`. Nothing prevents it for the DNS, because whoever controls it can change the record.
+
+`evapod status` shows that record as soon as the agent has an account. Add it to your DNS, and keep the folder
+`acme` next to `agent.toml`: with a new account you need a new record.
 
 The connection between agent and gateway always uses a post-quantum key exchange (X25519MLKEM768), and so does
 every visitor whose browser can. What somebody records today stays unreadable for a later quantum computer. Keys

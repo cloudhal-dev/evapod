@@ -77,6 +77,9 @@ pub struct SiteReport {
     /// The gateway sends its visitors here.
     pub served: bool,
     pub certificate: CertificateState,
+    /// The DNS record that lets only this agent's account at the certificate authority get
+    /// certificates for the name. Nobody has looked whether it is there.
+    pub caa: Option<String>,
 }
 
 /// Visitor connections of one agent. Those that never finished their TLS handshake are in `now` only.

@@ -148,7 +148,7 @@ fn stage(report: &AgentReport) -> Stage {
     }
     for site in &report.sites {
         match &site.certificate {
-            CertificateState::Files | CertificateState::Issued => {}
+            CertificateState::Files | CertificateState::Issued { .. } => {}
             CertificateState::Ordered => return Stage::Certificate,
             CertificateState::Problem(problem) => return Stage::NoCertificate(problem.clone()),
         }
@@ -193,7 +193,7 @@ async fn tell(socket: PathBuf, config: EvapodConfig, origin: String) {
                     .any(|site| is_for_tests(&site.certificate))
                 {
                     eprintln!(
-                        "Browsers warn about it: the certificate is from a test directory for now."
+                        "Browsers warn about it: the certificate is from the directory for tests."
                     );
                 }
                 was_ready = true;
@@ -204,7 +204,7 @@ async fn tell(socket: PathBuf, config: EvapodConfig, origin: String) {
 }
 
 fn is_for_tests(certificate: &CertificateConfig) -> bool {
-    matches!(certificate, CertificateConfig::Acme(acme) if acme.directory_url == join::ACME_DIRECTORY)
+    matches!(certificate, CertificateConfig::Acme(acme) if acme.directory_url == config::LETS_ENCRYPT_STAGING)
 }
 
 #[cfg(test)]
@@ -246,6 +246,7 @@ mod tests {
                 hostname: "a.example".into(),
                 served: false,
                 certificate: CertificateState::Ordered,
+                caa: None,
             }],
             visitors: VisitorCounts::default(),
             bandwidth: BandwidthConfig::default(),
@@ -257,7 +258,10 @@ mod tests {
         assert_eq!(stage(&report), Stage::Certificate);
         report.sites[0].certificate = CertificateState::Problem("x".into());
         assert_eq!(stage(&report), Stage::NoCertificate("x".into()));
-        report.sites[0].certificate = CertificateState::Issued;
+        report.sites[0].certificate = CertificateState::Issued {
+            until: 1,
+            problem: Some("not renewed".into()),
+        };
         assert_eq!(stage(&report), Stage::Ready);
     }
 }

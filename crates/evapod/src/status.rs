@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, fmt::Write, net::IpAddr, path::Path, time::Dura
 
 use anyhow::ensure;
 use evapod_core::{
+    certs::CertificateState,
     config::{self, Config, ConnectorConfig, EvapodConfig},
     connector::Status,
     state::now,
@@ -104,9 +105,37 @@ fn agent(text: &mut String, report: &AgentReport, now: u64) -> std::fmt::Result 
             false => "the gateway does not send its visitors here",
         };
         writeln!(text, "  {served}")?;
-        writeln!(text, "  certificate: {}", site.certificate)?;
+        writeln!(
+            text,
+            "  certificate: {}",
+            certificate(&site.certificate, now)
+        )?;
+        if let Some(caa) = &site.caa {
+            writeln!(
+                text,
+                "  This DNS record lets only this agent get a certificate for the name, at every authority \
+                 that honours it:\n    {caa}"
+            )?;
+        }
     }
     Ok(())
+}
+
+fn certificate(state: &CertificateState, now: u64) -> String {
+    match state {
+        CertificateState::Files => "from files".into(),
+        CertificateState::Ordered => "not there yet".into(),
+        CertificateState::Issued { until, problem } => {
+            let left = format!("valid for another {}", duration(*until, now));
+            match problem {
+                None => format!("{left}, and renewed by itself"),
+                Some(problem) => format!("{left}, but the last try to renew it failed: {problem}"),
+            }
+        }
+        CertificateState::Problem(problem) => {
+            format!("none yet; the agent tries again by itself: {problem}")
+        }
+    }
 }
 
 fn cloudflare(text: &mut String, report: &CloudflareReport, now: u64) -> std::fmt::Result {
@@ -225,7 +254,6 @@ async fn addresses(name: &str) -> BTreeSet<IpAddr> {
 #[cfg(test)]
 mod tests {
     use evapod_core::{
-        certs::CertificateState,
         config::BandwidthConfig,
         status::{ServingAgent, SiteReport, VisitorCounts},
     };
@@ -255,7 +283,11 @@ mod tests {
             sites: vec![SiteReport {
                 hostname: "app.example.com".into(),
                 served: false,
-                certificate: CertificateState::Files,
+                certificate: CertificateState::Issued {
+                    until: 100 + 2 * 3600 + 60 + 86400 * 30,
+                    problem: None,
+                },
+                caa: Some("app.example.com. CAA 0 issue \"ca.example\"".into()),
             }],
             visitors: VisitorCounts::default(),
             bandwidth: BandwidthConfig {
@@ -270,9 +302,26 @@ mod tests {
             "  no connection\n",
             "Bandwidth limit to visitors: 20 Mbit/s\n",
             "  the gateway does not send its visitors here\n",
+            "  certificate: valid for another 30 d 0 h, and renewed by itself\n",
+            "\n    app.example.com. CAA 0 issue \"ca.example\"\n",
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");
         }
+    }
+
+    #[test]
+    fn a_failed_renewal_does_not_hide_that_the_certificate_is_valid() {
+        let problem = Some("the authority took too long".into());
+        let state = CertificateState::Issued {
+            until: 7200,
+            problem,
+        };
+        let text = certificate(&state, 0);
+        assert_eq!(
+            text,
+            "valid for another 2 h 0 min, but the last try to renew it failed: the authority took \
+             too long"
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::{
-    config::{AllowedAgent, GatewayConfig, IngressConfig, TransportSettings},
+    config::{AllowedAgent, GatewayConfig, IngressConfig, LETS_ENCRYPT_STAGING, TransportSettings},
     gateway::AllowList,
     ingress::Ingress,
     keys,
@@ -26,9 +26,6 @@ use crate::{
 pub const VALID: Duration = Duration::from_secs(10 * 60);
 const ANSWER: Duration = Duration::from_secs(20);
 const PREFIX: &str = "evapod1-";
-/// Let's Encrypt's test directory. Its certificates are not trusted by browsers, and mistakes there
-/// cost nothing. The real one takes its place when step 4 of the roadmap has tried it.
-pub const ACME_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 /// What the owner of the gateway gives to the owner of the agent. It is a secret until it is used.
 pub struct Code {
@@ -254,11 +251,15 @@ fn agent_file(
     }
     file += "\n# So that visitors cannot fill your internet connection, in megabits per second:\n\
              # [connector.bandwidth]\n# to_visitors_mbit = 20\n# from_visitors_mbit = 50\n";
+    file += &format!(
+        "\n# The certificates come from Let's Encrypt. For trying things out without its limits, add this to\n\
+         # `certificate`; browsers do not trust the certificates from there:\n\
+         # directory_url = \"{LETS_ENCRYPT_STAGING}\"\n"
+    );
     for hostname in &code.details.hostnames {
         file += &format!(
             "\n[[connector.site]]\nhostname = {}\ningress = [{{ origin = {} }}]\n\
-             # A test directory: browsers do not trust its certificates.\n\
-             certificate = {{ from = \"acme\", directory_url = \"{ACME_DIRECTORY}\", cache_dir = {} }}\n",
+             certificate = {{ from = \"acme\", cache_dir = {} }}\n",
             text(hostname),
             text(origin),
             path(&folder.join("acme"))?,
@@ -270,7 +271,7 @@ fn agent_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, ConnectorConfig};
+    use crate::config::{AgentConfig, CertificateConfig, ConnectorConfig, LETS_ENCRYPT};
 
     fn code() -> Code {
         Code {
@@ -323,6 +324,10 @@ mod tests {
         assert_eq!(config.secret_key_file, folder.join("agent.key"));
         assert_eq!(config.gateway.id, code.gateway);
         assert_eq!(config.sites[1].hostname, "b.example.com");
+        let CertificateConfig::Acme(acme) = &config.sites[0].certificate else {
+            panic!("the wrong certificate");
+        };
+        assert_eq!(acme.directory_url, LETS_ENCRYPT);
         // And so can the part that is only proposed.
         let text = text
             .replace("# [", "[")

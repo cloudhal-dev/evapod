@@ -143,6 +143,7 @@ impl Agent {
                 hostname: site.hostname.clone(),
                 served: served(&site.hostname),
                 certificate: site.certificate.state(),
+                caa: site.certificate.caa(),
             })
             .collect();
         sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));

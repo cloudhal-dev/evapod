@@ -4,6 +4,7 @@
 //! encrypted, to the agent that serves the host name. [`agent`] runs next to the origin, dials out
 //! to the gateway, terminates TLS and proxies HTTP. [`connector`] is what the command line starts.
 
+mod acme;
 pub mod agent;
 pub mod bandwidth;
 pub mod certs;
