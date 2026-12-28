@@ -38,6 +38,8 @@ On both:
   evapod status [--json] <config>             show how the running gateway or agent is doing; ends
                                               with an error when the agent is not connected
   evapod keygen <file>                        create a secret key and print its public key
+  evapod help                                 show this
+  evapod version                              show the version
 
 EVAPOD_LOG sets the log level, for example EVAPOD_LOG=debug.";
 
@@ -54,6 +56,8 @@ fn main() -> anyhow::Result<()> {
     let words: Vec<_> = arguments.iter().map(|word| word.to_str()).collect();
     let file = |index: usize| PathBuf::from(&arguments[index]);
     match words.as_slice() {
+        [Some("help" | "--help" | "-h")] | [.., Some("--help" | "-h")] => println!("{USAGE}"),
+        [Some("version" | "--version" | "-V")] => println!("evapod {}", env!("CARGO_PKG_VERSION")),
         [Some("keygen"), _] => println!("{}", keys::create(&file(1))?),
         [Some("gateway"), Some("invite"), _, hostnames @ ..] => {
             let hostnames = hostnames.iter().map(|name| name.map(Into::into));
