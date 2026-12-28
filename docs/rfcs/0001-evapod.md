@@ -149,7 +149,8 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
   the origin might open another. The review of the spike found this.
 - Headers that claim who the visitor is are removed and set again from what the gateway saw.
 - A request for another name on the same connection gets 421.
-- On port 80 the gateway answers with a redirect to HTTPS and nothing else.
+- On port 80 the gateway answers with a redirect to HTTPS and nothing else, and only for names that somebody
+  may serve. It listens there only when the configuration says so.
 
 ### 8. Limits
 
@@ -218,6 +219,11 @@ command ends. It needs one wildcard DNS record for the gateway and no wildcard c
 name gets its own. Two things to know: names in certificates are public, so a random name is **not a secret**;
 and an authority limits how many certificates a domain gets per week, so each agent gets one such name and
 keeps it.
+
+The name comes with a code, like any other (section 4): `evapod gateway invite --share` makes one of 60 random
+bits. So the owner of the gateway decides who can share, sees it in `evapod gateway agents` and can take it back.
+Only one `evapod share` runs at a time for a name, because two would take turns with the visitors.
+`lab/page.sh` tries all of this.
 
 ### 13. Post-quantum cryptography
 

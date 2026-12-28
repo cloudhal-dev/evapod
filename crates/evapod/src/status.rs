@@ -176,7 +176,7 @@ fn duration(now: u64, since: u64) -> String {
 
 /// Compares the DNS records of the sites with those of the gateway. Visitors come only when they
 /// agree, and nothing else in the report would show it.
-async fn where_names_point(config: &EvapodConfig) -> String {
+pub async fn where_names_point(config: &EvapodConfig) -> String {
     let relay = config.gateway.relay_url.as_ref();
     let relay = relay.and_then(|url| Some(format!("{}:443", url.host()?)));
     let mut gateway = BTreeSet::new();
@@ -225,6 +225,7 @@ async fn addresses(name: &str) -> BTreeSet<IpAddr> {
 #[cfg(test)]
 mod tests {
     use evapod_core::{
+        certs::CertificateState,
         config::BandwidthConfig,
         status::{ServingAgent, SiteReport, VisitorCounts},
     };
@@ -254,7 +255,7 @@ mod tests {
             sites: vec![SiteReport {
                 hostname: "app.example.com".into(),
                 served: false,
-                certificate: "from files".into(),
+                certificate: CertificateState::Files,
             }],
             visitors: VisitorCounts::default(),
             bandwidth: BandwidthConfig {

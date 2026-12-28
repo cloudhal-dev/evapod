@@ -14,6 +14,9 @@ evapod-core = { path = "crates/evapod-core" }
 
 anyhow = "1"
 bytes = "1"
+# iroh-relay brings it along anyway.
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
 http = "1"
 http-body = "1"
 http-body-util = "0.1.5"

@@ -182,6 +182,7 @@ impl Lab {
         GatewayConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             quic_listen: "127.0.0.1:0".parse().unwrap(),
+            redirect_listen: None,
             secret_key_file: self.path("gateway.key"),
             status_socket: None,
             relay: None,
@@ -749,8 +750,59 @@ fn join_config(lab: &Lab) -> GatewayConfig {
     config.join = Some(JoinConfig {
         state_dir: lab.path("state"),
         addresses: vec![],
+        share_domain: None,
     });
     config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn port_80_only_sends_visitors_to_https() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.redirect_listen = Some("127.0.0.1:0".parse().unwrap());
+    // Without an agent: the name is ours all the same.
+    let gateway = Gateway::start(config).await.unwrap();
+    let ask = async |request: String| {
+        let address = gateway.redirect_address().unwrap();
+        let mut visitor = TcpStream::connect(address).await.unwrap();
+        visitor.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let end = visitor.read_to_string(&mut answer);
+        timeout(PATIENCE, end).await.unwrap().unwrap();
+        answer
+    };
+    let answer = ask(format!("GET /a?b=c HTTP/1.1\r\nhost: {SITE}\r\n\r\n")).await;
+    assert!(answer.starts_with("HTTP/1.1 308 "), "{answer}");
+    let location = format!("location: https://{SITE}/a?b=c\r\n");
+    assert!(answer.contains(&location), "{answer}");
+    let answer = ask("GET / HTTP/1.1\r\nhost: other.example.com\r\n\r\n".into()).await;
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    // Who says nothing is let go.
+    assert_eq!(ask(String::new()).await, "");
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_to_share_are_new_and_below_the_domain() {
+    let lab = Lab::new().await;
+    let mut config = join_config(&lab);
+    let error = join::invite_to_share(&config).err().unwrap();
+    assert!(error.to_string().contains("share_domain"), "{error}");
+    let domain = |config: &mut GatewayConfig, name: &str| {
+        config.join.as_mut().unwrap().share_domain = Some(name.into());
+    };
+    for wrong in ["", ".example.com", "a b.example.com", "UPPER.example.com"] {
+        domain(&mut config, wrong);
+        assert!(join::invite_to_share(&config).is_err(), "{wrong:?}");
+    }
+    domain(&mut config, "share.example.com");
+    let names = [(); 2].map(|()| join::invite_to_share(&config).unwrap().hostnames().to_vec());
+    assert_ne!(names[0], names[1]);
+    for name in names.iter().flatten() {
+        let label = name.strip_suffix(".share.example.com").unwrap();
+        assert_eq!(label.len(), 15, "{name}");
+        assert!(label.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

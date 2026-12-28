@@ -1,6 +1,6 @@
 [package]
 name = "evapod"
-description = "A tunnel with your own gateway (spike, not for use)"
+description = "A tunnel with your own gateway (early development, not for use)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
 evapod-core.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -28,7 +28,7 @@ const ANSWER: Duration = Duration::from_secs(20);
 const PREFIX: &str = "evapod1-";
 /// Let's Encrypt's test directory. Its certificates are not trusted by browsers, and mistakes there
 /// cost nothing. The real one takes its place when step 4 of the roadmap has tried it.
-const ACME_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+pub const ACME_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 /// What the owner of the gateway gives to the owner of the agent. It is a secret until it is used.
 pub struct Code {
@@ -45,6 +45,12 @@ struct Details {
     relay_url: Option<RelayUrl>,
     #[serde(rename = "n")]
     hostnames: Vec<String>,
+}
+
+impl Code {
+    pub fn hostnames(&self) -> &[String] {
+        &self.details.hostnames
+    }
 }
 
 impl fmt::Display for Code {
@@ -79,13 +85,41 @@ impl FromStr for Code {
 
 /// Makes a code for these host names. The gateway does not have to run yet.
 pub fn invite(config: &GatewayConfig, hostnames: Vec<String>) -> anyhow::Result<Code> {
+    invite_with(config, SecretKey::generate(), hostnames)
+}
+
+/// Makes a code for `evapod share`, with a new random name below the gateway's `share_domain`.
+///
+/// The name keeps out nobody who looks for it: certificates are public, and the names in them too.
+pub fn invite_to_share(config: &GatewayConfig) -> anyhow::Result<Code> {
+    let domain = config.join.as_ref().and_then(|j| j.share_domain.as_ref());
+    let domain = domain.context(
+        "the configuration has no share_domain in its [join] section, so there are no names to share",
+    )?;
+    let key = SecretKey::generate();
+    // The key is as random as a name has to be, and with 60 bits no two are the same.
+    let random = &key.public().to_string()[..15];
+    let hostname = format!("{random}.{domain}");
+    ensure!(
+        [domain, &hostname].iter().all(|name| {
+            !name.ends_with('.') && rustls::pki_types::DnsName::try_from(name.as_str()).is_ok()
+        }),
+        "the share_domain {domain:?} is not a host name"
+    );
+    invite_with(config, key, vec![hostname])
+}
+
+fn invite_with(
+    config: &GatewayConfig,
+    key: SecretKey,
+    hostnames: Vec<String>,
+) -> anyhow::Result<Code> {
     let join = config
         .join
         .as_ref()
         .context("the configuration has no [join] section, so nobody can be invited")?;
     ensure!(!hostnames.is_empty(), "name at least one host name");
     let state = State::open(&join.state_dir)?;
-    let key = SecretKey::generate();
     let mut agents = config.agents.clone();
     agents.extend(state.load()?.agents);
     agents.push(AllowedAgent {

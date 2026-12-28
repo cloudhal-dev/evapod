@@ -19,6 +19,7 @@ pub mod join;
 pub mod keys;
 pub mod limits;
 pub mod proxy;
+mod redirect;
 mod splice;
 pub mod state;
 pub mod status;

@@ -2,6 +2,7 @@
 
 use std::{
     convert::Infallible,
+    fmt,
     sync::{Arc, Mutex},
 };
 
@@ -12,6 +13,7 @@ use rustls::{
     pki_types::{PrivateKeyDer, pem::PemObject},
     server::{Accepted, ResolvesServerCert},
 };
+use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 use tokio_rustls_acme::{
     AcmeConfig as AcmeClient, EventOk, acme::ACME_TLS_ALPN_NAME, caches::DirCache,
@@ -50,12 +52,36 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
     Ok(Arc::new(config))
 }
 
+/// How a site's certificate is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CertificateState {
+    Files,
+    /// Ordered from the authority, and not there yet.
+    Ordered,
+    /// Came from the authority, and is renewed by itself.
+    Issued,
+    /// The authority is asked again later.
+    Problem(String),
+}
+
+impl fmt::Display for CertificateState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Files => f.write_str("from files"),
+            Self::Ordered => f.write_str("ordered, not there yet"),
+            Self::Issued => f.write_str("there, and renewed by itself"),
+            Self::Problem(problem) => write!(f, "a problem: {problem}"),
+        }
+    }
+}
+
 /// The TLS settings of one site.
 #[derive(Debug)]
 pub struct SiteCertificate {
     visitors: Arc<ServerConfig>,
     acme: Option<Acme>,
-    state: Arc<Mutex<String>>,
+    state: Arc<Mutex<CertificateState>>,
 }
 
 #[derive(Debug)]
@@ -78,7 +104,7 @@ impl SiteCertificate {
             CertificateConfig::Files(files) => Ok(Self {
                 visitors: from_files(files, HTTP_ALPN)?,
                 acme: None,
-                state: Arc::new(Mutex::new("from files".into())),
+                state: Arc::new(Mutex::new(CertificateState::Files)),
             }),
             CertificateConfig::Acme(config) => Self::order(hostname, config),
         }
@@ -102,10 +128,10 @@ impl SiteCertificate {
             .state();
         let resolver = state.resolver();
         let hostname = hostname.to_owned();
-        let shown = Arc::new(Mutex::new("ordered, not there yet".to_owned()));
+        let shown = Arc::new(Mutex::new(CertificateState::Ordered));
         let show = shown.clone();
         let task = tokio::spawn(async move {
-            let show = |text: String| *show.lock().expect("no panic while held") = text;
+            let show = |state| *show.lock().expect("no panic while held") = state;
             while let Some(event) = state.next().await {
                 match event {
                     Ok(event) => {
@@ -114,12 +140,12 @@ impl SiteCertificate {
                             event,
                             EventOk::DeployedCachedCert | EventOk::DeployedNewCert
                         ) {
-                            show("there, and renewed by itself".into());
+                            show(CertificateState::Issued);
                         }
                     }
                     Err(error) => {
                         warn!(hostname, ?error, "certificate");
-                        show(format!("a problem: {error}"));
+                        show(CertificateState::Problem(error.to_string()));
                     }
                 }
             }
@@ -134,8 +160,8 @@ impl SiteCertificate {
         })
     }
 
-    /// In words, for `evapod status`.
-    pub fn state(&self) -> String {
+    /// For `evapod status`.
+    pub fn state(&self) -> CertificateState {
         self.state.lock().expect("no panic while held").clone()
     }
 
