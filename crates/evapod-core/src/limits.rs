@@ -50,6 +50,11 @@ impl ConnectionCap {
         })
     }
 
+    /// How many are open now.
+    pub fn open(&self) -> usize {
+        self.open.lock().expect("no panic while counting").total
+    }
+
     /// Takes a place, or `None` when the cap is reached.
     pub fn enter(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
         let address = counted_as(address);

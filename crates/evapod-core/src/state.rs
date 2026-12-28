@@ -1,0 +1,257 @@
+//! What a gateway remembers besides its configuration: open invitations, and the agents that joined
+//! with one. Each is a small file named after a public key, so the command can change them while the
+//! gateway runs, and two of them never write to the same place. Nothing in them is secret, but who
+//! can write here decides who may serve what.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{config::AllowedAgent, transport::PeerKey};
+
+#[derive(Debug, Clone)]
+pub struct State {
+    agents: PathBuf,
+    invitations: PathBuf,
+}
+
+/// A right to join once, with the key the file is named after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invitation {
+    pub hostnames: Vec<String>,
+    /// In seconds since 1970.
+    pub until: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Joined {
+    hostnames: Vec<String>,
+}
+
+/// The agents that joined, and the files that could not be read. Those give nobody a right.
+#[derive(Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub agents: Vec<AllowedAgent>,
+    pub problems: Vec<String>,
+}
+
+impl State {
+    pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        let state = Self {
+            agents: dir.join("agents"),
+            invitations: dir.join("invitations"),
+        };
+        for dir in [&state.agents, &state.invitations] {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder
+                .create(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        Ok(state)
+    }
+
+    pub fn load(&self) -> anyhow::Result<Loaded> {
+        let mut loaded = Loaded::default();
+        for (key, file) in files(&self.agents)? {
+            match read::<Joined>(&file) {
+                Ok(Joined { hostnames }) => loaded.agents.push(AllowedAgent { key, hostnames }),
+                // Revoked since the folder was listed.
+                Err(_) if !file.exists() => {}
+                Err(error) => loaded.problems.push(format!("{error:#}")),
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn invite(&self, key: PeerKey, invitation: &Invitation) -> anyhow::Result<()> {
+        write(&self.invitations, key, invitation)
+    }
+
+    /// The invitations that can still be used. Removes the files of the others.
+    pub fn invitations(&self) -> anyhow::Result<Vec<(PeerKey, Invitation)>> {
+        let mut open = Vec::new();
+        for (key, file) in files(&self.invitations)? {
+            match read::<Invitation>(&file) {
+                Ok(invitation) if invitation.until > now() => open.push((key, invitation)),
+                Ok(_) => remove(&file).map(drop)?,
+                Err(_) => {}
+            }
+        }
+        Ok(open)
+    }
+
+    pub fn invitation(&self, key: &PeerKey) -> Option<Invitation> {
+        let invitation: Invitation = read(&file(&self.invitations, key)).ok()?;
+        (invitation.until > now()).then_some(invitation)
+    }
+
+    /// Uses up an invitation and gives its host names to `key`.
+    pub fn join(&self, invited: &PeerKey, key: PeerKey) -> anyhow::Result<()> {
+        let invitation = self.invitation(invited).context("no such invitation")?;
+        // Only one can remove it. If the gateway stops right after this, the invitation is lost, and
+        // nobody has got a right twice.
+        let first = remove(&file(&self.invitations, invited))?;
+        ensure!(first, "the invitation has been used");
+        let hostnames = invitation.hostnames;
+        write(&self.agents, key, &Joined { hostnames })
+    }
+
+    /// Takes away the rights of the agent with this key or host name, and invitations for that name.
+    /// Returns the keys that lost something.
+    pub fn revoke(&self, name_or_key: &str) -> anyhow::Result<Vec<PeerKey>> {
+        let mut revoked = Vec::new();
+        let is_meant = |key: &PeerKey, hostnames: &[String]| {
+            key.to_string() == name_or_key || hostnames.iter().any(|name| name == name_or_key)
+        };
+        for agent in self.load()?.agents {
+            if is_meant(&agent.key, &agent.hostnames) {
+                remove(&file(&self.agents, &agent.key))?;
+                revoked.push(agent.key);
+            }
+        }
+        for (key, invitation) in self.invitations()? {
+            if is_meant(&key, &invitation.hostnames) {
+                remove(&file(&self.invitations, &key))?;
+                revoked.push(key);
+            }
+        }
+        Ok(revoked)
+    }
+}
+
+pub fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs())
+}
+
+fn file(dir: &Path, key: &PeerKey) -> PathBuf {
+    dir.join(format!("{key}.toml"))
+}
+
+/// The files that are named after a key, in a fixed order.
+fn files(dir: &Path) -> anyhow::Result<Vec<(PeerKey, PathBuf)>> {
+    let context = || format!("cannot read {}", dir.display());
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).with_context(context)? {
+        let path = entry.with_context(context)?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let key = name.and_then(|name| name.strip_suffix(".toml"));
+        if let Some(Ok(key)) = key.map(str::parse) {
+            files.push((key, path));
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(files)
+}
+
+fn read<T: DeserializeOwned>(file: &Path) -> anyhow::Result<T> {
+    let context = || format!("cannot read {}", file.display());
+    let text = fs::read_to_string(file).with_context(context)?;
+    toml::from_str(&text).with_context(context)
+}
+
+/// Nobody ever sees half a file.
+fn write(dir: &Path, key: PeerKey, content: &impl Serialize) -> anyhow::Result<()> {
+    let target = file(dir, &key);
+    let new = target.with_extension("new");
+    let text = toml::to_string(content)?;
+    fs::write(&new, text)
+        .and_then(|()| fs::rename(&new, &target))
+        .with_context(|| format!("cannot write {}", target.display()))
+}
+
+/// Says whether there was a file.
+fn remove(file: &Path) -> anyhow::Result<bool> {
+    match fs::remove_file(file) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => bail!("cannot remove {}: {error}", file.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::SecretKey;
+
+    fn key() -> PeerKey {
+        SecretKey::generate().public()
+    }
+
+    fn invitation(until: u64) -> Invitation {
+        Invitation {
+            hostnames: vec!["app.example.com".into()],
+            until,
+        }
+    }
+
+    #[test]
+    fn an_invitation_works_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        let (invited, a, b) = (key(), key(), key());
+        state.invite(invited, &invitation(now() + 60)).unwrap();
+        state.join(&invited, a).unwrap();
+        assert!(state.join(&invited, b).is_err());
+        let loaded = state.load().unwrap();
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.agents[0].key, a);
+        assert_eq!(loaded.agents[0].hostnames, ["app.example.com"]);
+    }
+
+    #[test]
+    fn an_invitation_ends_with_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        let invited = key();
+        state.invite(invited, &invitation(now())).unwrap();
+        assert!(state.invitation(&invited).is_none());
+        assert!(state.join(&invited, key()).is_err());
+        assert!(state.invitations().unwrap().is_empty());
+        assert!(!file(&state.invitations, &invited).exists());
+    }
+
+    #[test]
+    fn revoking_takes_agents_and_invitations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        let (first, second, agent) = (key(), key(), key());
+        state.invite(first, &invitation(now() + 60)).unwrap();
+        state.join(&first, agent).unwrap();
+        state.invite(second, &invitation(now() + 60)).unwrap();
+        assert!(state.revoke("other.example.com").unwrap().is_empty());
+        assert_eq!(state.revoke("app.example.com").unwrap(), [agent, second]);
+        assert_eq!(state.load().unwrap(), Loaded::default());
+        assert!(state.invitation(&second).is_none());
+    }
+
+    #[test]
+    fn a_broken_file_gives_no_right_and_takes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        let (good, bad) = (key(), key());
+        write(
+            &state.agents,
+            good,
+            &Joined {
+                hostnames: vec!["a.example".into()],
+            },
+        )
+        .unwrap();
+        fs::write(file(&state.agents, &bad), "hostnames = 1").unwrap();
+        fs::write(state.agents.join("notes.toml"), "").unwrap();
+        let loaded = state.load().unwrap();
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.problems.len(), 1);
+    }
+}

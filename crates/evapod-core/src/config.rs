@@ -16,6 +16,23 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))
 }
 
+/// Either of the two files.
+#[derive(Debug)]
+pub enum Config {
+    Gateway(GatewayConfig),
+    Agent(AgentConfig),
+}
+
+/// For commands that work on both sides. Only an agent has a connector.
+pub fn load_either(path: &Path) -> anyhow::Result<Config> {
+    let table: toml::Table = load(path)?;
+    if table.contains_key("connector") {
+        load(path).map(Config::Agent)
+    } else {
+        load(path).map(Config::Gateway)
+    }
+}
+
 /// A certificate chain and its key, both PEM.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +85,11 @@ pub struct GatewayConfig {
     /// Where agents connect (UDP).
     pub quic_listen: SocketAddr,
     pub secret_key_file: PathBuf,
+    /// Where `evapod status` asks. Without a value: next to the secret key, with the ending `.sock`.
+    pub status_socket: Option<PathBuf>,
     pub relay: Option<GatewayRelayConfig>,
+    /// Lets agents join with a code. Without it, only the ones in this file have rights.
+    pub join: Option<JoinConfig>,
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
@@ -91,6 +112,16 @@ pub struct GatewayRelayConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinConfig {
+    /// Where the gateway keeps invitations and the agents that joined. Whoever can write there
+    /// decides who may serve what.
+    pub state_dir: PathBuf,
+    /// Where agents reach `quic_listen` from outside, for example `gateway.example.com:443`.
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedAgent {
     pub key: PeerKey,
@@ -151,6 +182,8 @@ pub enum ConnectorConfig {
 #[serde(deny_unknown_fields)]
 pub struct EvapodConfig {
     pub secret_key_file: PathBuf,
+    /// Where `evapod status` asks. Without a value: next to the secret key, with the ending `.sock`.
+    pub status_socket: Option<PathBuf>,
     pub gateway: GatewayAddress,
     /// How many connections to keep to the gateway. A lost packet slows down only the visitors of
     /// the connection it was lost on.
@@ -257,6 +290,8 @@ pub struct CloudflareConfig {
     /// A file with the tunnel token that only its owner can read. The token has no field here, so
     /// it cannot end up in this file or on a command line.
     pub token_file: PathBuf,
+    /// Where `evapod status` asks. Without a value: next to the token, with the ending `.sock`.
+    pub status_socket: Option<PathBuf>,
 }
 
 fn cloudflared() -> PathBuf {

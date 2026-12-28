@@ -774,6 +774,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "evapod-core",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
@@ -786,6 +787,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "data-encoding",
  "futures-util",
  "http",
  "http-body",

@@ -6,11 +6,12 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use crate::transport::PeerKey;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The application protocol. A change to anything in this file needs a new one.
-pub const ALPN: &[u8] = b"evapod/2";
+pub const ALPN: &[u8] = b"evapod/3";
 
 /// The most connections one agent keeps, and the most the gateway accepts from one key.
 pub const MAX_CONNECTIONS: u8 = 16;
@@ -23,6 +24,10 @@ pub mod close {
     pub const TOO_MANY: u32 = 2;
     /// A newer run of the same key needed the place.
     pub const PUSHED_ASIDE: u32 = 3;
+    /// The key may now serve other host names than before. The agent should register again.
+    pub const NAMES_CHANGED: u32 = 4;
+    /// An invitation could not be used.
+    pub const NOT_JOINED: u32 = 5;
 }
 
 /// Codes sent when a visitor stream is reset.
@@ -51,6 +56,19 @@ pub struct Registered {
     pub accepted: Vec<String>,
     pub refused: Vec<String>,
 }
+
+/// What is sent in place of [`Register`] by somebody who dials with the key of an invitation: the
+/// public key that shall get the rights.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Join {
+    pub key: PeerKey,
+}
+
+/// The gateway's answer to [`Join`]. The key has its rights now.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Joined {}
 
 pub async fn write_message<T: Serialize>(
     stream: &mut (impl AsyncWrite + Unpin),

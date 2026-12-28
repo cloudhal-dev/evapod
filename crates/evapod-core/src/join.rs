@@ -1,0 +1,291 @@
+//! How a new agent gets its rights: the gateway's owner makes a code, and the agent's owner uses it.
+//!
+//! The code holds the gateway's public key, its addresses, and a secret key made for this one
+//! purpose. The new agent dials with that key and names its own public key. So the gateway proves
+//! who it is, the code works over the relay like any other key, and the agent's secret never leaves
+//! its machine. The gateway keeps only the public half of the key in the code.
+
+use std::{fmt, fs, path::Path, str::FromStr, time::Duration};
+
+use anyhow::{Context, bail, ensure};
+use data_encoding::BASE64URL_NOPAD;
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+use crate::{
+    config::{AllowedAgent, GatewayConfig, IngressConfig, TransportSettings},
+    gateway::AllowList,
+    ingress::Ingress,
+    keys,
+    state::{Invitation, State, now},
+    transport::{Closed, Endpoint, PeerKey, Relay, RelayUrl, SecretKey},
+    wire::{self, Join, Joined, close},
+};
+
+/// How long a code can be used.
+pub const VALID: Duration = Duration::from_secs(10 * 60);
+const ANSWER: Duration = Duration::from_secs(20);
+const PREFIX: &str = "evapod1-";
+/// Let's Encrypt's test directory. Its certificates are not trusted by browsers, and mistakes there
+/// cost nothing. The real one takes its place when step 4 of the roadmap has tried it.
+const ACME_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+/// What the owner of the gateway gives to the owner of the agent. It is a secret until it is used.
+pub struct Code {
+    key: SecretKey,
+    gateway: PeerKey,
+    details: Details,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Details {
+    #[serde(rename = "a")]
+    addresses: Vec<String>,
+    #[serde(rename = "r", skip_serializing_if = "Option::is_none")]
+    relay_url: Option<RelayUrl>,
+    #[serde(rename = "n")]
+    hostnames: Vec<String>,
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut bytes = Vec::new();
+        bytes.extend(self.key.to_bytes());
+        bytes.extend(self.gateway.to_bytes());
+        bytes.extend(serde_json::to_vec(&self.details).map_err(|_| fmt::Error)?);
+        write!(f, "{PREFIX}{}", BASE64URL_NOPAD.encode(&bytes))
+    }
+}
+
+impl FromStr for Code {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        let read = || {
+            let bytes = text.trim().strip_prefix(PREFIX)?;
+            let bytes = BASE64URL_NOPAD.decode(bytes.as_bytes()).ok()?;
+            let (key, bytes) = bytes.split_first_chunk()?;
+            let (gateway, details) = bytes.split_first_chunk()?;
+            Some(Self {
+                key: SecretKey::from_bytes(key),
+                gateway: PeerKey::from_bytes(gateway)?,
+                details: serde_json::from_slice(details).ok()?,
+            })
+        };
+        // Without repeating it: it is a secret.
+        read().context("this is not a complete code from `evapod gateway invite`")
+    }
+}
+
+/// Makes a code for these host names. The gateway does not have to run yet.
+pub fn invite(config: &GatewayConfig, hostnames: Vec<String>) -> anyhow::Result<Code> {
+    let join = config
+        .join
+        .as_ref()
+        .context("the configuration has no [join] section, so nobody can be invited")?;
+    ensure!(!hostnames.is_empty(), "name at least one host name");
+    let state = State::open(&join.state_dir)?;
+    let key = SecretKey::generate();
+    let mut agents = config.agents.clone();
+    agents.extend(state.load()?.agents);
+    agents.push(AllowedAgent {
+        key: key.public(),
+        hostnames: hostnames.clone(),
+    });
+    AllowList::new(&agents).context("cannot invite; revoke the other agent first if it is gone")?;
+    let invitation = Invitation {
+        hostnames: hostnames.clone(),
+        until: now() + VALID.as_secs(),
+    };
+    let gateway = keys::load(&config.secret_key_file)?.public();
+    state.invite(key.public(), &invitation)?;
+    Ok(Code {
+        key,
+        gateway,
+        details: Details {
+            addresses: join.addresses.clone(),
+            relay_url: config.relay.as_ref().map(|relay| relay.url.clone()),
+            hostnames,
+        },
+    })
+}
+
+/// Uses the code to give its host names to `key`.
+pub async fn join(code: &Code, key: PeerKey, relay_ca_file: Option<&Path>) -> anyhow::Result<()> {
+    let mut addresses = Vec::new();
+    for name in &code.details.addresses {
+        match tokio::net::lookup_host(name).await {
+            Ok(found) => addresses.extend(found),
+            Err(error) => tracing::warn!(name, %error, "cannot resolve a gateway address"),
+        }
+    }
+    let relay_url = code.details.relay_url.as_ref();
+    let relay = relay_url.map(|url| Relay {
+        url,
+        ca_file: relay_ca_file,
+    });
+    let settings = TransportSettings::default();
+    let endpoint = Endpoint::dialing(code.key.clone(), relay, &settings).await?;
+    let asked = timeout(ANSWER, async {
+        let connection = endpoint.connect(code.gateway, addresses, relay_url).await?;
+        let answer = async {
+            let (mut send, mut recv) = connection.open().await?;
+            wire::write_message(&mut send, &Join { key }).await?;
+            let Joined {} = wire::read_message(&mut recv).await?;
+            anyhow::Ok(())
+        };
+        match (answer.await, connection.close_reason()) {
+            (Ok(()), _) => Ok(()),
+            // The reason for a refusal is on the connection, not on the stream.
+            (Err(_), Some(Closed::ByPeer { code, .. }))
+                if code == u64::from(close::UNKNOWN_KEY) =>
+            {
+                bail!("the gateway does not know this code; it works once, and for ten minutes")
+            }
+            (Err(_), Some(reason)) => Err(reason.into()),
+            (Err(error), None) => Err(error),
+        }
+    });
+    let result = asked.await;
+    endpoint.close().await;
+    result.context("no answer from the gateway; the code may also be used or too old")?
+}
+
+/// Joins and writes everything `evapod run` needs into a new folder. `folder` must not exist.
+/// Returns the host names.
+pub async fn set_up(
+    code: &str,
+    origin: &str,
+    folder: &Path,
+    relay_ca_file: Option<&Path>,
+) -> anyhow::Result<Vec<String>> {
+    let code: Code = code.parse()?;
+    // Everything that can be wrong here is found before the code is used up.
+    Ingress::new(&[IngressConfig {
+        path: "/".into(),
+        origin: origin.into(),
+    }])?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(folder)
+        .with_context(|| format!("cannot create the folder {}", folder.display()))?;
+    let result = async {
+        let folder = folder.canonicalize()?;
+        let key_file = folder.join("agent.key");
+        let key = keys::create(&key_file)?;
+        fs::write(
+            folder.join("agent.toml"),
+            agent_file(&code, origin, &folder, relay_ca_file)?,
+        )?;
+        join(&code, key, relay_ca_file).await
+    };
+    if let Err(error) = result.await {
+        // Only what was made here a moment ago.
+        for file in ["agent.key", "agent.toml"] {
+            let _ = fs::remove_file(folder.join(file));
+        }
+        let _ = fs::remove_dir(folder);
+        return Err(error);
+    }
+    Ok(code.details.hostnames)
+}
+
+fn agent_file(
+    code: &Code,
+    origin: &str,
+    folder: &Path,
+    relay_ca_file: Option<&Path>,
+) -> anyhow::Result<String> {
+    let text = |text: &str| toml::Value::String(text.into()).to_string();
+    let path = |path: &Path| {
+        let path = path
+            .to_str()
+            .context("the folder's name is not valid text")?;
+        anyhow::Ok(text(path))
+    };
+    let addresses: Vec<_> = code.details.addresses.iter().map(|a| text(a)).collect();
+    let mut file = format!(
+        "[connector]\nkind = \"evapod\"\nsecret_key_file = {}\n\n[connector.gateway]\nid = \"{}\"\naddresses = [{}]\n",
+        path(&folder.join("agent.key"))?,
+        code.gateway,
+        addresses.join(", "),
+    );
+    if let Some(url) = &code.details.relay_url {
+        file += &format!("relay_url = {}\n", text(&url.to_string()));
+    }
+    if let Some(ca_file) = relay_ca_file {
+        file += &format!("relay_ca_file = {}\n", path(&ca_file.canonicalize()?)?);
+    }
+    for hostname in &code.details.hostnames {
+        file += &format!(
+            "\n[[connector.site]]\nhostname = {}\ningress = [{{ origin = {} }}]\n\
+             # A test directory: browsers do not trust its certificates.\n\
+             certificate = {{ from = \"acme\", directory_url = \"{ACME_DIRECTORY}\", cache_dir = {} }}\n",
+            text(hostname),
+            text(origin),
+            path(&folder.join("acme"))?,
+        );
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AgentConfig, ConnectorConfig};
+
+    fn code() -> Code {
+        Code {
+            key: SecretKey::generate(),
+            gateway: SecretKey::generate().public(),
+            details: Details {
+                addresses: vec!["gateway.example.com:443".into()],
+                relay_url: Some("https://relay.example.com".parse().unwrap()),
+                hostnames: vec!["app.example.com".into(), "b.example.com".into()],
+            },
+        }
+    }
+
+    #[test]
+    fn a_code_survives_being_copied() {
+        let code = code();
+        let text = code.to_string();
+        let copy: Code = format!(" {text}\n").parse().unwrap();
+        assert_eq!(copy.to_string(), text);
+        assert_eq!(copy.gateway, code.gateway);
+        assert_eq!(copy.key.public(), code.key.public());
+        assert_eq!(copy.details.hostnames, code.details.hostnames);
+    }
+
+    #[test]
+    fn a_damaged_code_is_an_error_that_does_not_repeat_it() {
+        let text = code().to_string();
+        for damaged in [
+            "",
+            "evapod1-",
+            &text[8..],
+            &text[..100],
+            &text[..text.len() - 3],
+        ] {
+            let Err(error) = damaged.parse::<Code>() else {
+                panic!("{damaged:?} was read");
+            };
+            assert!(damaged.len() < 9 || !format!("{error:#}").contains(&damaged[8..]));
+        }
+    }
+
+    #[test]
+    fn the_written_file_can_be_read() {
+        let (code, folder) = (code(), Path::new("/tmp/a \"strange\" folder"));
+        let text = agent_file(&code, "http://127.0.0.1:3000", folder, None).unwrap();
+        let config: AgentConfig = toml::from_str(&text).unwrap();
+        let ConnectorConfig::Evapod(config) = config.connector else {
+            panic!("the wrong connector");
+        };
+        assert_eq!(config.secret_key_file, folder.join("agent.key"));
+        assert_eq!(config.gateway.id, code.gateway);
+        assert_eq!(config.sites[1].hostname, "b.example.com");
+    }
+}

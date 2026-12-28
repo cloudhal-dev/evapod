@@ -101,11 +101,18 @@ number is part of the registration.
 - **One name belongs to one key.** Two keys for a name are a configuration error.
 - **Joining.** `evapod gateway invite app.example.com` prints a code that works once and for ten minutes.
   `evapod join <code>` makes a key on the agent's machine and sends only the public half. The code carries
-  the gateway's key, so the agent knows whom it talks to from the first packet on.
-- **Revoking** takes effect at once: the gateway closes the key's connections, without a restart.
+  the gateway's key, so the agent knows whom it talks to from the first packet on. It also carries a secret key
+  made for this one purpose, with which the new agent dials. So joining works over the relay too, and the gateway
+  keeps nothing secret about an invitation.
+- **Where that is kept.** Invitations and agents that joined are small files in a folder of the gateway. The
+  commands change the files, and the gateway looks every second. Agents can still be named in the
+  configuration instead.
+- **Revoking** takes effect at once: the gateway closes the key's connections, without a restart. Its visitors
+  are cut off with it, and the relay cuts it off too. A key whose names change is cut off for a moment and
+  registers again; no other agent notices.
 - **A second run of the same key is allowed and shown.** It is what a restart looks like, and also what a stolen
-  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error. That happens when the key has 16 connections: the newer run takes the places
-  of the older one, never the other way round.
+  key looks like. The gateway logs it, and an agent that is pushed aside logs it as an error. That happens
+  when the key has 16 connections: the newer run takes the places of the older one, never the other way round.
 
 ### 5. Certificates
 
@@ -205,6 +212,26 @@ command ends. It needs one wildcard DNS record for the gateway and no wildcard c
 name gets its own. Two things to know: names in certificates are public, so a random name is **not a secret**;
 and an authority limits how many certificates a domain gets per week, so each agent gets one such name and
 keeps it.
+
+### 13. Post-quantum cryptography
+
+*Added on 2026-12-28.* Somebody can record encrypted traffic now and read it when there is a quantum computer
+that breaks today's key exchange. X25519MLKEM768 (RFC 10024) prevents that: it joins today's method with one
+that is believed to withstand such a computer. evapod uses it by default, and there is no switch to turn it off.
+
+| Connection | Key exchange |
+|---|---|
+| Agent and gateway, directly or over the relay | **always post-quantum.** Both ends are evapod, so nothing older is let in |
+| Visitor and agent | post-quantum with every browser that can, also when it asks for the older one first. Others get what they know, because locking them out would help nobody |
+| Agent and certificate authority | post-quantum if the authority can; nothing secret passes there |
+| `cloudflared` and Cloudflare | post-quantum by default, says Cloudflare. evapod cannot see it. The oldest `cloudflared` it accepts (section 1) is at least 2026.5.0, the first with X25519MLKEM768 on both of its transports |
+| Agent and origin | plain HTTP. It should not leave the machine |
+
+**What is not post-quantum: the proof of who somebody is.** Keys of agents and gateways are Ed25519, and
+certificates are signed the way authorities sign them today. That does not weaken what is recorded now: to
+pretend to be somebody, an attacker needs the quantum computer at the moment of the connection. iroh plans
+other identities for its version 2, and Let's Encrypt plans post-quantum certificates for 2027. evapod follows
+when they are there.
 
 ## Order of work
 

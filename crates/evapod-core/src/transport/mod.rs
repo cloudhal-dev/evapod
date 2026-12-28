@@ -3,8 +3,7 @@
 //! **This folder is the only place that may name iroh.** The test `tests/boundary.rs` checks it, so
 //! that iroh can be replaced without touching the rest (RFC 0001, section 2).
 //!
-//! The endpoint starts from `presets::Minimal`, which sets only the crypto provider: no public
-//! relay, no address lookup service. With the resolver below, the only hosts it contacts are the
+//! The endpoint starts from `presets::Minimal`: no public relay, no address lookup service. With the resolver below, the only hosts it contacts are the
 //! system's name servers and the ones in the configuration.
 
 mod relay;
@@ -26,17 +25,21 @@ use iroh::{
     TransportAddr,
     dns::DnsResolver,
     endpoint::{
-        Builder, ConnectionError, IncomingAddr, PortmapperConfig, QuicTransportConfig, VarInt,
-        presets,
+        Builder, ConnectionError, IncomingAddr, PathList, PortmapperConfig, QuicTransportConfig,
+        VarInt, presets,
     },
     tls::CaTlsConfig,
 };
-use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig};
+use noq_proto::{
+    congestion::{Bbr3Config, ControllerFactory, CubicConfig},
+    crypto::rustls::HandshakeData,
+};
 use rustls::{
+    NamedGroup,
     crypto::CryptoProvider,
     pki_types::{CertificateDer, pem::PemObject},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{Congestion, TransportSettings},
@@ -52,6 +55,10 @@ const MAX_VISITOR_STREAMS: u32 = 4_096;
 /// memory, and nobody would read it.
 const MAX_AGENT_STREAMS: u32 = 1;
 
+/// X25519 and ML-KEM-768 together (RFC 10024). Who records a connection today cannot read it with a
+/// quantum computer later, and it is never weaker than X25519 alone.
+pub const POST_QUANTUM: NamedGroup = NamedGroup::X25519MLKEM768;
+
 /// The secret that identifies a gateway or an agent.
 #[derive(Debug, Clone)]
 pub struct SecretKey(iroh::SecretKey);
@@ -63,6 +70,14 @@ impl SecretKey {
 
     pub fn public(&self) -> PeerKey {
         PeerKey(self.0.public())
+    }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self(iroh::SecretKey::from_bytes(bytes))
     }
 
     /// What [`FromStr`] reads.
@@ -88,9 +103,33 @@ impl FromStr for SecretKey {
 pub struct PeerKey(iroh::EndpointId);
 
 impl PeerKey {
+    pub fn to_bytes(&self) -> [u8; 32] {
+        *self.0.as_bytes()
+    }
+
+    /// `None` when these bytes are no key.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
+        iroh::EndpointId::from_bytes(bytes).ok().map(Self)
+    }
+
     /// Enough of the key to tell agents apart in a log.
     pub fn short(&self) -> impl fmt::Display + use<'_> {
         self.0.fmt_short()
+    }
+}
+
+impl FromStr for PeerKey {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        Ok(Self(text.parse()?))
+    }
+}
+
+/// As text in every format, like a configuration file has it.
+impl Serialize for PeerKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -107,7 +146,7 @@ impl fmt::Debug for PeerKey {
 }
 
 /// Where a relay is, for example `https://relay.example.com`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RelayUrl(iroh::RelayUrl);
 
@@ -275,18 +314,33 @@ impl Connection {
         self.0.close_reason().map(Into::into)
     }
 
+    /// How the two sides agreed on the key that encrypts this connection. Read from the connection
+    /// itself, so it says what happened and not what was asked for.
+    pub fn key_exchange(&self) -> Option<NamedGroup> {
+        let data = self.0.handshake_data()?.downcast::<HandshakeData>().ok()?;
+        data.negotiated_key_exchange_group
+    }
+
     /// The way the packets take now, and again whenever that is looked at anew.
     pub fn ways(&self) -> impl Stream<Item = Way> + Unpin {
-        self.0.paths_stream().filter_map(|paths| {
-            let selected = paths.iter().find(|path| path.is_selected());
-            let way = selected.map(|path| match path.remote_addr() {
-                TransportAddr::Ip(address) => Way::Direct(*address),
-                TransportAddr::Relay(url) => Way::Relay(RelayUrl(url.clone())),
-                other => Way::Other(format!("{other:?}")),
-            });
-            std::future::ready(way)
-        })
+        self.0
+            .paths_stream()
+            .filter_map(|paths| std::future::ready(selected(&paths)))
     }
+
+    /// The way the packets take now.
+    pub fn way(&self) -> Option<Way> {
+        selected(&self.0.paths())
+    }
+}
+
+fn selected(paths: &PathList<'_>) -> Option<Way> {
+    let path = paths.iter().find(|path| path.is_selected())?;
+    Some(match path.remote_addr() {
+        TransportAddr::Ip(address) => Way::Direct(*address),
+        TransportAddr::Relay(url) => Way::Relay(RelayUrl(url.clone())),
+        other => Way::Other(format!("{other:?}")),
+    })
 }
 
 /// How packets reach the other side.
@@ -329,9 +383,20 @@ impl From<ConnectionError> for Closed {
     }
 }
 
-/// The cryptography of every TLS connection here: ring, with a post-quantum key exchange first.
+/// The cryptography for TLS with everybody else, such as visitors and certificate authorities: ring,
+/// with [`POST_QUANTUM`] first. Browsers from before it, and TLS 1.2, still get a connection.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     iroh::tls::default_provider()
+}
+
+/// The cryptography between a gateway and its agents, the relay included. Both ends are evapod, so
+/// nothing older has to be let in, and nobody can talk one of them out of [`POST_QUANTUM`].
+fn tunnel_crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = (*crypto_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == POST_QUANTUM);
+    Arc::new(provider)
 }
 
 fn builder(
@@ -364,6 +429,7 @@ fn builder(
     net_report.captive_portal_check = false;
 
     let mut builder = iroh::Endpoint::builder(presets::Minimal)
+        .crypto_provider(tunnel_crypto_provider())
         .secret_key(key.0)
         .transport_config(transport)
         .portmapper_config(PortmapperConfig::Disabled)
@@ -393,4 +459,41 @@ pub fn read_certificates(path: &Path) -> anyhow::Result<Vec<CertificateDer<'stat
     CertificateDer::pem_file_iter(path)
         .and_then(Iterator::collect)
         .with_context(|| format!("cannot read certificates from {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn connect(agent: Builder) -> anyhow::Result<(Connection, Connection)> {
+        let settings = TransportSettings::default();
+        let address = "127.0.0.1:0".parse()?;
+        let gateway = SecretKey::generate();
+        let gateway = Endpoint::listening(gateway, address, None, &settings).await?;
+        let agent = Endpoint(agent.bind().await?);
+        let accept = async { gateway.accept().await.context("closed")?.accept().await };
+        let dial = agent.connect(gateway.key(), gateway.bound_addresses(), None);
+        tokio::try_join!(dial, accept)
+    }
+
+    #[tokio::test]
+    async fn agents_connect_with_a_post_quantum_key_exchange() {
+        let settings = TransportSettings::default();
+        let agent = builder(SecretKey::generate(), None, &settings, 1).unwrap();
+        let (agent, gateway) = connect(agent).await.unwrap();
+        assert_eq!(agent.key_exchange(), Some(POST_QUANTUM));
+        assert_eq!(gateway.key_exchange(), Some(POST_QUANTUM));
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_a_post_quantum_key_exchange_gets_no_connection() {
+        let mut classical = (*crypto_provider()).clone();
+        classical
+            .kx_groups
+            .retain(|group| group.name() != POST_QUANTUM);
+        let settings = TransportSettings::default();
+        let agent = builder(SecretKey::generate(), None, &settings, 1).unwrap();
+        let agent = agent.crypto_provider(Arc::new(classical));
+        assert!(connect(agent).await.is_err());
+    }
 }

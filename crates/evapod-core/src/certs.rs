@@ -1,6 +1,9 @@
 //! TLS server certificates, from files or by ACME.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Context;
 use futures_util::StreamExt;
@@ -10,7 +13,9 @@ use rustls::{
     server::{Accepted, ResolvesServerCert},
 };
 use tokio::task::AbortHandle;
-use tokio_rustls_acme::{AcmeConfig as AcmeClient, acme::ACME_TLS_ALPN_NAME, caches::DirCache};
+use tokio_rustls_acme::{
+    AcmeConfig as AcmeClient, EventOk, acme::ACME_TLS_ALPN_NAME, caches::DirCache,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -50,6 +55,7 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
 pub struct SiteCertificate {
     visitors: Arc<ServerConfig>,
     acme: Option<Acme>,
+    state: Arc<Mutex<String>>,
 }
 
 #[derive(Debug)]
@@ -72,6 +78,7 @@ impl SiteCertificate {
             CertificateConfig::Files(files) => Ok(Self {
                 visitors: from_files(files, HTTP_ALPN)?,
                 acme: None,
+                state: Arc::new(Mutex::new("from files".into())),
             }),
             CertificateConfig::Acme(config) => Self::order(hostname, config),
         }
@@ -95,11 +102,25 @@ impl SiteCertificate {
             .state();
         let resolver = state.resolver();
         let hostname = hostname.to_owned();
+        let shown = Arc::new(Mutex::new("ordered, not there yet".to_owned()));
+        let show = shown.clone();
         let task = tokio::spawn(async move {
+            let show = |text: String| *show.lock().expect("no panic while held") = text;
             while let Some(event) = state.next().await {
                 match event {
-                    Ok(event) => info!(hostname, ?event, "certificate"),
-                    Err(error) => warn!(hostname, ?error, "certificate"),
+                    Ok(event) => {
+                        info!(hostname, ?event, "certificate");
+                        if matches!(
+                            event,
+                            EventOk::DeployedCachedCert | EventOk::DeployedNewCert
+                        ) {
+                            show("there, and renewed by itself".into());
+                        }
+                    }
+                    Err(error) => {
+                        warn!(hostname, ?error, "certificate");
+                        show(format!("a problem: {error}"));
+                    }
                 }
             }
         });
@@ -109,7 +130,13 @@ impl SiteCertificate {
                 challenge: with_resolver(resolver, &[ACME_TLS_ALPN_NAME]),
                 task: task.abort_handle(),
             }),
+            state: shown,
         })
+    }
+
+    /// In words, for `evapod status`.
+    pub fn state(&self) -> String {
+        self.state.lock().expect("no panic while held").clone()
     }
 
     /// Picks the settings for one connection. The second value is true when the connection is a
@@ -128,4 +155,86 @@ impl SiteCertificate {
 
 fn webpki_roots() -> impl Iterator<Item = rustls::pki_types::TrustAnchor<'static>> {
     webpki_roots::TLS_SERVER_ROOTS.iter().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::{
+        ClientConfig, ClientConnection, NamedGroup, ServerConnection,
+        crypto::CryptoProvider,
+        pki_types::{CertificateDer, ServerName},
+    };
+
+    use super::*;
+    use crate::transport::POST_QUANTUM;
+
+    fn write_private(path: &std::path::Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// What a visitor that offers `groups`, in this order, agrees on with a site.
+    fn agreed(groups: &[NamedGroup]) -> Option<NamedGroup> {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(["app.example.com".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let files = CertificateFiles {
+            cert_file: dir.path().join("cert.pem"),
+            key_file: dir.path().join("key.pem"),
+        };
+        std::fs::write(&files.cert_file, cert.pem()).unwrap();
+        write_private(&files.key_file, &key.serialize_pem());
+        let mut server = ServerConnection::new(from_files(&files, HTTP_ALPN).unwrap()).unwrap();
+
+        let known = crypto_provider();
+        let find = |name: &NamedGroup| known.kx_groups.iter().find(|group| group.name() == *name);
+        let provider = CryptoProvider {
+            kx_groups: groups.iter().map(|name| *find(name).unwrap()).collect(),
+            ..(*known).clone()
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(cert)).unwrap();
+        let client = ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("app.example.com").unwrap();
+        let mut client = ClientConnection::new(client.into(), name).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut bytes.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            bytes.clear();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut bytes.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        let group = server.negotiated_key_exchange_group()?;
+        Some(group.name())
+    }
+
+    #[test]
+    fn a_visitor_that_can_gets_a_post_quantum_key_exchange() {
+        assert_eq!(
+            agreed(&[POST_QUANTUM, NamedGroup::X25519]),
+            Some(POST_QUANTUM)
+        );
+        // Also when it would rather have the older one.
+        assert_eq!(
+            agreed(&[NamedGroup::X25519, POST_QUANTUM]),
+            Some(POST_QUANTUM)
+        );
+    }
+
+    #[test]
+    fn an_older_visitor_is_not_locked_out() {
+        assert_eq!(agreed(&[NamedGroup::X25519]), Some(NamedGroup::X25519));
+    }
 }

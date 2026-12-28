@@ -12,6 +12,7 @@ use evapod_core::{
     cloudflared::{self, Timing},
     config::CloudflareConfig,
     connector::Status,
+    status::{self, Report},
 };
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +41,7 @@ fn config(dir: &Path, script: &str) -> CloudflareConfig {
     CloudflareConfig {
         binary: write("cloudflared", &script, 0o755),
         token_file: write("token", TOKEN, 0o600),
+        status_socket: None,
     }
 }
 
@@ -124,6 +126,12 @@ async fn the_token_is_in_no_argument_and_no_variable() {
 async fn a_child_that_ends_is_started_again() {
     let run = start("exit 1");
     run.until(|run| run.starts() >= 3).await;
+    let socket = status::socket(None, &run.dir.path().join("token"));
+    let Report::Cloudflare(told) = status::ask(&socket).await.unwrap() else {
+        panic!("not cloudflared");
+    };
+    assert!(told.starts >= 3);
+    assert!(told.health.problem.unwrap().contains("exit status: 1"));
     run.stop().await;
 }
 

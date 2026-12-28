@@ -3,7 +3,10 @@
 use std::{
     convert::Infallible,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{self, Poll},
     time::Duration,
 };
@@ -41,6 +44,8 @@ use crate::{
     headers,
     inflow::{H2_WINDOW, Upload, Visitor},
     ingress::{Ingress, request_host},
+    status::VisitorCounts,
+    transport::POST_QUANTUM,
 };
 
 type Body = BoxBody<Bytes, hyper::Error>;
@@ -80,6 +85,30 @@ impl Site {
 #[derive(Debug, Clone)]
 pub struct Proxy {
     origins: Client<HttpConnector, Body>,
+    counts: Arc<Counts>,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    now: AtomicU64,
+    since_start: AtomicU64,
+    post_quantum: AtomicU64,
+}
+
+/// Counts a visitor as long as it is there.
+struct Counted<'a>(&'a Counts);
+
+impl<'a> Counted<'a> {
+    fn new(counts: &'a Counts) -> Self {
+        counts.now.fetch_add(1, Ordering::Relaxed);
+        Self(counts)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Default for Proxy {
@@ -92,11 +121,21 @@ impl Default for Proxy {
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(ORIGIN_IDLE)
                 .build(connector),
+            counts: Arc::default(),
         }
     }
 }
 
 impl Proxy {
+    pub fn visitors(&self) -> VisitorCounts {
+        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        VisitorCounts {
+            now: read(&self.counts.now),
+            since_start: read(&self.counts.since_start),
+            post_quantum: read(&self.counts.post_quantum),
+        }
+    }
+
     /// Serves one visitor connection until it ends or is cut. The address of `visitor` must come
     /// from the gateway or, in a direct setup, from the socket.
     pub async fn serve<IO>(
@@ -108,6 +147,7 @@ impl Proxy {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let _counted = Counted::new(&self.counts);
         tokio::select! {
             served = self.serve_until_the_end(io, visitor.clone(), site) => served,
             reason = visitor.cut() => bail!(reason),
@@ -133,6 +173,11 @@ impl Proxy {
             .context("the TLS handshake took too long")??;
         if is_check {
             return Ok(());
+        }
+        self.counts.since_start.fetch_add(1, Ordering::Relaxed);
+        let key_exchange = tls.get_ref().1.negotiated_key_exchange_group();
+        if key_exchange.is_some_and(|group| group.name() == POST_QUANTUM) {
+            self.counts.post_quantum.fetch_add(1, Ordering::Relaxed);
         }
 
         let mut server = auto::Builder::new(TokioExecutor::new());

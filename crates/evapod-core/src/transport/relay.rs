@@ -86,6 +86,11 @@ impl RelayServer {
             .await;
     }
 
+    /// Ends the connections of a client that `known` lets in no longer.
+    pub fn disconnect(&self, key: &PeerKey) {
+        self.service.clients().disconnect(key.0, None);
+    }
+
     pub async fn shutdown(&self) {
         self.service.shutdown().await;
     }
