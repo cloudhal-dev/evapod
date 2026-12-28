@@ -1,12 +1,26 @@
 //! Terminates a visitor's TLS and proxies its HTTP requests to the origin.
 
-use std::{convert::Infallible, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    pin::Pin,
+    sync::Arc,
+    task::{self, Poll},
+    time::Duration,
+};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use bytes::Bytes;
-use http::{Request, Response, StatusCode, Version, header::CONTENT_TYPE, uri::Scheme};
+use http::{
+    Request, Response, StatusCode, Version,
+    header::CONTENT_TYPE,
+    uri::{Authority, Scheme},
+};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::{body::Incoming, service::service_fn};
+use hyper::{
+    body::{Body as _, Frame, Incoming, SizeHint},
+    client::conn::http1,
+    service::service_fn,
+};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -14,15 +28,18 @@ use hyper_util::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
     time::timeout,
 };
 use tokio_rustls::LazyConfigAcceptor;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 
 use crate::{
     certs::SiteCertificate,
     config::SiteConfig,
     headers,
+    inflow::{H2_WINDOW, Upload, Visitor},
     ingress::{Ingress, request_host},
 };
 
@@ -34,6 +51,9 @@ const ORIGIN_CONNECT: Duration = Duration::from_secs(5);
 /// a request does not race with that close.
 const ORIGIN_IDLE: Duration = Duration::from_secs(4);
 const MAX_H2_STREAMS: u32 = 256;
+/// What waits in one HTTP/2 answer when its visitor stops reading. All streams of a visitor can do
+/// that at once, and the default of 400 KB would make it 100 MB.
+const H2_ANSWER_BUFFER: usize = 32 * 1024;
 
 /// One host name with its certificate and rules.
 #[derive(Debug)]
@@ -59,7 +79,7 @@ impl Site {
 /// Keeps connections to the origins.
 #[derive(Debug, Clone)]
 pub struct Proxy {
-    origins: Client<HttpConnector, Incoming>,
+    origins: Client<HttpConnector, Body>,
 }
 
 impl Default for Proxy {
@@ -77,9 +97,29 @@ impl Default for Proxy {
 }
 
 impl Proxy {
-    /// Serves one visitor connection until it ends. `visitor` must come from the gateway or, in a
-    /// direct setup, from the socket.
-    pub async fn serve<IO>(&self, io: IO, visitor: IpAddr, site: Arc<Site>) -> anyhow::Result<()>
+    /// Serves one visitor connection until it ends or is cut. The address of `visitor` must come
+    /// from the gateway or, in a direct setup, from the socket.
+    pub async fn serve<IO>(
+        &self,
+        io: IO,
+        visitor: Arc<Visitor>,
+        site: Arc<Site>,
+    ) -> anyhow::Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::select! {
+            served = self.serve_until_the_end(io, visitor.clone(), site) => served,
+            reason = visitor.cut() => bail!(reason),
+        }
+    }
+
+    async fn serve_until_the_end<IO>(
+        &self,
+        io: IO,
+        visitor: Arc<Visitor>,
+        site: Arc<Site>,
+    ) -> anyhow::Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -101,10 +141,13 @@ impl Proxy {
             .http2()
             .timer(TokioTimer::new())
             .max_concurrent_streams(MAX_H2_STREAMS)
+            .initial_connection_window_size(H2_WINDOW)
+            .initial_stream_window_size(H2_WINDOW)
+            .max_send_buf_size(H2_ANSWER_BUFFER)
             .keep_alive_interval(Duration::from_secs(30));
         let service = service_fn(|request| {
-            let (proxy, site) = (self.clone(), site.clone());
-            async move { Ok::<_, Infallible>(proxy.answer(request, visitor, &site).await) }
+            let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.clone());
+            async move { Ok::<_, Infallible>(proxy.answer(request, &visitor, &site).await) }
         });
         server
             .serve_connection_with_upgrades(TokioIo::new(tls), service)
@@ -115,7 +158,7 @@ impl Proxy {
     async fn answer(
         &self,
         request: Request<Incoming>,
-        visitor: IpAddr,
+        visitor: &Arc<Visitor>,
         site: &Site,
     ) -> Response<Body> {
         // A browser may reuse an HTTP/2 connection for another name on the same certificate. That
@@ -140,7 +183,7 @@ impl Proxy {
     async fn forward(
         &self,
         mut request: Request<Incoming>,
-        visitor: IpAddr,
+        visitor: &Arc<Visitor>,
         site: &Site,
     ) -> anyhow::Result<Option<Response<Body>>> {
         let path = request
@@ -158,25 +201,93 @@ impl Proxy {
 
         let websocket = headers::wants_websocket(request.headers());
         let visitor_side = websocket.then(|| hyper::upgrade::on(&mut request));
-        headers::rewrite_request(request.headers_mut(), visitor, &site.hostname, websocket);
+        headers::rewrite_request(
+            request.headers_mut(),
+            visitor.address(),
+            &site.hostname,
+            websocket,
+        );
+        let is_h2 = request.version() == Version::HTTP_2;
         *request.version_mut() = Version::HTTP_11;
+        let request = request.map(|body| {
+            if is_h2 && !body.is_end_stream() {
+                Upload::new(visitor.clone(), body).boxed()
+            } else {
+                body.boxed()
+            }
+        });
 
-        let mut response = self.origins.request(request).await?;
+        let mut response = if request.body().is_end_stream() {
+            self.origins.request(request).await?.map(BodyExt::boxed)
+        } else {
+            upload(request, origin).await?
+        };
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switched {
             let visitor_side = visitor_side.context("the origin switched protocols unasked")?;
             let origin_side = hyper::upgrade::on(&mut response);
+            let visitor = visitor.clone();
+            // `serve` ends with the switch, so this has to look after the cut itself.
             tokio::spawn(async move {
-                let (Ok(visitor), Ok(origin)) = tokio::join!(visitor_side, origin_side) else {
-                    return;
+                let copy = async {
+                    let (Ok(visitor), Ok(origin)) = tokio::join!(visitor_side, origin_side) else {
+                        return;
+                    };
+                    let (mut visitor, mut origin) = (TokioIo::new(visitor), TokioIo::new(origin));
+                    let _ = tokio::io::copy_bidirectional(&mut visitor, &mut origin).await;
                 };
-                let (mut visitor, mut origin) = (TokioIo::new(visitor), TokioIo::new(origin));
-                let _ = tokio::io::copy_bidirectional(&mut visitor, &mut origin).await;
+                tokio::select! {
+                    () = copy => {}
+                    reason = visitor.cut() => debug!(reason, "cut a WebSocket"),
+                }
             });
         }
         headers::rewrite_response(response.headers_mut(), switched);
         *response.version_mut() = Version::default();
-        Ok(Some(response.map(BodyExt::boxed)))
+        Ok(Some(response))
+    }
+}
+
+/// Sends a request with a body on a connection of its own, which ends together with the request. One
+/// from the pool would stay as long as the origin does not read, with all the data it holds, also
+/// after the visitor has left.
+async fn upload(mut request: Request<Body>, origin: &Authority) -> anyhow::Result<Response<Body>> {
+    let path = request.uri().path_and_query().cloned();
+    *request.uri_mut() = path.context("a request without a path")?.into();
+    let tcp = timeout(ORIGIN_CONNECT, TcpStream::connect(origin.as_str()))
+        .await
+        .context("the origin did not accept a connection in time")??;
+    tcp.set_nodelay(true)?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
+    let connection = AbortOnDropHandle::new(tokio::spawn(connection));
+    let response = sender.send_request(request).await?;
+    Ok(response.map(|body| Answer { body, connection }.boxed()))
+}
+
+/// The answer to an [`upload`]. Dropping it closes the connection.
+struct Answer {
+    body: Incoming,
+    #[expect(dead_code, reason = "held for its drop")]
+    connection: AbortOnDropHandle<hyper::Result<()>>,
+}
+
+impl hyper::body::Body for Answer {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 

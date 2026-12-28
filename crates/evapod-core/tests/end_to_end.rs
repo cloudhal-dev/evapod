@@ -27,7 +27,7 @@ use evapod_core::{
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
@@ -107,6 +107,21 @@ async fn origin() -> SocketAddr {
                 for (name, value) in request.headers() {
                     text += &format!("{name}: {}\n", value.to_str().unwrap());
                 }
+                if request.uri().path() == "/public/stuck" {
+                    // Takes the request, or the switch to a WebSocket, and reads no further.
+                    if !request.headers().contains_key("upgrade") {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::spawn(async move {
+                        let _open = hyper::upgrade::on(request).await;
+                        std::future::pending::<()>().await;
+                    });
+                    let response = http::Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header("connection", "upgrade")
+                        .header("upgrade", "websocket");
+                    return Ok(response.body(Full::default()).unwrap());
+                }
                 if request.uri().path() == "/public/large" {
                     text = "x".repeat(LARGE);
                 }
@@ -114,7 +129,8 @@ async fn origin() -> SocketAddr {
             });
             tokio::spawn(
                 hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service),
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades(),
             );
         }
     });
@@ -176,6 +192,7 @@ impl Lab {
                 relay_ca_file: None,
             },
             connections: Connections::default(),
+            waiting_bytes: None,
             transport: TransportSettings::default(),
             sites: vec![SiteConfig {
                 hostname: SITE.into(),
@@ -203,12 +220,22 @@ impl Lab {
         gateway: SocketAddr,
         server_name: &str,
     ) -> anyhow::Result<TlsStream<TcpStream>> {
+        self.handshake_for(gateway, server_name, "http/1.1").await
+    }
+
+    async fn handshake_for(
+        &self,
+        gateway: SocketAddr,
+        server_name: &str,
+        protocol: &str,
+    ) -> anyhow::Result<TlsStream<TcpStream>> {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(transport::read_certificates(&self.path("ca.pem"))?);
-        let config = ClientConfig::builder_with_provider(transport::crypto_provider())
+        let mut config = ClientConfig::builder_with_provider(transport::crypto_provider())
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        config.alpn_protocols = vec![protocol.into()];
         let tcp = TcpStream::connect(gateway).await?;
         let name = ServerName::try_from(server_name.to_owned())?;
         Ok(TlsConnector::from(Arc::new(config))
@@ -556,6 +583,109 @@ async fn the_longest_waiting_visitor_makes_room_for_the_next() {
 
     agent.stop().await;
     gateway.shutdown().await;
+}
+
+/// How a visitor sends more than the origin takes.
+#[derive(Debug, Clone, Copy)]
+enum Flood {
+    Http1,
+    Http2,
+    WebSocket,
+}
+
+/// Sends until it is cut off.
+async fn flood(lab: &Lab, gateway: SocketAddr, how: Flood) -> JoinHandle<()> {
+    if let Flood::Http2 = how {
+        let tls = lab.handshake_for(gateway, SITE, "h2").await.unwrap();
+        let handshake =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls));
+        let (mut sender, connection) = handshake.await.unwrap();
+        let request = Request::post(format!("https://{SITE}/public/stuck"));
+        let body = Full::<Bytes>::from(vec![0; LARGE]);
+        return tokio::spawn(async move {
+            let request = sender.send_request(request.body(body).unwrap());
+            let (request, _) = tokio::join!(request, connection);
+            assert!(request.is_err());
+        });
+    }
+    let head = match how {
+        Flood::WebSocket => {
+            "GET /public/stuck HTTP/1.1\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n"
+        }
+        _ => "POST /public/stuck HTTP/1.1\r\ncontent-length: 67108864\r\n",
+    };
+    let mut tls = lab.handshake(gateway, SITE).await.unwrap();
+    let head = format!("{head}host: {SITE}\r\n\r\n");
+    tls.write_all(head.as_bytes()).await.unwrap();
+    if let Flood::WebSocket = how {
+        let mut answer = [0; 1024];
+        let length = tls.read(&mut answer).await.unwrap();
+        assert!(answer[..length].starts_with(b"HTTP/1.1 101"));
+    }
+    tokio::spawn(async move {
+        assert!(tls.write_all(&vec![0; LARGE]).await.is_err());
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_that_wait_for_a_slow_origin_make_room_for_the_next() {
+    for how in [Flood::Http1, Flood::Http2, Flood::WebSocket] {
+        let lab = Lab::new().await;
+        let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+        let mut config = lab.agent_config(&gateway);
+        // Room for one visitor that waits.
+        config.waiting_bytes = Some(1);
+        let mut agent = lab.run_agent(config);
+        agent.until(Status::Connected).await;
+        let address = gateway.visitor_address();
+
+        let first = flood(&lab, address, how).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!first.is_finished(), "{how:?}: there was room for it");
+        let second = flood(&lab, address, how).await;
+        let gone = timeout(PATIENCE, first).await;
+        gone.unwrap_or_else(|_| panic!("{how:?}: the first one had to go"))
+            .unwrap();
+        assert!(!second.is_finished(), "{how:?}: the second one may stay");
+
+        let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        second.abort();
+        agent.stop().await;
+        gateway.shutdown().await;
+    }
+}
+
+/// The origin reads nothing, so a connection to it would otherwise stay for good, with its data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visitor_that_leaves_takes_its_upload_with_it() {
+    for how in [Flood::Http2, Flood::Http1] {
+        let mut lab = Lab::new().await;
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        lab.origin = origin.local_addr().unwrap();
+        let mut config = lab.gateway_config();
+        config.limits.stall_timeout_ms = 2000;
+        let gateway = Gateway::start(config).await.unwrap();
+        let mut agent = lab.run_agent(lab.agent_config(&gateway));
+        agent.until(Status::Connected).await;
+
+        let visitor = flood(&lab, gateway.visitor_address(), how).await;
+        let (mut upload, _) = timeout(PATIENCE, origin.accept()).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Harmless while the agent is there, and an error once it has closed the connection.
+        let mut still_there = async || upload.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+        still_there().await.unwrap();
+        visitor.abort();
+        let gone = timeout(Duration::from_secs(10), async {
+            while still_there().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(gone.await.is_ok(), "{how:?}: the connection is still open");
+        agent.stop().await;
+        gateway.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

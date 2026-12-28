@@ -12,6 +12,7 @@ pub mod connector;
 pub mod gateway;
 pub mod headers;
 pub mod hello;
+pub mod inflow;
 pub mod ingress;
 pub mod keys;
 pub mod limits;

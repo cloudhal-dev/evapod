@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use bytes::BytesMut;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -18,6 +18,7 @@ use tokio::{
     task::yield_now,
     time::{sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     limits::WaitingRoom,
@@ -49,7 +50,9 @@ pub async fn splice(
                 if from_visitor.read_buf(&mut buffer).await? == 0 {
                     break;
                 }
-                match send.write_chunk(buffer.split().freeze()).await {
+                // A visitor that has left cannot be told from one that waits while this is stuck.
+                let write = timeout(stall, send.write_chunk(buffer.split().freeze()));
+                match write.await.context("the origin stopped reading")? {
                     Ok(()) => {}
                     // The agent answered without reading everything, for example with a 413. The
                     // answer may still be on its way down.
@@ -74,10 +77,11 @@ pub async fn splice(
                     done?;
                     continue;
                 }
-                let place = room.enter(visitor);
+                let out = CancellationToken::new();
+                let _place = room.enter(visitor, out.clone());
                 tokio::select! {
                     done = write => done?,
-                    () = place.pushed_out() => bail!("the memory for waiting data is full"),
+                    () = out.cancelled() => bail!("the memory for waiting data is full"),
                     () = sleep(stall) => bail!("the visitor stopped reading"),
                 }
             }

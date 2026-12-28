@@ -29,6 +29,7 @@ const USAGE: &str = "\
   parallel <target> <h1|h2> <requests> <origin-delay-ms>
   latency <target> <keep|new> <requests>
   stall <target> <connections> <seconds>
+  stuck <target> <h1|h2> <connections> <seconds>
   outage <target> <seconds>";
 
 #[tokio::main]

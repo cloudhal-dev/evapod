@@ -16,7 +16,9 @@ use tracing::{debug, error, info, warn};
 use crate::{
     config::{EvapodConfig, GatewayAddress},
     connector::Status,
+    inflow::{self, Reader, Visitor},
     keys,
+    limits::{self, WaitingRoom},
     proxy::{Proxy, Site},
     transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream},
     wire::{self, Register, Registered, VisitorHeader, close},
@@ -46,7 +48,17 @@ pub async fn run(
         ca_file: config.gateway.relay_ca_file.as_deref(),
     });
     let endpoint = Endpoint::dialing(secret_key, relay, &config.transport).await?;
+    let waiting_bytes = config.waiting_bytes;
+    let waiting_bytes = waiting_bytes.unwrap_or_else(limits::default_waiting_bytes);
+    let per_visitor = inflow::most_per_visitor(config.transport.stream_window_bytes);
+    let waiting_room = WaitingRoom::new(waiting_bytes, per_visitor);
+    info!(
+        waiting_bytes,
+        visitors = waiting_room.places(),
+        "the memory for uploads that wait for an origin"
+    );
     let agent = Agent {
+        waiting_room,
         endpoint: endpoint.clone(),
         gateway: config.gateway,
         sites: Arc::new(sites),
@@ -71,6 +83,7 @@ struct Agent {
     gateway: GatewayAddress,
     sites: Arc<HashMap<String, Arc<Site>>>,
     proxy: Proxy,
+    waiting_room: Arc<WaitingRoom>,
     run: u64,
     /// How many connections there are now.
     connected: Mutex<usize>,
@@ -177,8 +190,10 @@ impl Agent {
                 accepted = connection.accept() => match accepted {
                     Ok((send, recv)) => {
                         let (proxy, sites) = (self.proxy.clone(), self.sites.clone());
+                        let room = self.waiting_room.clone();
                         visitors.spawn(async move {
-                            if let Err(error) = serve_visitor(proxy, &sites, send, recv).await {
+                            let served = serve_visitor(proxy, &sites, room, send, recv);
+                            if let Err(error) = served.await {
                                 debug!(error = format!("{error:#}"), "a visitor connection ended early");
                             }
                         });
@@ -207,6 +222,7 @@ fn is_closed_with(reason: &Closed, wanted: u32) -> bool {
 async fn serve_visitor(
     proxy: Proxy,
     sites: &HashMap<String, Arc<Site>>,
+    room: Arc<WaitingRoom>,
     send: SendStream,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
@@ -216,6 +232,7 @@ async fn serve_visitor(
     let site = sites
         .get(&header.server_name)
         .with_context(|| format!("no site {:?} here", header.server_name))?;
-    let io = tokio::io::join(recv, send);
-    proxy.serve(io, header.address.ip(), site.clone()).await
+    let visitor = Visitor::new(header.address.ip(), room);
+    let io = tokio::io::join(Reader::new(visitor.clone(), recv), send);
+    proxy.serve(io, visitor, site.clone()).await
 }

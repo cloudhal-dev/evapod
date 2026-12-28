@@ -108,7 +108,8 @@ pub struct LimitsConfig {
     /// New visitor connections per second and address, after a first burst.
     pub new_visitors_per_second: NonZeroU32,
     pub new_visitors_burst: NonZeroU32,
-    /// How long a visitor may leave 64 KB unread before it is cut off.
+    /// How long 64 KB may wait for a visitor, or for the origin it sends them to, before the visitor
+    /// is cut off.
     pub stall_timeout_ms: u64,
     /// Memory for data that waits for visitors who read slowly or not at all, in total. When it is
     /// full, one visitor is cut off: of the address with the most of them, the one that has waited
@@ -155,6 +156,10 @@ pub struct EvapodConfig {
     /// the connection it was lost on.
     #[serde(default)]
     pub connections: Connections,
+    /// Memory for uploads that wait for a slow origin, in total. When it is full, one visitor is cut
+    /// off: of the address with the most of them, the one that has waited longest. Without a value: a
+    /// quarter of the machine's memory, and at least 128 MB.
+    pub waiting_bytes: Option<u64>,
     #[serde(default)]
     pub transport: TransportSettings,
     #[serde(rename = "site")]

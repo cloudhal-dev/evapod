@@ -65,6 +65,14 @@ impl RecvStream {
         read.map_err(|error| ReadError(error.to_string()))
     }
 
+    /// Returns when the peer has cut the stream or the connection is gone. Unlike reading, it notices
+    /// that while data still waits here. After a normal end it never returns.
+    pub async fn cut(&mut self) {
+        if let Ok(None) = self.0.received_reset().await {
+            std::future::pending().await
+        }
+    }
+
     /// Tells the peer to send no more and drops what waits here.
     pub fn stop(&mut self, code: u32) {
         let _ = self.0.stop(code.into());

@@ -167,9 +167,14 @@ could push out everybody who is only paused.
 `lab/waiting.sh` tests the total with 100 visitors on one machine. The other new figures in this table have not
 been tested under load.
 
-**The total covers the gateway, not the agent.** While an origin is slow to read uploads, up to one window per
-visitor waits in the agent's memory. The agent gets its own total together with its limit on bandwidth, in
-step 3.
+**The agent has a total too, for uploads.** While an origin is slow to read them, data waits in the window of the
+visitor's stream and in the one that HTTP/2 has for itself, together at most about 3 MB for a visitor. The rule
+is the same as in the gateway, and so is the default. When a visitor leaves, its connection to the origin is
+closed, also when the origin reads nothing; before that, such connections stayed for good. `lab/uploads.sh`
+tests the total.
+
+Not covered: answers over HTTP/2 to a visitor that stops reading. They are bounded for each visitor only, to 256
+requests with 32 KB each.
 
 ### 9. One process
 
@@ -209,7 +214,7 @@ Each step ends with something that can be checked.
 |---|---|
 | 1. Transport behind our own types, several connections, limits in total | the tests pass, and the check that only one module names iroh is on |
 | 2. **Linux, on a real server** | function, throughput, loss and a week's memory are measured between a home network and a small server; a real browser was used |
-| 3. Joining, revoking, reload, status, the agent's limits on bandwidth and memory | a person can set up a site from the README alone, in ten minutes |
+| 3. Joining, revoking, reload, status, the agent's limit on bandwidth | a person can set up a site from the README alone, in ten minutes |
 | 4. Certificates against a real authority | issued and renewed in its staging environment; the CAA record tested |
 | 5. `evapod share` and the redirect on port 80 | |
 | 6. `cloudflare` connector complete | tested with the real `cloudflared` |

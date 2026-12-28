@@ -28,6 +28,9 @@ pub async fn run(name: &str, target: Target, rest: &[&str]) -> anyhow::Result<Va
         ("websocket", [messages]) => websocket(&target, messages.parse()?).await,
         ("parallel", [version, count, ms]) => parallel(&target, version, count.parse()?, ms).await,
         ("latency", [mode, count]) => latency(&target, mode, count.parse()?).await,
+        ("stuck", [version, count, seconds]) => {
+            stuck(&target, version, count.parse()?, seconds.parse()?).await
+        }
         ("stall", [count, seconds]) => stall(&target, count.parse()?, seconds.parse()?).await,
         ("outage", [seconds]) => outage(&target, seconds.parse()?).await,
         _ => bail!("unknown scenario or wrong arguments"),
@@ -262,6 +265,33 @@ async fn latency(t: &Target, mode: &str, count: usize) -> anyhow::Result<Value> 
         other => bail!("unknown mode {other}"),
     }
     Ok(json!({ "scenario": "latency", "mode": mode, "ms": summary(samples) }))
+}
+
+/// Visitors who upload to an origin that reads nothing, and a normal one next to them.
+async fn stuck(t: &Target, version: &str, count: usize, seconds: u64) -> anyhow::Result<Value> {
+    let mut uploads = JoinSet::new();
+    for _ in 0..count {
+        let mut sender = t.connect(version).await?;
+        let request = t
+            .request(&sender, "POST", "/stuck")
+            .body(Body::new(StreamBody::new(blob::body(1 << 30))))?;
+        uploads.spawn(async move { sender.send(request).await.is_ok() });
+    }
+    let start = Instant::now();
+    let mut normal = Vec::new();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let start = Instant::now();
+        hello(t).await?;
+        normal.push(ms(start));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut cut = 0;
+    while uploads.try_join_next().is_some() {
+        cut += 1;
+    }
+    Ok(
+        json!({ "scenario": "stuck", "version": version, "uploads": count, "cut": cut, "seconds": seconds, "normal_visitor_ms": summary(normal) }),
+    )
 }
 
 /// Visitors that ask for 1 GB and never read it, and one that behaves normally.

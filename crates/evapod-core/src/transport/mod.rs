@@ -352,8 +352,7 @@ fn builder(
         .max_concurrent_uni_streams(0u32.into())
         .stream_receive_window(settings.stream_window_bytes.into())
         // No limit for the whole connection: with one, a few visitors that stop reading would
-        // use it up and block everybody else. In the gateway `limits::WaitingRoom` bounds the
-        // total instead. An agent has no total yet.
+        // use it up and block everybody else. `limits::WaitingRoom` bounds the total instead.
         .receive_window(VarInt::MAX)
         .max_idle_timeout(Some(idle.try_into()?))
         .default_path_max_idle_timeout(idle)
