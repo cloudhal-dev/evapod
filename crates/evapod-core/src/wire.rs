@@ -10,13 +10,19 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The application protocol. A change to anything in this file needs a new one.
-pub const ALPN: &[u8] = b"evapod/1";
+pub const ALPN: &[u8] = b"evapod/2";
+
+/// The most connections one agent keeps, and the most the gateway accepts from one key.
+pub const MAX_CONNECTIONS: u8 = 16;
 
 /// Codes sent when a connection is closed.
 pub mod close {
     pub const SHUTDOWN: u32 = 0;
     pub const UNKNOWN_KEY: u32 = 1;
-    pub const BAD_REGISTRATION: u32 = 2;
+    /// The key has [`super::MAX_CONNECTIONS`] already, and none belongs to an older run.
+    pub const TOO_MANY: u32 = 2;
+    /// A newer run of the same key needed the place.
+    pub const PUSHED_ASIDE: u32 = 3;
 }
 
 /// Codes sent when a visitor stream is reset.

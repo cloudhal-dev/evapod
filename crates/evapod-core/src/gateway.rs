@@ -3,27 +3,18 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, ensure};
-use iroh::{
-    Endpoint, EndpointId, RelayProtocolVersion, SecretKey,
-    endpoint::{Connection, Incoming, IncomingAddr},
-};
-use iroh_relay::server::{
-    Access, AccessControl, ClientRequest, Handlers, RelayService, RelayUrls,
-    http_server::{BytesBody, TlsConfig},
-};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
     task::JoinSet,
     time::timeout,
 };
@@ -32,24 +23,25 @@ use tracing::{debug, info, warn};
 
 use crate::{
     certs,
-    config::{AllowedAgent, GatewayConfig, GatewayRelayConfig, LimitsConfig},
+    config::{AllowedAgent, GatewayConfig, LimitsConfig},
     hello, keys,
-    limits::{Place, VisitorCap},
-    splice::splice,
-    transport,
-    wire::{self, Register, Registered, VisitorHeader, close},
+    limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
+    splice::{CHUNK, splice},
+    transport::{Connection, Endpoint, Incoming, PeerKey, Relay, RelayServer, SecretKey},
+    wire::{self, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close},
 };
 
 const AGENT_HANDSHAKE: Duration = Duration::from_secs(10);
 const OPEN_STREAM: Duration = Duration::from_secs(5);
 const REFUSE: Duration = Duration::from_secs(1);
-const RELAY_HANDSHAKE: Duration = Duration::from_secs(10);
-/// Agent handshakes under way at once. More are refused, so a flood cannot pile them up.
-const MAX_HANDSHAKES: usize = 64;
+/// Agent handshakes under way at once. More are refused, so a flood cannot pile them up, and one
+/// address cannot keep all agents out. An agent begins up to [`MAX_CONNECTIONS`] at once.
+const MAX_HANDSHAKES: usize = 256;
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 32;
 
 /// Which key may serve which host names.
 #[derive(Debug, Clone, Default)]
-pub struct AllowList(HashMap<EndpointId, HashSet<String>>);
+pub struct AllowList(HashMap<PeerKey, HashSet<String>>);
 
 impl AllowList {
     pub fn new(agents: &[AllowedAgent]) -> anyhow::Result<Self> {
@@ -66,12 +58,12 @@ impl AllowList {
         Ok(Self(list))
     }
 
-    pub fn knows(&self, key: &EndpointId) -> bool {
+    pub fn knows(&self, key: &PeerKey) -> bool {
         self.0.contains_key(key)
     }
 
     /// Sorts what an agent asks for into what it may serve and what it may not.
-    pub fn check(&self, key: &EndpointId, hostnames: Vec<String>) -> Registered {
+    pub fn check(&self, key: &PeerKey, hostnames: Vec<String>) -> Registered {
         let allowed = self.0.get(key);
         let mut seen = HashSet::new();
         let (accepted, refused) = hostnames
@@ -82,62 +74,6 @@ impl AllowList {
     }
 }
 
-/// The relay forwards packets between any two clients it lets in, so only our own may in.
-#[derive(Debug)]
-struct RelayAccess {
-    gateway: EndpointId,
-    agents: AllowList,
-}
-
-impl AccessControl for RelayAccess {
-    async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let id = request.endpoint_id();
-        if id == self.gateway || self.agents.knows(&id) {
-            Access::Allow
-        } else {
-            Access::Deny { reason: None }
-        }
-    }
-}
-
-struct Relay {
-    hostname: String,
-    service: RelayService,
-    tls: TlsConfig,
-}
-
-impl Relay {
-    fn new(
-        config: &GatewayRelayConfig,
-        gateway: EndpointId,
-        agents: AllowList,
-    ) -> anyhow::Result<Self> {
-        let mut handlers = Handlers::default();
-        // Endpoints measure the way to their relay with this request.
-        handlers.insert(
-            (http::Method::GET, "/ping"),
-            Box::new(|_request, response| {
-                let body: BytesBody = Box::new(http_body_util::Empty::new());
-                Ok(response.status(http::StatusCode::OK).body(body)?)
-            }),
-        );
-        let service = RelayService::builder()
-            .handlers(handlers)
-            .key_cache(iroh_relay::KeyCache::new(1024))
-            .access(Arc::new(RelayAccess { gateway, agents }))
-            // Version 3 binds a client's proof to this relay's URL (GHSA-6c8f-xpqm-ff3v).
-            .min_protocol_version(RelayProtocolVersion::V3)
-            .relay_urls(RelayUrls::new([config.url.clone()])?)
-            .build()?;
-        let hostname = config.url.host_str().context("the relay URL has no host")?;
-        Ok(Self {
-            hostname: hostname.to_ascii_lowercase(),
-            service,
-            tls: TlsConfig::new(certs::from_files(&config.certificate, &[])?),
-        })
-    }
-}
-
 /// One connection of an agent, with the run of the agent it belongs to.
 #[derive(Clone)]
 struct Served {
@@ -145,14 +81,34 @@ struct Served {
     connection: Connection,
 }
 
+/// The connections of agents, by what is asked of them. The newest one is always last.
+#[derive(Default)]
+struct Agents {
+    by_name: HashMap<String, Vec<Served>>,
+    by_key: HashMap<PeerKey, Vec<Served>>,
+}
+
+impl Agents {
+    fn remove(&mut self, connection: &Connection) {
+        fn remove_from<K>(map: &mut HashMap<K, Vec<Served>>, id: usize) {
+            map.retain(|_, served| {
+                served.retain(|other| other.connection.id() != id);
+                !served.is_empty()
+            });
+        }
+        remove_from(&mut self.by_name, connection.id());
+        remove_from(&mut self.by_key, connection.id());
+    }
+}
+
 struct Shared {
     allowed: AllowList,
-    /// The newest connection of a host name is last.
-    agents: RwLock<HashMap<String, Vec<Served>>>,
+    agents: RwLock<Agents>,
     /// Counts visitors, so the connections of one run take turns.
     turn: AtomicUsize,
-    relay: Option<Relay>,
+    relay: Option<RelayServer>,
     limits: LimitsConfig,
+    waiting_room: Arc<WaitingRoom>,
 }
 
 /// A running gateway.
@@ -173,7 +129,12 @@ impl Gateway {
     async fn start_with_key(config: GatewayConfig, key: SecretKey) -> anyhow::Result<Self> {
         let allowed = AllowList::new(&config.agents)?;
         let relay = match &config.relay {
-            Some(relay) => Some(Relay::new(relay, key.public(), allowed.clone())?),
+            Some(relay) => {
+                let tls = certs::from_files(&relay.certificate, &[])?;
+                let (gateway, agents) = (key.public(), allowed.clone());
+                let known = move |key: &PeerKey| *key == gateway || agents.knows(key);
+                Some(RelayServer::new(&relay.url, tls, known)?)
+            }
             None => None,
         };
 
@@ -183,30 +144,35 @@ impl Gateway {
             .with_context(|| format!("cannot listen on {} (TCP)", config.listen))?;
         let visitor_address = listener.local_addr()?;
 
-        let endpoint_relay = config.relay.as_ref().map(|relay| transport::Relay {
-            url: relay.url.clone(),
+        let endpoint_relay = config.relay.as_ref().map(|relay| Relay {
+            url: &relay.url,
             ca_file: relay.ca_file.as_deref(),
         });
-        let endpoint = transport::builder(key, endpoint_relay, &config.transport)?
-            .alpns(vec![wire::ALPN.to_vec()])
-            .clear_ip_transports()
-            .bind_addr(config.quic_listen)?
-            .bind()
-            .await
-            .with_context(|| format!("cannot listen on {} (UDP)", config.quic_listen))?;
+        let endpoint =
+            Endpoint::listening(key, config.quic_listen, endpoint_relay, &config.transport).await?;
 
+        let waiting_bytes = config.limits.waiting_bytes;
+        let waiting_bytes = waiting_bytes.unwrap_or_else(limits::default_waiting_bytes);
+        let per_visitor = u64::from(config.transport.stream_window_bytes) + CHUNK as u64;
+        let waiting_room = WaitingRoom::new(waiting_bytes, per_visitor);
+        info!(
+            waiting_bytes,
+            visitors = waiting_room.places(),
+            "the memory for visitors that read slowly"
+        );
         let shared = Arc::new(Shared {
             allowed,
             agents: RwLock::default(),
             turn: AtomicUsize::new(0),
             relay,
             limits: config.limits,
+            waiting_room,
         });
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_visitors(listener, shared.clone(), stop.clone()));
         tasks.spawn(accept_agents(endpoint.clone(), shared.clone()));
-        info!(id = %endpoint.id(), visitors = %visitor_address, "the gateway is running");
+        info!(id = %endpoint.key(), visitors = %visitor_address, "the gateway is running");
         Ok(Self {
             endpoint,
             visitor_address,
@@ -216,8 +182,8 @@ impl Gateway {
         })
     }
 
-    pub fn id(&self) -> EndpointId {
-        self.endpoint.id()
+    pub fn id(&self) -> PeerKey {
+        self.endpoint.key()
     }
 
     pub fn visitor_address(&self) -> SocketAddr {
@@ -225,43 +191,46 @@ impl Gateway {
     }
 
     pub fn quic_addresses(&self) -> Vec<SocketAddr> {
-        self.endpoint.bound_sockets()
+        self.endpoint.bound_addresses()
     }
 
     /// Host names that have at least one agent now.
     pub fn served(&self) -> Vec<String> {
         let agents = self.shared.agents.read().expect("no panic while held");
-        agents.keys().cloned().collect()
+        agents.by_name.keys().cloned().collect()
     }
 
     /// How many connections serve this host name now.
     pub fn connections(&self, hostname: &str) -> usize {
         let agents = self.shared.agents.read().expect("no panic while held");
-        agents.get(hostname).map_or(0, Vec::len)
+        agents.by_name.get(hostname).map_or(0, Vec::len)
     }
 
     /// Tells every agent that the gateway goes away, so they reconnect at once instead of waiting
     /// for a timeout.
     pub async fn shutdown(mut self) {
         self.stop.cancel();
-        let agents = std::mem::take(&mut *self.shared.agents.write().expect("no panic while held"));
-        for served in agents.into_values().flatten() {
-            served
-                .connection
-                .close(close::SHUTDOWN.into(), b"the gateway is stopping");
+        let served = std::mem::take(&mut *self.shared.agents.write().expect("no panic while held"));
+        for served in served.by_key.into_values().flatten() {
+            let reason = "the gateway is stopping";
+            served.connection.close(close::SHUTDOWN, reason);
         }
         self.endpoint.close().await;
         if let Some(relay) = &self.shared.relay {
-            relay.service.shutdown().await;
+            relay.shutdown().await;
         }
         self.tasks.shutdown().await;
     }
 }
 
 async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: CancellationToken) {
-    let cap = VisitorCap::new(
+    let cap = ConnectionCap::new(
         shared.limits.max_visitors,
         shared.limits.max_visitors_per_address,
+    );
+    let rate = ArrivalRate::new(
+        shared.limits.new_visitors_per_second,
+        shared.limits.new_visitors_burst,
     );
     let mut visitors = JoinSet::new();
     loop {
@@ -271,6 +240,9 @@ async fn accept_visitors(listener: TcpListener, shared: Arc<Shared>, stop: Cance
             () = stop.cancelled() => return,
         };
         match accepted {
+            Ok((_, address)) if !rate.admit(address.ip(), Instant::now()) => {
+                debug!(%address, "refused a visitor: too many new connections");
+            }
             Ok((stream, address)) => match cap.enter(address.ip()) {
                 Some(place) => {
                     visitors.spawn(serve_visitor(stream, address, shared.clone(), place));
@@ -304,18 +276,15 @@ async fn forward_visitor(
         .context("no ClientHello in time")??;
 
     if let Some(relay) = &shared.relay
-        && relay.hostname == hello.server_name
+        && relay.hostname() == hello.server_name
     {
-        let service = relay.service.clone();
-        service
-            .handle_connection(stream, Some(relay.tls.clone()), RELAY_HANDSHAKE)
-            .await;
+        relay.serve(stream).await;
         return Ok(());
     }
 
     let candidates = {
         let agents = shared.agents.read().expect("no panic while held");
-        agents.get(&hello.server_name).cloned()
+        agents.by_name.get(&hello.server_name).cloned()
     };
     let turn = shared.turn.fetch_add(1, Ordering::Relaxed);
     let Some(candidates) = candidates else {
@@ -329,24 +298,25 @@ async fn forward_visitor(
     .encode();
     for agent in order(candidates, |served| served.run, turn) {
         let opened = timeout(OPEN_STREAM, async {
-            let (mut send, recv) = agent.connection.open_bi().await?;
+            let (mut send, recv) = agent.connection.open().await?;
             send.write_all(&header).await?;
             anyhow::Ok((send, recv))
         });
         if let Ok(Ok((send, recv))) = opened.await {
             let stall = Duration::from_millis(shared.limits.stall_timeout_ms);
-            return splice(stream, send, recv, stall).await;
+            let room = &shared.waiting_room;
+            return splice(stream, send, recv, address.ip(), room, stall).await;
         }
     }
     refuse(stream, hello::ALERT_INTERNAL_ERROR).await;
     anyhow::bail!("no agent took the connection")
 }
 
-/// The order in which to try the connections of a host name, given oldest first. Those of the
-/// newest run take turns at being first. Older runs come last: an agent that was killed looks alive
-/// until its idle timeout.
+/// The order in which to try the connections of a host name. Those of the newest run take turns at
+/// being first. Older runs come last: an agent that was killed looks alive until its idle timeout.
+/// An older run stays older when it reconnects.
 fn order<T>(mut candidates: Vec<T>, run: impl Fn(&T) -> u64, turn: usize) -> Vec<T> {
-    let Some(newest) = candidates.last().map(&run) else {
+    let Some(newest) = candidates.iter().map(&run).max() else {
         return candidates;
     };
     candidates.reverse();
@@ -369,7 +339,7 @@ async fn refuse(mut stream: TcpStream, alert: u8) {
 }
 
 async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
-    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let handshakes = ConnectionCap::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS);
     let mut agents = JoinSet::new();
     loop {
         let incoming = tokio::select! {
@@ -377,14 +347,10 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
             Some(_) = agents.join_next() => continue,
         };
         let Some(incoming) = incoming else { return };
-        // Make a UDP sender prove its address before spending a handshake on it.
-        if matches!(incoming.remote_addr(), IncomingAddr::Ip(_))
-            && !incoming.remote_addr_validated()
-        {
-            let _ = incoming.retry();
-            continue;
-        }
-        let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+        // Those that come over the relay count as one address. The relay lets in only known keys.
+        let address = incoming.address();
+        let address = address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let Some(place) = handshakes.enter(address) else {
             incoming.refuse();
             continue;
         };
@@ -392,9 +358,9 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
         agents.spawn(async move {
             match timeout(AGENT_HANDSHAKE, admit_agent(incoming, shared)).await {
                 Ok(Ok((connection, _registration))) => {
-                    drop(permit);
+                    drop(place);
                     let reason = connection.closed().await;
-                    info!(agent = %connection.remote_id().fmt_short(), %reason, "an agent left");
+                    info!(agent = %connection.peer().short(), %reason, "an agent left");
                 }
                 Ok(Err(error)) => warn!(error = format!("{error:#}"), "refused an agent"),
                 Err(_) => warn!("an agent did not register in time"),
@@ -407,20 +373,24 @@ async fn admit_agent(
     incoming: Incoming,
     shared: Arc<Shared>,
 ) -> anyhow::Result<(Connection, Registration)> {
-    let connection = incoming.accept()?.await?;
-    let key = connection.remote_id();
+    let connection = incoming.accept().await?;
+    let key = connection.peer();
     if !shared.allowed.knows(&key) {
-        connection.close(close::UNKNOWN_KEY.into(), b"this key is not allowed here");
+        connection.close(close::UNKNOWN_KEY, "this key is not allowed here");
         anyhow::bail!("the key {key} is not on the allow-list");
     }
-    let (mut send, mut recv) = connection.accept_bi().await?;
+    let (mut send, mut recv) = connection.accept().await?;
     let request: Register = wire::read_message(&mut recv).await?;
     let answer = shared.allowed.check(&key, request.hostnames);
     // Before the answer, so an agent that hears it is already reachable.
-    let registration = Registration::new(shared, &connection, request.run, &answer.accepted);
+    let Some(registration) = Registration::new(shared, &connection, request.run, &answer.accepted)
+    else {
+        connection.close(close::TOO_MANY, "this key has too many connections");
+        anyhow::bail!("the key {key} has {MAX_CONNECTIONS} connections already");
+    };
     wire::write_message(&mut send, &answer).await?;
     send.finish()?;
-    info!(agent = %key.fmt_short(), accepted = ?answer.accepted, refused = ?answer.refused, "an agent registered");
+    info!(agent = %key.short(), accepted = ?answer.accepted, refused = ?answer.refused, "an agent registered");
     Ok((connection, registration))
 }
 
@@ -428,39 +398,64 @@ async fn admit_agent(
 /// registration ended.
 struct Registration {
     shared: Arc<Shared>,
-    connection: usize,
-    hostnames: Vec<String>,
+    connection: Connection,
 }
 
 impl Registration {
-    fn new(shared: Arc<Shared>, connection: &Connection, run: u64, hostnames: &[String]) -> Self {
+    /// `None` when the key has as many connections as it may have.
+    fn new(
+        shared: Arc<Shared>,
+        connection: &Connection,
+        run: u64,
+        hostnames: &[String],
+    ) -> Option<Self> {
+        let served = Served {
+            run,
+            connection: connection.clone(),
+        };
         let mut agents = shared.agents.write().expect("no panic while held");
+        let same_key = agents.by_key.entry(connection.peer()).or_default();
+        if same_key.len() >= MAX_CONNECTIONS.into() {
+            let runs: Vec<_> = same_key.iter().map(|served| served.run).collect();
+            let old = same_key[to_push_aside(&runs, run)?].connection.clone();
+            warn!(agent = %old.peer().short(), "a newer run of an agent pushed an older one aside");
+            old.close(
+                close::PUSHED_ASIDE,
+                "a newer run of this key took the place",
+            );
+            agents.remove(&old);
+        }
+        let same_key = agents.by_key.entry(connection.peer()).or_default();
+        if !same_key.is_empty() && same_key.iter().all(|other| other.run != run) {
+            warn!(
+                agent = %connection.peer().short(),
+                "this key is connected twice: a restart looks like this for a moment, a stolen key too"
+            );
+        }
+        same_key.push(served.clone());
         for hostname in hostnames {
-            agents.entry(hostname.clone()).or_default().push(Served {
-                run,
-                connection: connection.clone(),
-            });
+            let same_name = agents.by_name.entry(hostname.clone()).or_default();
+            same_name.push(served.clone());
         }
         drop(agents);
-        Self {
+        Some(Self {
             shared,
-            connection: connection.stable_id(),
-            hostnames: hostnames.to_vec(),
-        }
+            connection: connection.clone(),
+        })
     }
+}
+
+/// Which connection of a key makes room for one of `run`: the oldest of the oldest run. A run never
+/// pushes a newer one aside, or two of them would take each other's place for ever.
+fn to_push_aside(runs: &[u64], run: u64) -> Option<usize> {
+    let (index, oldest) = runs.iter().enumerate().min_by_key(|(_, run)| **run)?;
+    (*oldest < run).then_some(index)
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut agents = self.shared.agents.write().expect("no panic while held");
-        for hostname in &self.hostnames {
-            if let Some(served) = agents.get_mut(hostname) {
-                served.retain(|other| other.connection.stable_id() != self.connection);
-                if served.is_empty() {
-                    agents.remove(hostname);
-                }
-            }
-        }
+        agents.remove(&self.connection);
     }
 }
 
@@ -468,7 +463,7 @@ impl Drop for Registration {
 mod tests {
     use super::*;
 
-    fn list(agents: &[(EndpointId, &[&str])]) -> anyhow::Result<AllowList> {
+    fn list(agents: &[(PeerKey, &[&str])]) -> anyhow::Result<AllowList> {
         let agents: Vec<_> = agents
             .iter()
             .map(|(key, names)| AllowedAgent {
@@ -485,8 +480,8 @@ mod tests {
 
     #[test]
     fn connections_of_the_newest_run_take_turns() {
-        // Run 1 was killed and came back as run 2 with three connections.
-        let all = vec![(1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')];
+        // Run 1 is still there while run 2 has three connections, and has just reconnected once.
+        let all = vec![(1, 'a'), (2, 'c'), (2, 'd'), (2, 'e'), (1, 'b')];
         let tried = |turn| -> String {
             let order = order(all.clone(), |(run, _)| *run, turn);
             order.into_iter().map(|(_, name)| name).collect()
@@ -496,6 +491,13 @@ mod tests {
         assert_eq!(tried(2), "cedba");
         assert_eq!(tried(3), "edcba");
         assert!(order(Vec::<(u64, char)>::new(), |(run, _)| *run, 1).is_empty());
+    }
+
+    #[test]
+    fn only_a_newer_run_pushes_a_connection_aside() {
+        assert_eq!(to_push_aside(&[2, 1, 1], 3), Some(1));
+        assert_eq!(to_push_aside(&[2, 2], 2), None);
+        assert_eq!(to_push_aside(&[2, 3], 1), None);
     }
 
     #[test]

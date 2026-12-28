@@ -65,6 +65,8 @@ async fn answer(request: Request<Incoming>) -> anyhow::Result<Response<Body>> {
             tokio::time::sleep(Duration::from_millis(ms.parse()?)).await;
             text("slow\n")
         }
+        // Takes a request and never reads its body.
+        ["stuck"] => std::future::pending().await,
         ["blob", bytes] => {
             let bytes = bytes.parse()?;
             let mut response = Response::new(Body::new(StreamBody::new(blob::body(bytes))));

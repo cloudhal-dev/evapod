@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use evapod_core::{
     config::{CertificateConfig, CertificateFiles, IngressConfig, SiteConfig},
+    inflow::Visitor,
+    limits::{self, WaitingRoom},
     proxy::{Proxy, Site},
 };
 use tokio::net::TcpListener;
@@ -27,11 +29,13 @@ pub async fn run(
         }],
     })?);
     let proxy = Proxy::default();
+    let room = WaitingRoom::new(limits::default_waiting_bytes(), 1 << 20);
     let listener = TcpListener::bind(addr).await?;
     loop {
         let (stream, visitor) = listener.accept().await?;
         stream.set_nodelay(true)?;
         let (proxy, site) = (proxy.clone(), site.clone());
-        tokio::spawn(async move { proxy.serve(stream, visitor.ip(), site).await });
+        let visitor = Visitor::new(visitor.ip(), room.clone());
+        tokio::spawn(async move { proxy.serve(stream, visitor, site).await });
     }
 }

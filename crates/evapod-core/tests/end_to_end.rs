@@ -4,7 +4,7 @@ use std::{
     convert::Infallible,
     fs,
     net::SocketAddr,
-    num::NonZeroU8,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -14,19 +14,20 @@ use bytes::Bytes;
 use evapod_core::{
     agent,
     config::{
-        AllowedAgent, CertificateConfig, CertificateFiles, EvapodConfig, GatewayAddress,
-        GatewayConfig, GatewayRelayConfig, IngressConfig, LimitsConfig, SiteConfig,
+        AllowedAgent, CertificateConfig, CertificateFiles, Connections, EvapodConfig,
+        GatewayAddress, GatewayConfig, GatewayRelayConfig, IngressConfig, LimitsConfig, SiteConfig,
         TransportSettings,
     },
     connector::Status,
     gateway::Gateway,
-    keys, transport, wire,
+    keys,
+    transport::{self, Endpoint, PeerKey, RelayUrl},
+    wire,
 };
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
-use iroh::EndpointId;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
@@ -47,8 +48,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 struct Lab {
     dir: tempfile::TempDir,
     origin: SocketAddr,
-    gateway_id: EndpointId,
-    agent_id: EndpointId,
+    gateway_id: PeerKey,
+    agent_id: PeerKey,
 }
 
 struct RunningAgent {
@@ -106,6 +107,21 @@ async fn origin() -> SocketAddr {
                 for (name, value) in request.headers() {
                     text += &format!("{name}: {}\n", value.to_str().unwrap());
                 }
+                if request.uri().path() == "/public/stuck" {
+                    // Takes the request, or the switch to a WebSocket, and reads no further.
+                    if !request.headers().contains_key("upgrade") {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::spawn(async move {
+                        let _open = hyper::upgrade::on(request).await;
+                        std::future::pending::<()>().await;
+                    });
+                    let response = http::Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header("connection", "upgrade")
+                        .header("upgrade", "websocket");
+                    return Ok(response.body(Full::default()).unwrap());
+                }
                 if request.uri().path() == "/public/large" {
                     text = "x".repeat(LARGE);
                 }
@@ -113,7 +129,8 @@ async fn origin() -> SocketAddr {
             });
             tokio::spawn(
                 hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service),
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades(),
             );
         }
     });
@@ -174,7 +191,8 @@ impl Lab {
                 relay_url: None,
                 relay_ca_file: None,
             },
-            connections: NonZeroU8::MIN,
+            connections: Connections::default(),
+            waiting_bytes: None,
             transport: TransportSettings::default(),
             sites: vec![SiteConfig {
                 hostname: SITE.into(),
@@ -202,12 +220,22 @@ impl Lab {
         gateway: SocketAddr,
         server_name: &str,
     ) -> anyhow::Result<TlsStream<TcpStream>> {
+        self.handshake_for(gateway, server_name, "http/1.1").await
+    }
+
+    async fn handshake_for(
+        &self,
+        gateway: SocketAddr,
+        server_name: &str,
+        protocol: &str,
+    ) -> anyhow::Result<TlsStream<TcpStream>> {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(transport::read_certificates(&self.path("ca.pem"))?);
-        let config = ClientConfig::builder_with_provider(transport::crypto_provider())
+        let mut config = ClientConfig::builder_with_provider(transport::crypto_provider())
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        config.alpn_protocols = vec![protocol.into()];
         let tcp = TcpStream::connect(gateway).await?;
         let name = ServerName::try_from(server_name.to_owned())?;
         Ok(TlsConnector::from(Arc::new(config))
@@ -326,11 +354,11 @@ async fn an_agent_does_not_get_a_name_of_somebody_else() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_with_several_connections_serves_on_all_of_them() {
+async fn an_agent_keeps_as_many_connections_as_configured() {
     let lab = Lab::new().await;
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
     let mut config = lab.agent_config(&gateway);
-    config.connections = NonZeroU8::new(3).unwrap();
+    config.connections = Connections::try_from(3).unwrap();
     let mut agent = lab.run_agent(config);
     agent.until(Status::Connected).await;
     timeout(PATIENCE, async {
@@ -361,21 +389,16 @@ async fn a_registration_that_fails_halfway_leaves_nothing_behind() {
     let lab = Lab::new().await;
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
     let key = keys::load(&lab.path("agent.key")).unwrap();
-    let endpoint = transport::builder(key, None, &TransportSettings::default())
-        .unwrap()
-        .bind()
+    let endpoint = Endpoint::dialing(key, None, &TransportSettings::default())
         .await
         .unwrap();
-    let address = gateway
-        .quic_addresses()
-        .into_iter()
-        .fold(iroh::EndpointAddr::new(lab.gateway_id), |address, ip| {
-            address.with_ip_addr(ip)
-        });
-    let connection = endpoint.connect(address, wire::ALPN).await.unwrap();
-    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    let connection = endpoint
+        .connect(lab.gateway_id, gateway.quic_addresses(), None)
+        .await
+        .unwrap();
+    let (mut send, mut recv) = connection.open().await.unwrap();
     // It asks and refuses to hear the answer, so the gateway fails after it has added the name.
-    recv.stop(0u32.into()).unwrap();
+    recv.stop(0);
     let request = serde_json::json!({ "hostnames": [SITE], "run": 1 });
     wire::write_message(&mut send, &request).await.unwrap();
     // The gateway lets go of the connection only when nothing holds it any more.
@@ -383,6 +406,33 @@ async fn a_registration_that_fails_halfway_leaves_nothing_behind() {
         .await
         .expect("the gateway still holds the connection");
     assert!(gateway.served().is_empty());
+    endpoint.close().await;
+    gateway.shutdown().await;
+}
+
+/// It could fill the gateway's memory with streams that nobody reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_open_streams_without_end() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let key = keys::load(&lab.path("agent.key")).unwrap();
+    let endpoint = Endpoint::dialing(key, None, &TransportSettings::default())
+        .await
+        .unwrap();
+    let connection = endpoint
+        .connect(lab.gateway_id, gateway.quic_addresses(), None)
+        .await
+        .unwrap();
+    let mut streams = vec![connection.open().await.unwrap()];
+    let request = serde_json::json!({ "hostnames": [SITE], "run": 1 });
+    let (send, recv) = &mut streams[0];
+    wire::write_message(send, &request).await.unwrap();
+    let answer: wire::Registered = wire::read_message(recv).await.unwrap();
+    assert_eq!(answer.accepted, [SITE]);
+    while let Ok(stream) = timeout(Duration::from_millis(500), connection.open()).await {
+        streams.push(stream.unwrap());
+        assert!(streams.len() <= 2, "one to register, and one for that one");
+    }
     endpoint.close().await;
     gateway.shutdown().await;
 }
@@ -427,7 +477,7 @@ async fn relay_only(lab: &Lab) -> (Gateway, EvapodConfig) {
         .and_then(|listener| listener.local_addr())
         .unwrap()
         .port();
-    let url: iroh::RelayUrl = format!("https://localhost:{port}").parse().unwrap();
+    let url: RelayUrl = format!("https://localhost:{port}").parse().unwrap();
     let mut config = lab.gateway_config();
     config.listen.set_port(port);
     config.relay = Some(GatewayRelayConfig {
@@ -498,5 +548,197 @@ async fn a_visitor_that_stops_reading_is_cut_off() {
     assert!(received.len() < LARGE, "{} bytes", received.len());
 
     agent.stop().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_waiting_visitor_makes_room_for_the_next() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    // Room for one visitor that waits.
+    config.limits.waiting_bytes = Some(1);
+    let gateway = Gateway::start(config).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+
+    let request =
+        format!("GET /public/large HTTP/1.1\r\nhost: {SITE}\r\nconnection: close\r\n\r\n");
+    let mut visitors = Vec::new();
+    for _ in 0..2 {
+        let handshake = lab.handshake(gateway.visitor_address(), SITE);
+        let mut visitor = handshake.await.unwrap();
+        visitor.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        visitors.push(visitor);
+    }
+    let mut received = Vec::new();
+    let end = timeout(PATIENCE, visitors[0].read_to_end(&mut received));
+    assert!(end.await.unwrap().is_err(), "the first one had to go");
+    assert!(received.len() < LARGE, "{} bytes", received.len());
+
+    let mut received = Vec::new();
+    let end = timeout(PATIENCE, visitors[1].read_to_end(&mut received));
+    end.await.unwrap().expect("the second one may stay");
+    assert!(received.len() > LARGE, "{} bytes", received.len());
+
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// How a visitor sends more than the origin takes.
+#[derive(Debug, Clone, Copy)]
+enum Flood {
+    Http1,
+    Http2,
+    WebSocket,
+}
+
+/// Sends until it is cut off.
+async fn flood(lab: &Lab, gateway: SocketAddr, how: Flood) -> JoinHandle<()> {
+    if let Flood::Http2 = how {
+        let tls = lab.handshake_for(gateway, SITE, "h2").await.unwrap();
+        let handshake =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls));
+        let (mut sender, connection) = handshake.await.unwrap();
+        let request = Request::post(format!("https://{SITE}/public/stuck"));
+        let body = Full::<Bytes>::from(vec![0; LARGE]);
+        return tokio::spawn(async move {
+            let request = sender.send_request(request.body(body).unwrap());
+            let (request, _) = tokio::join!(request, connection);
+            assert!(request.is_err());
+        });
+    }
+    let head = match how {
+        Flood::WebSocket => {
+            "GET /public/stuck HTTP/1.1\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n"
+        }
+        _ => "POST /public/stuck HTTP/1.1\r\ncontent-length: 67108864\r\n",
+    };
+    let mut tls = lab.handshake(gateway, SITE).await.unwrap();
+    let head = format!("{head}host: {SITE}\r\n\r\n");
+    tls.write_all(head.as_bytes()).await.unwrap();
+    if let Flood::WebSocket = how {
+        let mut answer = [0; 1024];
+        let length = tls.read(&mut answer).await.unwrap();
+        assert!(answer[..length].starts_with(b"HTTP/1.1 101"));
+    }
+    tokio::spawn(async move {
+        assert!(tls.write_all(&vec![0; LARGE]).await.is_err());
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_that_wait_for_a_slow_origin_make_room_for_the_next() {
+    for how in [Flood::Http1, Flood::Http2, Flood::WebSocket] {
+        let lab = Lab::new().await;
+        let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+        let mut config = lab.agent_config(&gateway);
+        // Room for one visitor that waits.
+        config.waiting_bytes = Some(1);
+        let mut agent = lab.run_agent(config);
+        agent.until(Status::Connected).await;
+        let address = gateway.visitor_address();
+
+        let first = flood(&lab, address, how).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!first.is_finished(), "{how:?}: there was room for it");
+        let second = flood(&lab, address, how).await;
+        let gone = timeout(PATIENCE, first).await;
+        gone.unwrap_or_else(|_| panic!("{how:?}: the first one had to go"))
+            .unwrap();
+        assert!(!second.is_finished(), "{how:?}: the second one may stay");
+
+        let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        second.abort();
+        agent.stop().await;
+        gateway.shutdown().await;
+    }
+}
+
+/// The origin reads nothing, so a connection to it would otherwise stay for good, with its data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visitor_that_leaves_takes_its_upload_with_it() {
+    for how in [Flood::Http2, Flood::Http1] {
+        let mut lab = Lab::new().await;
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        lab.origin = origin.local_addr().unwrap();
+        let mut config = lab.gateway_config();
+        config.limits.stall_timeout_ms = 2000;
+        let gateway = Gateway::start(config).await.unwrap();
+        let mut agent = lab.run_agent(lab.agent_config(&gateway));
+        agent.until(Status::Connected).await;
+
+        let visitor = flood(&lab, gateway.visitor_address(), how).await;
+        let (mut upload, _) = timeout(PATIENCE, origin.accept()).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Harmless while the agent is there, and an error once it has closed the connection.
+        let mut still_there = async || upload.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+        still_there().await.unwrap();
+        visitor.abort();
+        let gone = timeout(Duration::from_secs(10), async {
+            while still_there().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(gone.await.is_ok(), "{how:?}: the connection is still open");
+        agent.stop().await;
+        gateway.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_cannot_open_connections_without_end() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.limits.new_visitors_burst = NonZeroU32::new(3).unwrap();
+    config.limits.new_visitors_per_second = NonZeroU32::MIN;
+    let gateway = Gateway::start(config).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let mut answered = 0;
+    for number in 1..=10 {
+        let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+        let good = visit.await.is_ok();
+        assert!(good || number > 3, "visit {number}");
+        answered += usize::from(good);
+    }
+    assert!(answered < 10);
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_run_takes_the_places_of_an_older_one_and_keeps_them() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let all = wire::MAX_CONNECTIONS;
+    let start = async || {
+        let mut config = lab.agent_config(&gateway);
+        config.connections = Connections::try_from(all).unwrap();
+        let mut agent = lab.run_agent(config);
+        agent.until(Status::Connected).await;
+        agent
+    };
+    let mut older = start().await;
+    timeout(PATIENCE, async {
+        while gateway.connections(SITE) < usize::from(all) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let newer = start().await;
+    older.until(Status::Waiting).await;
+    // It tries again and again meanwhile.
+    let back = older.status.wait_for(|status| *status == Status::Connected);
+    assert!(timeout(Duration::from_secs(1), back).await.is_err());
+    assert_eq!(gateway.connections(SITE), usize::from(all));
+
+    newer.stop().await;
+    older.until(Status::Connected).await;
+    older.stop().await;
     gateway.shutdown().await;
 }

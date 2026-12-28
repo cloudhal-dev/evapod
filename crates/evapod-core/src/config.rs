@@ -1,10 +1,14 @@
 //! The two configuration files. Unknown fields are errors, so a typo never passes silently.
 
-use std::{net::SocketAddr, num::NonZeroU8, path::Path, path::PathBuf};
+use std::{net::SocketAddr, num::NonZeroU32, path::Path, path::PathBuf};
 
 use anyhow::Context;
-use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, de::DeserializeOwned};
+
+use crate::{
+    transport::{PeerKey, RelayUrl},
+    wire::MAX_CONNECTIONS,
+};
 
 pub fn load<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let text =
@@ -34,8 +38,7 @@ pub struct TransportSettings {
     pub congestion: Congestion,
 }
 
-/// How a sender reacts to lost packets. All visitors of an agent share one connection, so they
-/// share this too.
+/// How a sender reacts to lost packets. The visitors on one connection share this.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Congestion {
@@ -90,7 +93,7 @@ pub struct GatewayRelayConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedAgent {
-    pub key: EndpointId,
+    pub key: PeerKey,
     pub hostnames: Vec<String>,
 }
 
@@ -102,8 +105,16 @@ pub struct LimitsConfig {
     pub max_visitors: usize,
     /// Per IPv4 address or IPv6 /64.
     pub max_visitors_per_address: usize,
-    /// How long a visitor may leave 64 KB unread before it is cut off.
+    /// New visitor connections per second and address, after a first burst.
+    pub new_visitors_per_second: NonZeroU32,
+    pub new_visitors_burst: NonZeroU32,
+    /// How long 64 KB may wait for a visitor, or for the origin it sends them to, before the visitor
+    /// is cut off.
     pub stall_timeout_ms: u64,
+    /// Memory for data that waits for visitors who read slowly or not at all, in total. When it is
+    /// full, one visitor is cut off: of the address with the most of them, the one that has waited
+    /// longest. Without a value: a quarter of the machine's memory, and at least 128 MB.
+    pub waiting_bytes: Option<u64>,
 }
 
 impl Default for LimitsConfig {
@@ -112,7 +123,11 @@ impl Default for LimitsConfig {
             hello_timeout_ms: 5_000,
             max_visitors: 4_096,
             max_visitors_per_address: 256,
-            stall_timeout_ms: 120_000,
+            new_visitors_per_second: NonZeroU32::new(50).expect("not zero"),
+            new_visitors_burst: NonZeroU32::new(200).expect("not zero"),
+            // Browsers stop reading while a video or a download is paused.
+            stall_timeout_ms: 30 * 60 * 1000,
+            waiting_bytes: None,
         }
     }
 }
@@ -139,19 +154,52 @@ pub struct EvapodConfig {
     pub gateway: GatewayAddress,
     /// How many connections to keep to the gateway. A lost packet slows down only the visitors of
     /// the connection it was lost on.
-    #[serde(default = "one")]
-    pub connections: NonZeroU8,
+    #[serde(default)]
+    pub connections: Connections,
+    /// Memory for uploads that wait for a slow origin, in total. When it is full, one visitor is cut
+    /// off: of the address with the most of them, the one that has waited longest. Without a value: a
+    /// quarter of the machine's memory, and at least 128 MB.
+    pub waiting_bytes: Option<u64>,
     #[serde(default)]
     pub transport: TransportSettings,
     #[serde(rename = "site")]
     pub sites: Vec<SiteConfig>,
 }
 
+/// From 1 to [`MAX_CONNECTIONS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct Connections(u8);
+
+impl Connections {
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self(4)
+    }
+}
+
+impl TryFrom<u8> for Connections {
+    type Error = String;
+
+    fn try_from(number: u8) -> Result<Self, String> {
+        if (1..=MAX_CONNECTIONS).contains(&number) {
+            Ok(Self(number))
+        } else {
+            Err(format!("connections must be from 1 to {MAX_CONNECTIONS}"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAddress {
     /// The gateway's public key. The agent talks to nobody else.
-    pub id: EndpointId,
+    pub id: PeerKey,
     /// `host:port` pairs to dial over UDP.
     #[serde(default)]
     pub addresses: Vec<String>,
@@ -195,10 +243,6 @@ pub struct IngressConfig {
     pub path: String,
     /// `http://host:port`
     pub origin: String,
-}
-
-fn one() -> NonZeroU8 {
-    NonZeroU8::MIN
 }
 
 fn root() -> String {
@@ -245,6 +289,14 @@ mod tests {
             panic!("the wrong connector");
         };
         assert_eq!(config.sites[0].rules[1].path, "/");
+        assert_eq!(config.connections.get(), 4);
+    }
+
+    #[test]
+    fn the_number_of_connections_has_bounds() {
+        for (number, good) in [(0, false), (1, true), (16, true), (17, false)] {
+            assert_eq!(Connections::try_from(number).is_ok(), good, "{number}");
+        }
     }
 
     #[test]
