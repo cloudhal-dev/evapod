@@ -1,39 +1,67 @@
 # evapod
 
-**This is a spike. Do not use it.** It exists to answer questions for a design document. It has had no
-security review, its configuration and protocol will change without notice, and it has no releases.
+Put a web server that runs on your own machine on a public host name, without opening a port at home.
 
-The idea: put a web server that runs on your own machine on a public host name, through a gateway that
-you run yourself on any server with a public address, without opening a port at home.
+> **Status: early development. Do not use it yet.** There is no release, nobody has reviewed its security from
+> outside, and its configuration and protocol change without notice. Where the work stands is in the
+> [roadmap](docs/roadmap.md).
 
 ```
 visitor ── HTTPS ──▶ evapod gateway ◀── dials out (QUIC, or a relay over TCP) ── evapod run ──▶ http://localhost
-                     reads only the host name                                    holds the certificate
+                     a server of yours                                          your machine
+                     reads only the host name                                   holds the certificate
 ```
 
-- The gateway forwards the visitor's TLS connection as it is. It has no certificate for your sites and
-  does not decrypt the traffic.
-- The agent (`evapod run`) holds the certificate and proxies HTTP/1.1, HTTP/2, WebSocket and
-  server-sent events to a local origin, by fixed rules.
-- `evapod` can also keep a `cloudflared` process running instead. You choose which one; it never switches
-  by itself. Only the supervision of that process exists.
+You run the gateway yourself, on any server with a public address. evapod needs no account anywhere and no
+service run by its authors.
 
-What was measured, what failed and what is still open is in
-[docs/spike-2026-12.md](docs/spike-2026-12.md). The accepted design is in
-[docs/rfcs/0001-evapod.md](docs/rfcs/0001-evapod.md).
+## Two ways out, and you choose
 
-## Try it on one machine
+| Connector | How visitors reach you | What works today |
+|---|---|---|
+| `evapod` | through your own gateway | HTTP/1.1, HTTP/2, WebSocket and server-sent events, also where UDP is blocked; tested on one machine only |
+| `cloudflare` | through Cloudflare, with `cloudflared` as a child process | only keeping that process running |
+
+evapod never changes from one to the other by itself. If you lose one, whatever the reason, you can move to the
+other: you change the connector and the DNS record, and the rules for your sites are meant to stay as they are.
+
+## What the gateway can see
+
+> The gateway forwards encrypted connections. It has no certificate for your site, and it cannot read what
+> passes through it. It does see who connects, to which name, when and how much.
+>
+> Whoever takes control of the gateway or of the DNS could obtain a certificate of their own and answer in
+> your place. A CAA record that names your ACME account prevents that at every authority that honours
+> `accounturi`.
+
+This is about the `evapod` connector only. With `cloudflare`, visitors' TLS ends at Cloudflare, which can read
+and change everything that passes.
+
+## Build and test
+
+You need Rust 1.91 or newer.
 
 ```bash
 cargo build --release
-lab/function.sh          # macOS: builds a setup on loopback with fresh certificates and tests it
-cargo test
+cargo test --workspace
 ```
 
-`crates/evapod-core` is the engine, `crates/evapod` the command, and `crates/evapod-lab` with `lab/` the
-tools for the measurements.
+`lab/function.sh` builds a whole setup on loopback, with fresh certificates, and tries it. The scripts in `lab/`
+need macOS.
+
+| Folder | What it is |
+|---|---|
+| `crates/evapod-core` | the engine: gateway, agent, rules, connectors |
+| `crates/evapod` | the command |
+| `crates/evapod-lab`, `lab/` | test server, load client and measurements; never shipped |
+| [`docs/rfcs`](docs/rfcs/0001-evapod.md) | the design |
+| [`docs/spike-2026-12.md`](docs/spike-2026-12.md) | what was measured, and what failed |
+
+## Taking part
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how. Report a vulnerability in private, as
+[SECURITY.md](SECURITY.md) describes, never in an issue.
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE). The main dependencies and their licences are listed in the spike
-document.
+Apache-2.0, see [LICENSE](LICENSE).

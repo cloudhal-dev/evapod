@@ -1,0 +1,18 @@
+# Roadmap
+
+The steps come from [RFC 0001](rfcs/0001-evapod.md), "Order of work". A step is done when its condition holds,
+not on a date. There is no release before all of them are done.
+
+| Step | Done when | State |
+|---|---|---|
+| 1. Transport behind our own types, several connections, limits in total | the tests pass, and only one module names iroh | in review |
+| 2. Linux, on a real server | function, speed, packet loss and a week's memory are measured between a home network and a small server, with a real browser | next |
+| 3. Joining, revoking, reload, status, the agent's own limits | a person can set up a site from the README alone, in ten minutes | |
+| 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | |
+| 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | |
+| 6. The `cloudflare` connector | tested with the real `cloudflared` | |
+| 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | |
+| 8. First public release, 0.1 | steps 1 to 7 | |
+
+Not in 0.1: Windows, HTTP/3 for visitors, raw TCP or UDP, wildcard certificates, more than one gateway for a name.
+The RFC says why.

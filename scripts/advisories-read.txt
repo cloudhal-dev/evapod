@@ -1,0 +1,12 @@
+# Advisories of iroh and noq that somebody has looked at. One per line: the id, a space, what was found.
+GHSA-7cq4-mhxw-xw78 fixed in iroh 1.1.0, we use 1.7.0
+GHSA-jx4g-cg2x-jc35 fixed in iroh-base 1.1.0, we use 1.7.0
+GHSA-vwh7-9883-83xj fixed in iroh 1.1.0, we use 1.7.0
+GHSA-rqw2-29g8-jwxw fixed in iroh-relay 1.4.2, we use 1.7.0
+GHSA-2gf7-pq49-93p2 fixed in iroh-relay 1.4.2, we use 1.7.0
+GHSA-5c6r-mh39-9998 fixed in iroh-relay 1.4.2, we use 1.7.0
+GHSA-9mgr-cc4j-g7qv fixed in iroh-relay 1.4.2, we use 1.7.0
+GHSA-9cgq-f6jg-g7w6 fixed in iroh 1.4.2, we use 1.7.0
+GHSA-9v2v-w4v3-3qqq fixed in 1.5.0, we use 1.7.0
+GHSA-6c8f-xpqm-ff3v fixed in 1.6.0 if both sides require relay protocol 3, and both do
+GHSA-58v7-prvq-5462 fixed in noq-proto 1.6.0, we use 1.7.0

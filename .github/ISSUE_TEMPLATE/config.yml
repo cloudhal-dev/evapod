@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/cloudhal-dev/evapod/security/advisories/new
+    about: In private, never in an issue.
+  - name: Roadmap
+    url: https://github.com/cloudhal-dev/evapod/blob/main/docs/roadmap.md
+    about: What is planned, in which order, and what is left out on purpose.

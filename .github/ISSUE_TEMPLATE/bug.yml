@@ -1,0 +1,46 @@
+name: Defect
+description: evapod does something wrong. Report a vulnerability in private instead.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: This page is public. Take out keys, tokens, real host names and addresses first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: The shortest way to see it
+      description: Commands and configuration files, without secrets.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: The output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Which part
+      options: ["gateway", "agent (evapod connector)", "cloudflare connector", "build or tests", "documentation"]
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and processor
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: With `EVAPOD_LOG=debug` if you can.
+      render: text

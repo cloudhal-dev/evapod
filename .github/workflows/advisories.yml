@@ -1,0 +1,26 @@
+name: Advisories
+
+# RFC 0001, section 10: the usual tools do not know the advisories of iroh and noq.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency: advisories
+
+jobs:
+  look:
+    if: github.repository == 'cloudhal-dev/evapod'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: scripts/advisories.sh --open-issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

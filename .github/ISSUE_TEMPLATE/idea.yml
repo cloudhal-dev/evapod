@@ -1,0 +1,22 @@
+name: Idea
+description: Something evapod should do or do differently.
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do, and what stops you
+      description: The situation, before any solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What could help
+  - type: checkboxes
+    id: read
+    attributes:
+      label: Before you send it
+      options:
+        - label: I have looked at the roadmap and at "Not in the first version" in RFC 0001.
+          required: true

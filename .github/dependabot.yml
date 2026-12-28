@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly }
+    # A new release that turns out to be bad is usually withdrawn within days.
+    cooldown: { default-days: 5 }
+    commit-message: { prefix: chore }
+    groups:
+      # These are pinned and belong together. An update is read before it is merged.
+      iroh: { patterns: ["iroh*", "noq*"] }
+      others:
+        patterns: ["*"]
+        exclude-patterns: ["iroh*", "noq*"]
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 5 }
+    commit-message: { prefix: ci }
