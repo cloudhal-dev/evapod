@@ -88,6 +88,15 @@ fn agent(text: &mut String, report: &AgentReport, now: u64) -> std::fmt::Result 
         "Visitor connections: {} now, {} since the start, {} of them post-quantum",
         count.now, count.since_start, count.post_quantum
     )?;
+    let limits = [
+        ("to", report.bandwidth.to_visitors_mbit),
+        ("from", report.bandwidth.from_visitors_mbit),
+    ];
+    for (direction, limit) in limits {
+        if let Some(limit) = limit {
+            writeln!(text, "Bandwidth limit {direction} visitors: {limit} Mbit/s")?;
+        }
+    }
     for site in &report.sites {
         writeln!(text, "\n{}", site.hostname)?;
         let served = match site.served {
@@ -215,7 +224,10 @@ async fn addresses(name: &str) -> BTreeSet<IpAddr> {
 
 #[cfg(test)]
 mod tests {
-    use evapod_core::status::{ServingAgent, SiteReport, VisitorCounts};
+    use evapod_core::{
+        config::BandwidthConfig,
+        status::{ServingAgent, SiteReport, VisitorCounts},
+    };
 
     use super::*;
 
@@ -245,12 +257,17 @@ mod tests {
                 certificate: "from files".into(),
             }],
             visitors: VisitorCounts::default(),
+            bandwidth: BandwidthConfig {
+                to_visitors_mbit: std::num::NonZeroU32::new(20),
+                from_visitors_mbit: None,
+            },
         });
         let text = in_words(&report, 100 + 2 * 3600 + 60);
         for part in [
             "The agent is NOT connected, for 2 h 1 min.\n",
             "The last problem: cannot reach the gateway in time\n",
             "  no connection\n",
+            "Bandwidth limit to visitors: 20 Mbit/s\n",
             "  the gateway does not send its visitors here\n",
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");

@@ -10,6 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    config::BandwidthConfig,
     connector::Status,
     transport::{Connection, POST_QUANTUM, PeerKey},
 };
@@ -48,6 +49,7 @@ pub struct AgentReport {
     pub links: Vec<Link>,
     pub sites: Vec<SiteReport>,
     pub visitors: VisitorCounts,
+    pub bandwidth: BandwidthConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -75,6 +75,15 @@ record points to the gateway:
 evapod status my-agent/agent.toml
 ```
 
+Visitors can use all of your internet connection, unless you set a limit. In `my-agent/agent.toml`, in
+megabits per second:
+
+```toml
+[connector.bandwidth]
+to_visitors_mbit = 20      # pages and downloads: your upload
+from_visitors_mbit = 50    # what visitors upload: your download
+```
+
 `evapod gateway agents gateway.toml` shows who may serve what, and
 `evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
 

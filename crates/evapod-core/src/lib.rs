@@ -5,6 +5,7 @@
 //! to the gateway, terminates TLS and proxies HTTP. [`connector`] is what the command line starts.
 
 pub mod agent;
+pub mod bandwidth;
 pub mod certs;
 pub mod cloudflared;
 pub mod config;

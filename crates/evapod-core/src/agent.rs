@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::{EvapodConfig, GatewayAddress},
+    bandwidth::Bandwidth,
+    config::{BandwidthConfig, EvapodConfig, GatewayAddress},
     connector::Status,
     inflow::{self, Reader, Visitor},
     keys,
@@ -65,6 +66,8 @@ pub async fn run(
         gateway: config.gateway,
         sites: Arc::new(sites),
         proxy: Proxy::default(),
+        limits: config.bandwidth,
+        bandwidth: Bandwidth::new(&config.bandwidth),
         // A later start has a higher number, as far as the clock is right.
         run: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
         state: Mutex::new(State {
@@ -91,6 +94,8 @@ struct Agent {
     gateway: GatewayAddress,
     sites: Arc<HashMap<String, Arc<Site>>>,
     proxy: Proxy,
+    limits: BandwidthConfig,
+    bandwidth: Bandwidth,
     waiting_room: Arc<WaitingRoom>,
     run: u64,
     state: Mutex<State>,
@@ -151,6 +156,7 @@ impl Agent {
             links: state.links.iter().map(|(link, _)| link.into()).collect(),
             sites,
             visitors: self.proxy.visitors(),
+            bandwidth: self.limits,
         }
     }
 
@@ -258,9 +264,9 @@ impl Agent {
                 accepted = connection.accept() => match accepted {
                     Ok((send, recv)) => {
                         let (proxy, sites) = (self.proxy.clone(), self.sites.clone());
-                        let room = self.waiting_room.clone();
+                        let (room, bandwidth) = (self.waiting_room.clone(), self.bandwidth.clone());
                         visitors.spawn(async move {
-                            let served = serve_visitor(proxy, &sites, room, send, recv);
+                            let served = serve_visitor(proxy, &sites, room, bandwidth, send, recv);
                             if let Err(error) = served.await {
                                 debug!(error = format!("{error:#}"), "a visitor connection ended early");
                             }
@@ -291,6 +297,7 @@ async fn serve_visitor(
     proxy: Proxy,
     sites: &HashMap<String, Arc<Site>>,
     room: Arc<WaitingRoom>,
+    bandwidth: Bandwidth,
     send: SendStream,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
@@ -302,6 +309,7 @@ async fn serve_visitor(
         .with_context(|| format!("no site {:?} here", header.server_name))?;
     let visitor = Visitor::new(header.address.ip(), room);
     let reader = Reader::new(visitor.clone(), recv, send.stopped());
-    let io = tokio::io::join(reader, send);
+    // An upload that waits for its turn waits in the room, like one that waits for its origin.
+    let io = bandwidth.limit(tokio::io::join(reader, send));
     proxy.serve(io, visitor, site.clone()).await
 }

@@ -14,9 +14,9 @@ use bytes::Bytes;
 use evapod_core::{
     agent,
     config::{
-        AgentConfig, AllowedAgent, CertificateConfig, CertificateFiles, Connections,
-        ConnectorConfig, EvapodConfig, GatewayAddress, GatewayConfig, GatewayRelayConfig,
-        IngressConfig, JoinConfig, LimitsConfig, SiteConfig, TransportSettings,
+        AgentConfig, AllowedAgent, BandwidthConfig, CertificateConfig, CertificateFiles,
+        Connections, ConnectorConfig, EvapodConfig, GatewayAddress, GatewayConfig,
+        GatewayRelayConfig, IngressConfig, JoinConfig, LimitsConfig, SiteConfig, TransportSettings,
     },
     connector::Status,
     gateway::Gateway,
@@ -214,6 +214,7 @@ impl Lab {
             },
             connections: Connections::default(),
             waiting_bytes: None,
+            bandwidth: BandwidthConfig::default(),
             transport: TransportSettings::default(),
             sites: vec![SiteConfig {
                 hostname: SITE.into(),
@@ -850,6 +851,32 @@ async fn a_code_works_over_the_relay() {
     agent.until(Status::Connected).await;
     let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
     assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// Two visitors, on whatever connections they get, share 5 MB/s.
+#[tokio::test(flavor = "multi_thread")]
+async fn visitors_share_the_bandwidth_of_an_agent() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    config.bandwidth.to_visitors_mbit = NonZeroU32::new(40);
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let load = || async {
+        let mut tls = lab
+            .handshake(gateway.visitor_address(), SITE)
+            .await
+            .unwrap();
+        let request = format!("GET /public/large HTTP/1.1\r\nHost: {SITE}\r\n\r\n");
+        tls.write_all(request.as_bytes()).await.unwrap();
+        tls.read_exact(&mut vec![0; 3 << 20]).await.unwrap();
+    };
+    let start = std::time::Instant::now();
+    tokio::join!(load(), load());
+    let took = start.elapsed().as_secs_f64();
+    assert!((1.1..4.0).contains(&took), "6 MB took {took} s");
     agent.stop().await;
     gateway.shutdown().await;
 }

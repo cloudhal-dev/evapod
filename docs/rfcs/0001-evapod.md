@@ -180,6 +180,12 @@ is the same as in the gateway, and so is the default. When a visitor leaves, its
 closed, also when the origin reads nothing; before that, such connections stayed for good. `lab/uploads.sh`
 tests the total.
 
+**An agent can have a limit on bandwidth**, one for each direction, off unless it is configured. All visitors
+share it and take turns with small pieces, so many large downloads cannot shut out somebody who loads a page.
+It counts what visitors get and send; the few percent that the tunnel needs for itself come on top.
+`lab/bandwidth.sh` tests it. On one machine 40 Mbit/s came out as 40, and 400 as 344 to 360. Next to ten
+downloads that used all of 40 Mbit/s, a new visitor had an answer after 94 ms instead of 4.
+
 Not covered: answers over HTTP/2 to a visitor that stops reading. They are bounded for each visitor only, to 256
 requests with 32 KB each.
 

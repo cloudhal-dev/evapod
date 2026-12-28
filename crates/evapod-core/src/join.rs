@@ -218,6 +218,8 @@ fn agent_file(
     if let Some(ca_file) = relay_ca_file {
         file += &format!("relay_ca_file = {}\n", path(&ca_file.canonicalize()?)?);
     }
+    file += "\n# So that visitors cannot fill your internet connection, in megabits per second:\n\
+             # [connector.bandwidth]\n# to_visitors_mbit = 20\n# from_visitors_mbit = 50\n";
     for hostname in &code.details.hostnames {
         file += &format!(
             "\n[[connector.site]]\nhostname = {}\ningress = [{{ origin = {} }}]\n\
@@ -287,5 +289,15 @@ mod tests {
         assert_eq!(config.secret_key_file, folder.join("agent.key"));
         assert_eq!(config.gateway.id, code.gateway);
         assert_eq!(config.sites[1].hostname, "b.example.com");
+        // And so can the part that is only proposed.
+        let text = text
+            .replace("# [", "[")
+            .replace("# to", "to")
+            .replace("# from", "from");
+        let config: AgentConfig = toml::from_str(&text).unwrap();
+        let ConnectorConfig::Evapod(config) = config.connector else {
+            panic!("the wrong connector");
+        };
+        assert_eq!(config.bandwidth.to_visitors_mbit.unwrap().get(), 20);
     }
 }
