@@ -19,7 +19,7 @@ visitor ── HTTPS ──▶ evapod gateway ◀── dials out (QUIC, or a re
   by itself. Only the supervision of that process exists.
 
 What was measured, what failed and what is still open is in
-[docs/spike-2026-12.md](docs/spike-2026-12.md). The proposed design is in
+[docs/spike-2026-12.md](docs/spike-2026-12.md). The accepted design is in
 [docs/rfcs/0001-evapod.md](docs/rfcs/0001-evapod.md).
 
 ## Try it on one machine

@@ -1,6 +1,7 @@
 # RFC 0001: evapod
 
-- Status: **Proposed**, 2026-12-28. Nothing here is accepted, and nothing is released.
+- Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
+  connector means for the rules and for the promise. Nothing is released.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -51,6 +52,13 @@ What evapod does instead is say so. When a connector has been down for a minute,
 name the reason, and the steps for moving to the other one. **The DNS record is the limit:** a name points to
 one way out, so a move takes as long as DNS does. evapod checks where a name points and shows it.
 
+**The rules for the sites are the same with both.** `cloudflared` does not get a copy of them: it passes every
+request to evapod on an address that only this machine can reach, and evapod applies the rules, as it does for
+visitors from a gateway. So the tunnel at Cloudflare needs one entry per name, always to the same local address,
+and evapod shows it. On that address evapod takes the visitor's address from the header that Cloudflare sets;
+from a gateway's visitors it never accepts that header. What only the `evapod` connector needs, such as the
+certificate, stays in the configuration and is not used.
+
 For `cloudflare`, the person installs `cloudflared`; evapod never downloads it. evapod checks its version at
 the start and refuses one older than a documented minimum. The token is read from a private file and never put
 on a command line. The child must not outlive its parent: on Linux the kernel can end it, elsewhere evapod
@@ -65,7 +73,7 @@ need the rest of it, because the gateway has a public address (spike §5).
 We use it as a library, unmodified, and keep the way out open:
 
 - **Only the transport module may name a type of iroh.** The rest sees our own `Connection`, `Stream`,
-  `PeerKey` and `Endpoint`. A test in CI enforces this. In the spike the gateway and the agent still use iroh's types
+  `PeerKey` and `Endpoint`. A test in CI enforces this. In the spike most modules still use iroh's types
   directly, so this is work to do.
 - The version is pinned exactly. An update is a reviewed change with the whole test suite.
 - No public relay, no address lookup, no port mapping, and **no fallback name servers**: without that last
@@ -117,6 +125,10 @@ number is part of the registration.
 >
 > Whoever takes control of the gateway or of the DNS could obtain a certificate of their own and answer in
 > your place. The CAA record we show you prevents that at every authority that honours `accounturi`.
+
+**This is a promise about the `evapod` connector only.** With `cloudflare`, visitors' TLS ends at Cloudflare,
+which can read and change everything that passes. That is how the service works and not something evapod can
+alter. `evapod status` and the page about choosing a connector say so next to the choice.
 
 The README, the website and the command use this wording and no stronger one.
 
@@ -187,7 +199,7 @@ Each step ends with something that can be checked.
 |---|---|
 | 1. Transport behind our own types, several connections, limits in total | the tests pass, and the check that only one module names iroh is on |
 | 2. **Linux, on a real server** | function, throughput, loss and a week's memory are measured between a home network and a small server; a real browser was used |
-| 3. Joining, revoking, reload, status | a person can set up a site from the README alone, in ten minutes |
+| 3. Joining, revoking, reload, status, the bandwidth limit | a person can set up a site from the README alone, in ten minutes |
 | 4. Certificates against a real authority | issued and renewed in its staging environment; the CAA record tested |
 | 5. `evapod share` and the redirect on port 80 | |
 | 6. `cloudflare` connector complete | tested with the real `cloudflared` |
@@ -207,9 +219,11 @@ Step 2 can still change this design. Nothing about speed is promised before it.
 - **Changing connectors automatically.** It cannot work without control of the DNS, and it would route visitors
   through somebody the owner did not choose.
 
-## Open questions
+## Decided with the acceptance
 
-1. Windows: in the first release, or later? Nothing was tried there.
-2. Is a week long enough for step 2, and on which server?
-3. Cubic or BBR (section 3), decided by step 2.
-4. Does an agent need its own limit on bandwidth, so that visitors cannot fill a home connection?
+1. **Windows** comes after 0.1. Nothing was tried there.
+2. **A week is enough for step 2**, on a small Linux server that the owner of the project names. It keeps
+   running after that, until the release.
+3. **Cubic stays the default.** Step 2 measures both on a real network and decides (section 3).
+4. **An agent gets its own limit on bandwidth**, off unless it is configured, so that visitors cannot fill a
+   home connection. It comes with step 3.
