@@ -118,10 +118,16 @@ number is part of the registration.
 
 - The agent orders its own certificate with ACME TLS-ALPN-01, through the gateway and without access to the
   DNS (spike §6). Let's Encrypt is the default; the directory can be changed.
-- Before it orders, it checks that the name points to the gateway. If not, it says which record is missing,
-  and tries again with growing pauses. Failed orders count against limits.
+- Failed orders count against limits: Let's Encrypt allows five failed checks per name and hour. So the agent
+  first makes the connection that the authority is going to make, to port 443 of the name, and orders when it
+  meets itself there. That tests the DNS record, the gateway and the port at once. If somebody else or nobody
+  answers, it says so and looks again with growing pauses. Some networks do not let a machine reach its own
+  public address, so after ten minutes it orders anyway, but not when the name has no address at all.
+- After a failed order it waits 1, 5, 15, 30 and 60 minutes, and then three hours each time.
+- It renews when the authority wants it (RFC 9773), otherwise when a third of the lifetime is left.
 - `evapod status` shows the CAA record with `accounturi` that ties the name to this agent's ACME account.
-  It is one DNS entry, and the best protection against what the next section admits.
+  It is one DNS entry, and the best protection against what the next section admits. evapod does not look
+  whether the record is there.
 - The account key and the certificate live in a folder that only the owner can read. An agent refuses to
   order when that folder cannot be written, because it would order again on every start.
 
@@ -131,7 +137,8 @@ number is part of the registration.
 > passes through it. It does see who connects, to which name, when and how much.
 >
 > Whoever takes control of the gateway or of the DNS could obtain a certificate of their own and answer in
-> your place. The CAA record we show you prevents that at every authority that honours `accounturi`.
+> your place. The CAA record we show you prevents that for the gateway, at every authority that honours
+> `accounturi`. Nothing prevents it for the DNS, because whoever controls it can change the record.
 
 **This is a promise about the `evapod` connector only.** With `cloudflare`, visitors' TLS ends at Cloudflare,
 which can read and change everything that passes. That is how the service works and not something evapod can

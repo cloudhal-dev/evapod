@@ -282,12 +282,26 @@ pub enum CertificateConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcmeConfig {
+    /// Let's Encrypt, unless another authority is named.
+    #[serde(default = "lets_encrypt")]
     pub directory_url: String,
     /// Keeps the account key and the certificate over restarts.
     pub cache_dir: PathBuf,
     /// A certificate authority to trust for `directory_url` besides the public ones.
     pub ca_file: Option<PathBuf>,
+    /// Before it orders, the agent tries whether a connection to port 443 of the name ends at itself.
+    /// This is the address to try instead, for a network in which the name leads somewhere else.
+    pub check_address: Option<SocketAddr>,
 }
+
+fn lets_encrypt() -> String {
+    LETS_ENCRYPT.into()
+}
+
+/// Its certificates are trusted by browsers.
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+/// For trying things out: mistakes cost nothing, and browsers do not trust the certificates.
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
