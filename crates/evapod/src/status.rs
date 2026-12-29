@@ -1,6 +1,8 @@
 //! `evapod status`: asks the running process and puts its answer into words.
 
-use std::{collections::BTreeSet, fmt::Write, net::IpAddr, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet, fmt::Write, io::Write as _, net::IpAddr, path::Path, time::Duration,
+};
 
 use anyhow::bail;
 use evapod_core::{
@@ -77,16 +79,23 @@ pub async fn show(file: &Path, as_json: bool, expected: Expected) -> anyhow::Res
         problems.extend(wrong);
         names = Some(text);
     }
-    if as_json {
+    let mut out = std::io::stdout().lock();
+    let written = if as_json {
         let problems = &problems;
         let told = Told {
             report: &report,
             problems,
         };
-        println!("{}", escaped(&serde_json::to_string_pretty(&told)?));
+        writeln!(out, "{}", escaped(&serde_json::to_string_pretty(&told)?))
     } else {
-        print!("{}{}", in_words(&report, now()), names.unwrap_or_default());
-    }
+        write!(
+            out,
+            "{}{}",
+            in_words(&report, now()),
+            names.unwrap_or_default()
+        )
+    };
+    written.or_else(crate::stdout_error)?;
     if !problems.is_empty() {
         bail!(list(&problems));
     }
