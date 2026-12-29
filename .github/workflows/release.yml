@@ -87,7 +87,7 @@ jobs:
         run: |
           image=127.0.0.1:5000/evapod@${{ steps.image.outputs.digest }}
           docker pull -q "$image"
-          lab/container.sh "$image"
+          bash lab/container.sh "$image"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: container, path: dist/*-container.tar, if-no-files-found: error }
 
