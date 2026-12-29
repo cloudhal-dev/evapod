@@ -9,10 +9,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{config::AllowedAgent, transport::PeerKey};
+use crate::{
+    config::AllowedAgent,
+    files::{create_private_folders, remove, sync_folder, write_public},
+    transport::PeerKey,
+};
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -51,13 +55,7 @@ impl State {
             lock: dir.join("lock"),
         };
         for folder in [&state.agents, &state.invitations] {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder
-                .create(folder)
-                .with_context(|| format!("cannot create {}", folder.display()))?;
+            create_private_folders(folder)?;
         }
         for folder in [dir, &state.agents, &state.invitations] {
             require_only_ours(folder)?;
@@ -69,7 +67,12 @@ impl State {
     /// through. It holds as long as the file is open.
     fn lock(&self) -> anyhow::Result<fs::File> {
         let context = || format!("cannot lock {}", self.lock.display());
-        let file = fs::File::create(&self.lock).with_context(context)?;
+        // Whoever makes it first may be root, so the others must not need the right to write.
+        let file = match fs::File::open(&self.lock) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::File::create(&self.lock),
+            file => file,
+        };
+        let file = file.with_context(context)?;
         file.lock().with_context(context)?;
         Ok(file)
     }
@@ -139,6 +142,10 @@ impl State {
     /// Returns the keys that lost something.
     pub fn revoke(&self, name_or_key: &str) -> anyhow::Result<Vec<PeerKey>> {
         let _alone = self.lock()?;
+        // An earlier attempt may have been killed before its change reached the disk.
+        for folder in [&self.agents, &self.invitations] {
+            sync_folder(folder).with_context(|| format!("cannot sync {}", folder.display()))?;
+        }
         let mut revoked = Vec::new();
         let is_meant = |key: &PeerKey, hostnames: &[String]| {
             key.to_string() == name_or_key || hostnames.iter().any(|name| name == name_or_key)
@@ -209,23 +216,8 @@ fn read<T: DeserializeOwned>(file: &Path) -> anyhow::Result<T> {
     toml::from_str(&text).with_context(context)
 }
 
-/// Nobody ever sees half a file.
 fn write(dir: &Path, key: PeerKey, content: &impl Serialize) -> anyhow::Result<()> {
-    let target = file(dir, &key);
-    let new = target.with_extension("new");
-    let text = toml::to_string(content)?;
-    fs::write(&new, text)
-        .and_then(|()| fs::rename(&new, &target))
-        .with_context(|| format!("cannot write {}", target.display()))
-}
-
-/// Says whether there was a file.
-fn remove(file: &Path) -> anyhow::Result<bool> {
-    match fs::remove_file(file) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => bail!("cannot remove {}: {error}", file.display()),
-    }
+    write_public(&file(dir, &key), toml::to_string(content)?.as_bytes())
 }
 
 #[cfg(test)]

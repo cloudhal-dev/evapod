@@ -87,6 +87,9 @@ def main():
     for path, mode in ((f"target/{target}/release/evapod", 0o755), ("LICENSE", 0o644), ("README.md", 0o644)):
         with open(path, "rb") as file:
             contents[os.path.basename(path)] = (file.read(), mode)
+    for service in sorted(name for name in os.listdir("service") if name.endswith((".service", ".plist"))):
+        with open(f"service/{service}", "rb") as file:
+            contents[f"service/{service}"] = (file.read(), 0o644)
     os.makedirs("dist", exist_ok=True)
     with open(f"dist/{name}.tar.gz", "wb") as file:
         with gzip.GzipFile(filename="", mode="wb", fileobj=file, mtime=0) as packed:

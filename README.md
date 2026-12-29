@@ -78,6 +78,9 @@ The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and r
 account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
 for you. It orders only when the name leads to it, because failed orders count against limits.
 
+Both end with the terminal. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
+back when a machine restarts, and says what to keep a copy of.
+
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
 record points to the gateway:
 
@@ -158,8 +161,8 @@ evapod has at most 256 requests of one visitor address under way at once, WebSoc
 more. If many people reach you from one address, such as an office, raise it with `max_requests_per_address`
 under `[connector]`.
 
-If systemd runs evapod, set `KillMode=mixed`. Otherwise it sends its signal to `cloudflared` as well, which then
-drops the requests under way.
+If systemd runs evapod, take [our service](docs/service.md) or set `KillMode=mixed`. Otherwise it sends its signal to
+`cloudflared` as well, which then drops the requests under way.
 
 ## Showing a page for an hour
 

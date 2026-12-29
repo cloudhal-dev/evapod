@@ -1,0 +1,178 @@
+# Running for good
+
+What it takes so that your sites come back by themselves when a machine restarts, and so that you can set up a lost machine
+again. In the guide in the [README](../README.md#setting-up-a-site), evapod ends with the terminal.
+
+## The gateway, on Linux with systemd
+
+Stop the gateway in your terminal. Put the program where the service looks for it, and make a user that can do nothing else:
+
+```bash
+sudo install -m 755 evapod /usr/local/bin/evapod
+```
+
+```bash
+sudo useradd --system --home-dir /var/lib/evapod --create-home --shell /usr/sbin/nologin evapod
+```
+
+Move `gateway.toml` and what belongs to it there. `acme` is there only if you use `[relay]`. Paths in the file start at its own
+folder, so nothing in it changes:
+
+```bash
+sudo mkdir /var/lib/evapod/gateway && sudo mv gateway.toml gateway.key state acme /var/lib/evapod/gateway/
+```
+
+```bash
+sudo chown -R evapod:evapod /var/lib/evapod && sudo chmod 700 /var/lib/evapod /var/lib/evapod/gateway
+```
+
+Then install [the service](../service/evapod-gateway.service) and start it, now and at each start of the machine:
+
+```bash
+sudo cp service/evapod-gateway.service /etc/systemd/system/
+```
+
+```bash
+sudo systemctl enable --now evapod-gateway
+```
+
+From now on, ask as that user. The log is in `journalctl -u evapod-gateway`:
+
+```bash
+sudo -u evapod evapod status /var/lib/evapod/gateway/gateway.toml
+```
+
+```bash
+sudo -u evapod evapod gateway invite /var/lib/evapod/gateway/gateway.toml app.example.com
+```
+
+The service cannot write anywhere but in its folder. If your certificates come from files, they have to be where the user
+`evapod` can read them, and not in somebody's home.
+
+## The agent, on Linux with systemd
+
+The program and the user are made in the same way. If you have an agent already, stop it in your terminal and move its folder:
+
+```bash
+sudo mv my-agent /var/lib/evapod/ && sudo chown -R evapod:evapod /var/lib/evapod/my-agent
+```
+
+If you have none, join as that user; `-` makes evapod ask for the code:
+
+```bash
+sudo -u evapod evapod join - http://127.0.0.1:3000 /var/lib/evapod/my-agent
+```
+
+The name of the folder comes after the `@`, so one machine can have several agents. For the engine `cloudflare`, make the
+folder yourself and put `agent.toml` and the token into it, both owned by `evapod` and the token with `chmod 600`.
+
+```bash
+sudo cp service/evapod-agent@.service /etc/systemd/system/
+```
+
+```bash
+sudo systemctl enable --now evapod-agent@my-agent
+```
+
+Your web server has to start by itself as well. Until it does, visitors get the answer 502.
+
+## The agent, on a Mac
+
+Stop the agent in your terminal. Keep its folder outside of Desktop, Documents and Downloads, because macOS can refuse them
+to a service. Put the program in place:
+
+```bash
+sudo mkdir -p /usr/local/bin && sudo install -m 755 evapod /usr/local/bin/evapod
+```
+
+Copy [`io.github.cloudhal-dev.evapod.plist`](../service/io.github.cloudhal-dev.evapod.plist), and write your user name and the folder of your
+agent into it. Then:
+
+```bash
+sudo install -m 644 io.github.cloudhal-dev.evapod.plist /Library/LaunchDaemons/
+```
+
+```bash
+sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.cloudhal-dev.evapod.plist
+```
+
+It starts with the Mac, before anybody logs in. If the disk is encrypted with FileVault, somebody has to type the password
+after each restart first. A Mac that sleeps serves nobody.
+
+## What to keep a copy of
+
+Copies must be encrypted or in a place that only you can read.
+
+| | Lost | In the wrong hands |
+|---|---|---|
+| `gateway.key` | make a new one, and write its public half as `id` into the `agent.toml` of every agent | somebody can pose as your gateway to your agents: at once if you use `[relay]`, otherwise if they also get your address or your DNS. The key alone does not let them read what visitors send |
+| `state/` | the agents that joined with a code have to join again | they learn which names there are |
+| `gateway.toml` | you write it again | the same |
+| an agent's folder | revoke it and join again; its certificate is ordered again | they can serve your names, **and read what visitors send**: see below |
+
+**If an agent's folder was stolen,** revoke the agent at once. That closes the way through your gateway, but the thief still has the
+certificate, which stays valid until it runs out, and the account at Let's Encrypt. So join again into a new folder without
+the old `acme`, and change the CAA record if you have one: `evapod status` shows the new one.
+
+The folder `acme` holds an account and certificates. Without them everything is ordered again, and Let's Encrypt gives
+[only a few for the same name each week](https://letsencrypt.org/docs/rate-limits/). So take the whole folder. This runs on your own machine, while the gateway goes on, and replaces the last copy
+only when the new one is complete. It needs `sudo` without a password on the server:
+
+```bash
+(umask 077; ssh you@gateway.example.com 'sudo -n tar -C /var/lib/evapod -cz gateway' > new.tar.gz && tar -tzf new.tar.gz > /dev/null && mv new.tar.gz gateway-backup.tar.gz)
+```
+
+For an agent it is the same with its folder. "socket ignored" is no error.
+
+Make a new copy whenever an agent has joined, **and whenever you have revoked one**.
+
+## When the gateway's server is lost
+
+1. Make sure that the old server does not come back: two gateways with one key take the agents from each other.
+2. On the new server, open the same ports (443 for TCP and UDP, 80 for TCP), put the program in place and make the user, as above.
+3. Unpack the copy:
+
+   ```bash
+   sudo tar -C /var/lib/evapod -xzpf gateway-backup.tar.gz && sudo chown -R evapod:evapod /var/lib/evapod
+   ```
+
+4. **Look who has rights.** An agent that you revoked after the copy was made has them again:
+
+   ```bash
+   sudo -u evapod evapod gateway agents /var/lib/evapod/gateway/gateway.toml
+   ```
+
+   ```bash
+   sudo -u evapod evapod gateway revoke /var/lib/evapod/gateway/gateway.toml app.example.com
+   ```
+
+   One that joined after it has none and must join again.
+
+5. Install the service and start it.
+6. Change the DNS records of the gateway and of your sites to the new address, `AAAA` and wildcards for sharing too. Agents look the name up again by themselves, so
+   nothing changes on their machines. An agent that has only a number under `addresses` needs the new one.
+
+Without a copy, set up a new gateway and make one code for each agent, with all its names. On each machine join into a new
+folder, and copy the old `acme` into it: then the certificate and the CAA record stay as they are.
+
+## What we tried
+
+On 2026-12-29, on a small rented server with Ubuntu 26.04 and systemd 259. A visitor asked over the internet four
+times a second.
+
+| | The sites were away for |
+|---|---|
+| the server restarted, with the gateway and an agent on it | 19 seconds |
+| the same, for an agent at home behind a router, which only had to connect again | 22 seconds |
+| the gateway was killed | 11 seconds |
+| the gateway was deleted with everything it had, and set up again from the copy as above | 11 seconds after we began; both agents came back by themselves |
+
+We also cut the power in the moment in which `evapod gateway revoke` and `evapod keygen` had ended. Before, the agent had its rights again
+afterwards and the new key was gone, because the system had not written either to the disk yet. Now both commands wait for
+the disk, and everything was as they had said.
+
+On a Mac we started the service without `UserName`, for one user and not for the system, and killed evapod: it came back
+within 14 seconds.
+
+**Not tried:** a restart of a Mac, a Raspberry Pi, `cloudflared` inside the service for Linux, and a move to a server with
+another address, including the change in the DNS.
