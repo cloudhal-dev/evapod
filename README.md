@@ -20,10 +20,11 @@ service run by its authors.
 | Connector | How visitors reach you | What works today |
 |---|---|---|
 | `evapod` | through your own gateway | HTTP/1.1, HTTP/2, WebSocket and server-sent events, also where UDP is blocked; tested on one machine only |
-| `cloudflare` | through Cloudflare, with `cloudflared` as a child process | only keeping that process running |
+| `cloudflare` | through Cloudflare, with `cloudflared` as a child process | the same rules, with HTTP/1.1, WebSocket and server-sent events; tested with the real `cloudflared` only up to the door of Cloudflare |
 
 evapod never changes from one to the other by itself. If you lose one, whatever the reason, you can move to the
-other: you change the connector and the DNS record, and the rules for your sites are meant to stay as they are.
+other: you change the connector and the DNS record, and the rules for your sites stay as they are.
+[Moving](docs/moving.md) says how.
 
 ## Setting up a site
 
@@ -91,6 +92,36 @@ from_visitors_mbit = 50    # what visitors upload: your download
 
 `evapod gateway agents gateway.toml` shows who may serve what, and
 `evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
+
+## Going through Cloudflare
+
+You need an account at Cloudflare, your domain's DNS there, a tunnel that you created there, and
+[`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) 2026.5.0 or newer on your machine. Put the
+tunnel's token into a file and keep others from reading it (`chmod 600 tunnel.token`). Then `agent.toml`:
+
+```toml
+[connector]
+kind = "cloudflare"
+token_file = "tunnel.token"
+# binary = "/usr/local/bin/cloudflared"   # if it is not in the PATH
+# listen = "127.0.0.1:2001"               # where cloudflared brings the visitors
+
+[[connector.site]]
+hostname = "app.example.com"
+ingress = [{ origin = "http://127.0.0.1:3000" }]
+```
+
+`evapod run agent.toml` starts `cloudflared` and keeps it running; you do not start it yourself. In the settings
+of the tunnel, add each site with the service `http://127.0.0.1:2001`, always the same one. `evapod status
+agent.toml` shows that address, and for each site whether visitors arrive: evapod asks for the site over the
+internet, as a visitor would, and looks whether the question comes back to it. If you put a login page or a bot
+check of Cloudflare in front of a site, the question stops there, and evapod says that nobody arrives.
+
+Anybody who can run a program on your machine can also ask at that address and claim to be any visitor. evapod
+opens it to nobody else.
+
+If systemd runs evapod, set `KillMode=mixed`. Otherwise it sends its signal to `cloudflared` as well, which then
+drops the requests under way.
 
 ## Showing a page for an hour
 

@@ -3,12 +3,17 @@
 mod share;
 mod status;
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use evapod_core::{
+    cloudflared::guard,
     config::{self, AgentConfig, GatewayConfig},
     connector::{Connector, Status},
     gateway::Gateway,
@@ -77,6 +82,14 @@ enum Command {
     },
     /// On both: create a secret key and print its public key
     Keygen { file: PathBuf },
+    /// Ends `cloudflared` when evapod is gone. evapod starts this by itself
+    #[command(name = guard::COMMAND, hide = true)]
+    Guard {
+        grace_ms: u64,
+        program: OsString,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
     /// Print a script with which your shell completes evapod's commands
     Completions { shell: Shell },
 }
@@ -148,6 +161,17 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
+        Command::Guard {
+            grace_ms,
+            program,
+            args,
+        } => {
+            let grace = Duration::from_millis(grace_ms);
+            let runtime = runtime()?;
+            let code = runtime.block_on(guard::guard(program, args, grace))?;
+            // Dropping the runtime would wait for standard input, which does not end while evapod lives.
+            std::process::exit(code);
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,

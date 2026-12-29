@@ -327,10 +327,40 @@ pub struct CloudflareConfig {
     pub token_file: PathBuf,
     /// Where `evapod status` asks. Without a value: next to the token, with the ending `.sock`.
     pub status_socket: Option<PathBuf>,
+    /// Where `cloudflared` brings the visitors. Only this machine may reach it, because whoever does can
+    /// claim to be any visitor.
+    #[serde(default = "local_address")]
+    pub listen: SocketAddr,
+    /// As for the `evapod` connector.
+    pub waiting_bytes: Option<u64>,
+    #[serde(default)]
+    pub bandwidth: BandwidthConfig,
+    /// evapod asks for each site over the internet and looks whether the question arrives at itself.
+    /// This is the address to ask instead, for a network in which the names lead somewhere else.
+    pub check_address: Option<SocketAddr>,
+    /// A certificate authority to trust in that check besides the public ones.
+    pub check_ca_file: Option<PathBuf>,
+    #[serde(rename = "site")]
+    pub sites: Vec<CloudflareSiteConfig>,
+}
+
+/// The same as for the `evapod` connector, so that a site can move without a change.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareSiteConfig {
+    pub hostname: String,
+    /// Not used: visitors get a certificate from Cloudflare.
+    pub certificate: Option<CertificateConfig>,
+    #[serde(rename = "ingress")]
+    pub rules: Vec<IngressConfig>,
 }
 
 fn cloudflared() -> PathBuf {
     "cloudflared".into()
+}
+
+fn local_address() -> SocketAddr {
+    ([127, 0, 0, 1], 2001).into()
 }
 
 #[cfg(test)]
@@ -375,9 +405,42 @@ mod tests {
     #[test]
     fn a_token_in_the_file_is_an_error() {
         let result: Result<AgentConfig, _> = toml::from_str(
-            r#"connector = { kind = "cloudflare", token_file = "t", token = "secret" }"#,
+            r#"connector = { kind = "cloudflare", token_file = "t", site = [], token = "secret" }"#,
         );
-        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `token`")
+        );
+    }
+
+    /// Whoever moves changes the lines above the sites and nothing below.
+    #[test]
+    fn the_sites_are_written_the_same_way_for_both_connectors() {
+        let sites = r#"
+            [[connector.site]]
+            hostname = "app.example.com"
+            certificate = { from = "acme", cache_dir = "acme" }
+            ingress = [{ path = "/api", origin = "http://127.0.0.1:1" }, { origin = "http://127.0.0.1:2" }]
+        "#;
+        let read = |head: &str| -> ConnectorConfig {
+            let text = format!("[connector]\n{head}\n{sites}");
+            toml::from_str::<AgentConfig>(&text).unwrap().connector
+        };
+        let gateway = format!(r#"gateway = {{ id = "{KEY}", addresses = [] }}"#);
+        let evapod = read(&format!(
+            "kind = \"evapod\"\nsecret_key_file = \"k\"\n{gateway}"
+        ));
+        let cloudflare = read("kind = \"cloudflare\"\ntoken_file = \"t\"");
+        let (ConnectorConfig::Evapod(evapod), ConnectorConfig::Cloudflare(cloudflare)) =
+            (evapod, cloudflare)
+        else {
+            panic!("the wrong connectors");
+        };
+        assert_eq!(evapod.sites[0].hostname, cloudflare.sites[0].hostname);
+        assert_eq!(evapod.sites[0].rules.len(), cloudflare.sites[0].rules.len());
+        assert!(cloudflare.listen.ip().is_loopback());
     }
 
     #[test]

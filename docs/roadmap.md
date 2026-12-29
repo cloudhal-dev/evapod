@@ -10,7 +10,7 @@ not on a date. There is no release before all of them are done.
 | 3. Joining, revoking, reload, status, the agent's limit on bandwidth | a person can set up a site from the README alone, in ten minutes | all five work; somebody still has to try the README alone |
 | 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | works with Let's Encrypt's test server on one machine; the rest needs the server of step 2 and a domain |
 | 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | both work on one machine; browsers trust it with step 4 |
-| 6. The `cloudflare` connector | tested with the real `cloudflared` | |
+| 6. The `cloudflare` connector | tested with the real `cloudflared` | written; tried with the real program on one machine without the internet, so nobody has come through Cloudflare yet; that needs a tunnel in somebody's account |
 | 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | |
 | 8. First public release, 0.1 | steps 1 to 7 | |
 

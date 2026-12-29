@@ -5,8 +5,9 @@ use std::{collections::BTreeSet, fmt::Write, net::IpAddr, path::Path, time::Dura
 use anyhow::ensure;
 use evapod_core::{
     certs::CertificateState,
+    cloudflared::reach::Reach,
     config::{self, Config, ConnectorConfig, EvapodConfig},
-    connector::Status,
+    connector::{AWAY, MOVING, Status},
     state::now,
     status::{self, AgentReport, CloudflareReport, GatewayReport, Health, Link, Report},
 };
@@ -140,11 +141,30 @@ fn certificate(state: &CertificateState, now: u64) -> String {
 
 fn cloudflare(text: &mut String, report: &CloudflareReport, now: u64) -> std::fmt::Result {
     health(text, "cloudflared is", &report.health, now)?;
-    writeln!(text, "Started {} times", report.starts)?;
+    writeln!(
+        text,
+        "Version {}, connections to Cloudflare: {}, started so far: {}",
+        report.version, report.connections, report.starts
+    )?;
+    writeln!(text, "Requests since the start: {}", report.requests)?;
     writeln!(
         text,
         "Visitors' encryption ends at Cloudflare, which can read and change what passes."
-    )
+    )?;
+    writeln!(
+        text,
+        "\nThe tunnel's settings at Cloudflare need an entry for each site, all with this service:\n  {}",
+        report.service
+    )?;
+    for site in &report.sites {
+        let reach = match &site.reach {
+            Reach::Unknown => "nobody has looked yet whether visitors arrive here".into(),
+            Reach::Here => "visitors arrive here".into(),
+            Reach::No(why) => format!("visitors do NOT arrive here: {why}"),
+        };
+        writeln!(text, "\n{}\n  {reach}", site.hostname)?;
+    }
+    Ok(())
 }
 
 fn health(text: &mut String, who: &str, health: &Health, now: u64) -> std::fmt::Result {
@@ -153,10 +173,16 @@ fn health(text: &mut String, who: &str, health: &Health, now: u64) -> std::fmt::
         Status::Connecting | Status::Waiting => "NOT connected",
     };
     writeln!(text, "{who} {is}, for {}.", duration(now, health.since))?;
-    match &health.problem {
-        Some(problem) => writeln!(text, "The last problem: {problem}"),
-        None => Ok(()),
+    if let Some(problem) = &health.problem {
+        writeln!(text, "The last problem: {problem}")?;
     }
+    if health.state != Status::Connected && now.saturating_sub(health.since) >= AWAY.as_secs() {
+        writeln!(
+            text,
+            "If it stays like this, you can move to the other connector: {MOVING}"
+        )?;
+    }
+    Ok(())
 }
 
 /// Those that are the same take one line.
@@ -255,7 +281,7 @@ async fn addresses(name: &str) -> BTreeSet<IpAddr> {
 mod tests {
     use evapod_core::{
         config::BandwidthConfig,
-        status::{ServingAgent, SiteReport, VisitorCounts},
+        status::{CloudflareSite, ServingAgent, SiteReport, VisitorCounts},
     };
 
     use super::*;
@@ -307,6 +333,39 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");
         }
+    }
+
+    #[test]
+    fn cloudflare_in_words() {
+        let mut report = CloudflareReport {
+            health: Health {
+                state: Status::Waiting,
+                since: 100,
+                problem: Some("Unauthorized".into()),
+            },
+            version: "2026.5.0".into(),
+            starts: 2,
+            connections: 0,
+            service: "http://127.0.0.1:2001".into(),
+            sites: vec![CloudflareSite {
+                hostname: "app.example.com".into(),
+                reach: Reach::No("the name has no address in the DNS".into()),
+            }],
+            requests: 7,
+        };
+        let text = in_words(&Report::Cloudflare(report.clone()), 100 + 61);
+        for part in [
+            "cloudflared is NOT connected, for 1 min",
+            "The last problem: Unauthorized\n",
+            MOVING,
+            "with this service:\n  http://127.0.0.1:2001\n",
+            "\napp.example.com\n  visitors do NOT arrive here: the name has no address in the DNS\n",
+        ] {
+            assert!(text.contains(part), "{part:?} is not in:\n{text}");
+        }
+        // A short break is no reason to move.
+        report.health.since = 150;
+        assert!(!in_words(&Report::Cloudflare(report), 100 + 61).contains(MOVING));
     }
 
     #[test]

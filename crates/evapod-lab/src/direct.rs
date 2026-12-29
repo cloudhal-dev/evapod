@@ -6,7 +6,7 @@ use evapod_core::{
     config::{CertificateConfig, CertificateFiles, IngressConfig, SiteConfig},
     inflow::Visitor,
     limits::{self, WaitingRoom},
-    proxy::{Proxy, Site},
+    proxy::{Proxy, TlsSite},
 };
 use tokio::net::TcpListener;
 
@@ -17,7 +17,7 @@ pub async fn run(
     host: &str,
     origin: &str,
 ) -> anyhow::Result<()> {
-    let site = Arc::new(Site::new(&SiteConfig {
+    let site = Arc::new(TlsSite::new(&SiteConfig {
         hostname: host.into(),
         certificate: CertificateConfig::Files(CertificateFiles {
             cert_file: cert.into(),

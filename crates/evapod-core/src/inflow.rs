@@ -13,6 +13,7 @@ use std::{
     pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
@@ -57,10 +58,18 @@ pub fn least_room(stream_window: u32) -> u64 {
     most_per_visitor(stream_window) + IN_THE_KERNEL
 }
 
-/// One visitor connection.
+/// How long a request that came through `cloudflared` may wait without anything moving. The gateway of
+/// evapod has a setting for this, and cuts its visitors itself.
+const PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// One visitor connection, or one request that `cloudflared` passes on.
 #[derive(Debug)]
 pub struct Visitor {
     address: IpAddr,
+    /// `http` or `https`, as the visitor sees it.
+    scheme: &'static str,
+    /// Whether nobody counts the visitor's bytes before they are part of a request.
+    is_request: bool,
     room: Arc<WaitingRoom>,
     windows: u64,
     /// Another visitor needed the memory.
@@ -86,12 +95,42 @@ impl Visitor {
     pub fn new(address: IpAddr, room: Arc<WaitingRoom>, stream_window: u32) -> Arc<Self> {
         Arc::new(Self {
             address,
+            scheme: "https",
+            is_request: false,
             room,
             windows: most_per_visitor(stream_window),
             pushed_out: CancellationToken::new(),
             left: CancellationToken::new(),
             uploads: Mutex::default(),
         })
+    }
+
+    /// One request on a connection of `cloudflared`. When `out` is cancelled, that connection must end.
+    pub fn of_request(
+        address: IpAddr,
+        scheme: &'static str,
+        room: Arc<WaitingRoom>,
+        out: CancellationToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            address,
+            scheme,
+            is_request: true,
+            room,
+            // What came from `cloudflared` and was not read, and a piece in each hand.
+            windows: IN_THE_KERNEL + ANSWER,
+            left: out.clone(),
+            pushed_out: out,
+            uploads: Mutex::default(),
+        })
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        self.scheme
+    }
+
+    pub fn is_request(&self) -> bool {
+        self.is_request
     }
 
     pub fn address(&self) -> IpAddr {
@@ -239,19 +278,24 @@ pub struct Passing {
 }
 
 impl Passing {
-    /// The body of one HTTP/2 request.
+    /// The body of a request.
     pub fn upload(visitor: Arc<Visitor>, body: Incoming) -> Self {
         let size = body.size_hint().upper();
-        Self::new(body, (), move || visitor.upload_waits(size))
+        Self::new(visitor.clone(), body, (), move || {
+            visitor.upload_waits(size)
+        })
     }
 
     /// The body of an answer. `connection` is dropped with it.
     pub fn answer(visitor: Arc<Visitor>, body: Incoming, connection: impl Send + 'static) -> Self {
         let size = body.size_hint().upper();
-        Self::new(body, connection, move || visitor.answer_waits(size))
+        Self::new(visitor.clone(), body, connection, move || {
+            visitor.answer_waits(size)
+        })
     }
 
     fn new<W: Send>(
+        visitor: Arc<Visitor>,
         mut body: Incoming,
         connection: impl Send + 'static,
         waits: impl Fn() -> W + Send + Sync + 'static,
@@ -266,7 +310,18 @@ impl Passing {
         }
         tokio::spawn(async move {
             let _connection = connection;
-            while taken(&sender, &waits).await.is_ok() && !last {
+            loop {
+                let taken = taken(&sender, &waits);
+                let taken = match visitor.is_request {
+                    false => taken.await,
+                    true => match timeout(PATIENCE, taken).await {
+                        Ok(taken) => taken,
+                        Err(_) => return visitor.left.cancel(),
+                    },
+                };
+                if taken.is_err() || last {
+                    return;
+                }
                 let next = tokio::select! {
                     next = body.frame() => next,
                     () = sender.closed() => return,

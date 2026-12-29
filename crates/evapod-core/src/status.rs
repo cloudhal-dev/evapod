@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     certs::CertificateState,
+    cloudflared::reach::Reach,
     config::BandwidthConfig,
     connector::Status,
     transport::{Connection, POST_QUANTUM, PeerKey},
@@ -56,8 +57,23 @@ pub struct AgentReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudflareReport {
     pub health: Health,
-    /// How often `cloudflared` was started.
+    /// Which `cloudflared`.
+    pub version: String,
+    /// How often it was started.
     pub starts: usize,
+    /// How many connections it has to Cloudflare now.
+    pub connections: u32,
+    /// What the tunnel's settings at Cloudflare must name for every site.
+    pub service: String,
+    pub sites: Vec<CloudflareSite>,
+    /// How many came since the start.
+    pub requests: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudflareSite {
+    pub hostname: String,
+    pub reach: Reach,
 }
 
 /// How a connector is doing.
@@ -66,8 +82,7 @@ pub struct Health {
     pub state: Status,
     /// Since when it is connected, or since when it is not.
     pub since: u64,
-    /// What went wrong last. An agent forgets it when a connection works again; `cloudflared` runs
-    /// for a moment also when it ends every time, so there it stays.
+    /// What went wrong last. It is forgotten when a connection works again.
     pub problem: Option<String>,
 }
 
@@ -242,7 +257,12 @@ mod tests {
                 since: 1,
                 problem: None,
             },
+            version: "2026.5.0".into(),
             starts,
+            connections: 4,
+            service: "http://127.0.0.1:2001".into(),
+            sites: vec![],
+            requests: 0,
         })
     }
 

@@ -32,7 +32,7 @@ use instant_acme::{
 };
 use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
@@ -46,12 +46,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
-use crate::{
-    config::AcmeConfig,
-    keys,
-    state::now,
-    transport::{self, crypto_provider},
-};
+use crate::{certs, config::AcmeConfig, keys, state::now, transport::crypto_provider};
 
 /// The protocol name of an authority's check.
 pub const CHECK_ALPN: &[u8] = b"acme-tls/1";
@@ -663,17 +658,8 @@ struct Http(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
 
 impl Http {
     fn new(ca_file: Option<&Path>) -> anyhow::Result<Self> {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(file) = ca_file {
-            roots.add_parsable_certificates(transport::read_certificates(file)?);
-        }
-        let tls = ClientConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
+            .with_tls_config(certs::for_asking(ca_file)?)
             .https_only()
             .enable_http1()
             .build();

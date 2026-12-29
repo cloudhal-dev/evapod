@@ -21,7 +21,7 @@ use crate::{
     inflow::{self, Reader, Visitor},
     keys,
     limits::{self, WaitingRoom},
-    proxy::{Proxy, Site},
+    proxy::{Proxy, TlsSite},
     state::now,
     status::{self, AgentReport, Health, Report, SiteReport},
     transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream},
@@ -43,8 +43,8 @@ pub async fn run(
     ensure!(!config.sites.is_empty(), "the configuration names no site");
     let mut sites = HashMap::new();
     for site in &config.sites {
-        let site = Site::new(site)?;
-        let previous = sites.insert(site.hostname.clone(), Arc::new(site));
+        let site = TlsSite::new(site)?;
+        let previous = sites.insert(site.site.hostname.clone(), Arc::new(site));
         ensure!(previous.is_none(), "a site is configured twice");
     }
     let relay = config.gateway.relay_url.as_ref().map(|url| Relay {
@@ -91,7 +91,7 @@ pub async fn run(
 struct Agent {
     endpoint: Endpoint,
     gateway: GatewayAddress,
-    sites: Arc<HashMap<String, Arc<Site>>>,
+    sites: Arc<HashMap<String, Arc<TlsSite>>>,
     proxy: Proxy,
     limits: BandwidthConfig,
     bandwidth: Bandwidth,
@@ -140,8 +140,8 @@ impl Agent {
             .sites
             .values()
             .map(|site| SiteReport {
-                hostname: site.hostname.clone(),
-                served: served(&site.hostname),
+                hostname: site.site.hostname.clone(),
+                served: served(&site.site.hostname),
                 certificate: site.certificate.state(),
                 caa: site.certificate.caa(),
             })
@@ -298,7 +298,7 @@ fn is_closed_with(reason: &Closed, wanted: u32) -> bool {
 
 async fn serve_visitor(
     proxy: Proxy,
-    sites: &HashMap<String, Arc<Site>>,
+    sites: &HashMap<String, Arc<TlsSite>>,
     visitor: impl FnOnce(IpAddr) -> Arc<Visitor>,
     bandwidth: Bandwidth,
     send: SendStream,
