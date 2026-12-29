@@ -174,6 +174,13 @@ development servers refuse a name they do not know; there it has to be added to 
 `evapod status` shows that record as soon as the agent has an account. Add it to your DNS, and keep the folder
 `acme` next to `agent.toml`: with a new account you need a new record.
 
+Then ask for the record as an authority would. The answer must be this one record and no other. Some DNS providers
+add their own, and one that allows `letsencrypt.org` without your account undoes the protection:
+
+```bash
+dig +short CAA app.example.com
+```
+
 The connection between agent and gateway always uses a post-quantum key exchange (X25519MLKEM768), and so does
 every visitor whose browser can. What somebody records today stays unreadable for a later quantum computer. Keys
 and certificates, which prove who somebody is, are [not post-quantum yet](docs/rfcs/0001-evapod.md#13-post-quantum-cryptography).
