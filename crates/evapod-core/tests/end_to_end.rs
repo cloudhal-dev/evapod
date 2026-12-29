@@ -6,7 +6,12 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -27,6 +32,7 @@ use evapod_core::{
     wire,
 };
 use http::{Request, StatusCode};
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -1022,20 +1028,69 @@ enum Flood {
     WebSocket,
 }
 
-/// Sends until it is cut off.
-async fn flood(lab: &Lab, gateway: SocketAddr, how: Flood) -> JoinHandle<()> {
+/// An upload that is sent until it is cut off.
+struct Upload {
+    task: JoinHandle<()>,
+    sent: Arc<AtomicUsize>,
+}
+
+impl Upload {
+    /// Returns when nothing of it has moved for a while. A fixed time is not enough: on a busy machine the
+    /// next upload could begin to wait before this one, and then it is the one that has to go.
+    async fn waits(&self) {
+        let mut before = 0;
+        timeout(PATIENCE, async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let sent = self.sent.load(Ordering::Relaxed);
+                if sent > 0 && sent == before {
+                    return;
+                }
+                before = sent;
+            }
+        })
+        .await
+        .expect("somebody still takes it");
+    }
+}
+
+/// A body of [`LARGE`] zeros that says how much of it has been asked for.
+struct Zeros(Arc<AtomicUsize>);
+
+const PIECE: &[u8] = &[0; 64 << 10];
+
+impl Body for Zeros {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let is_done = self.0.fetch_add(PIECE.len(), Ordering::Relaxed) >= LARGE;
+        Poll::Ready((!is_done).then(|| Ok(Frame::data(Bytes::from_static(PIECE)))))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact((LARGE - self.0.load(Ordering::Relaxed).min(LARGE)) as u64)
+    }
+}
+
+async fn flood(lab: &Lab, gateway: SocketAddr, how: Flood) -> Upload {
+    let sent = Arc::new(AtomicUsize::new(0));
     if let Flood::Http2 = how {
         let tls = lab.handshake_for(gateway, SITE, "h2").await.unwrap();
         let handshake =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls));
         let (mut sender, connection) = handshake.await.unwrap();
         let request = Request::post(format!("https://{SITE}/public/stuck"));
-        let body = Full::<Bytes>::from(vec![0; LARGE]);
-        return tokio::spawn(async move {
+        let body = Zeros(sent.clone());
+        let task = tokio::spawn(async move {
             let request = sender.send_request(request.body(body).unwrap());
             let (request, _) = tokio::join!(request, connection);
             assert!(request.is_err());
         });
+        return Upload { task, sent };
     }
     let head = match how {
         Flood::WebSocket => {
@@ -1052,9 +1107,14 @@ async fn flood(lab: &Lab, gateway: SocketAddr, how: Flood) -> JoinHandle<()> {
         let length = tls.read(&mut answer).await.unwrap();
         assert!(answer[..length].starts_with(b"HTTP/1.1 101"));
     }
-    tokio::spawn(async move {
-        assert!(tls.write_all(&vec![0; LARGE]).await.is_err());
-    })
+    let counted = sent.clone();
+    let task = tokio::spawn(async move {
+        while tls.write_all(PIECE).await.is_ok() {
+            let sent = counted.fetch_add(PIECE.len(), Ordering::Relaxed);
+            assert!(sent < LARGE, "it was not cut off");
+        }
+    });
+    Upload { task, sent }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1070,17 +1130,20 @@ async fn uploads_that_wait_for_a_slow_origin_make_room_for_the_next() {
         let address = gateway.visitor_address();
 
         let first = flood(&lab, address, how).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!first.is_finished(), "{how:?}: there was room for it");
+        first.waits().await;
+        assert!(!first.task.is_finished(), "{how:?}: there was room for it");
         let second = flood(&lab, address, how).await;
-        let gone = timeout(PATIENCE, first).await;
+        let gone = timeout(PATIENCE, first.task).await;
         gone.unwrap_or_else(|_| panic!("{how:?}: the first one had to go"))
             .unwrap();
-        assert!(!second.is_finished(), "{how:?}: the second one may stay");
+        assert!(
+            !second.task.is_finished(),
+            "{how:?}: the second one may stay"
+        );
 
         let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
         assert_eq!(status, StatusCode::OK);
-        second.abort();
+        second.task.abort();
         agent.stop().await;
         gateway.shutdown().await;
     }
@@ -1099,14 +1162,14 @@ async fn uploads_that_nobody_takes_make_room_in_the_gateway_too() {
     let address = gateway.visitor_address();
 
     let first = flood(&lab, address, Flood::Http1).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!first.is_finished(), "there was room for it");
+    first.waits().await;
+    assert!(!first.task.is_finished(), "there was room for it");
     let second = flood(&lab, address, Flood::Http1).await;
-    let gone = timeout(PATIENCE, first).await;
+    let gone = timeout(PATIENCE, first.task).await;
     gone.expect("the first one had to go").unwrap();
-    assert!(!second.is_finished(), "the second one may stay");
+    assert!(!second.task.is_finished(), "the second one may stay");
 
-    second.abort();
+    second.task.abort();
     agent.stop().await;
     gateway.shutdown().await;
 }
@@ -1161,7 +1224,7 @@ async fn a_visitor_that_leaves_takes_its_upload_with_it() {
         // Harmless while the agent is there, and an error once it has closed the connection.
         let mut still_there = async || upload.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
         still_there().await.unwrap();
-        visitor.abort();
+        visitor.task.abort();
         let gone = timeout(Duration::from_secs(10), async {
             while still_there().await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
