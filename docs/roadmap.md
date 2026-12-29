@@ -6,7 +6,7 @@ not on a date. There is no release before all of them are done.
 | Step | Done when | State |
 |---|---|---|
 | 1. Transport behind our own types, several connections, limits in total | the tests pass, and only one module names iroh | done |
-| 2. Linux, on a real server | function, speed, packet loss and a week's memory are measured between a home network and a small server, with a real browser | next |
+| 2. Linux, on a real server | function, speed, packet loss and a week's memory are measured between a home network and a small server, with a real browser | works on Linux and between two machines in one house ([results](linux-2026-12.md)); the internet and the week are left |
 | 3. Joining, revoking, reload, status, the agent's limit on bandwidth | a person can set up a site from the README alone, in ten minutes | all five work; somebody still has to try the README alone |
 | 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | works with Let's Encrypt's test server on one machine; the rest needs the server of step 2 and a domain |
 | 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | both work on one machine; browsers trust it with step 4 |
