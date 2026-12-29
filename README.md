@@ -19,7 +19,7 @@ service run by its authors.
 
 | Connector | How visitors reach you | What works today |
 |---|---|---|
-| `evapod` | through your own gateway | HTTP/1.1, HTTP/2, WebSocket and server-sent events, also where UDP is blocked; tested on one machine only |
+| `evapod` | through your own gateway | HTTP/1.1, HTTP/2, WebSocket and server-sent events, also where UDP is blocked; [tested over the internet](docs/internet-2026-12.md) from one home connection |
 | `cloudflare` | through Cloudflare, with `cloudflared` as a child process | the same rules; HTTP/1.1, HTTP/2, WebSocket and server-sent events, [tested over the internet](docs/cloudflare-2026-12.md) from one home connection |
 
 evapod never changes from one to the other by itself. If you lose one, whatever the reason, you can move to the
