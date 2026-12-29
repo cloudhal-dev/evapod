@@ -1,10 +1,10 @@
 //! TLS server certificates, from files or from an authority.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use anyhow::Context;
 use rustls::{
-    ServerConfig,
+    ClientConfig, RootCertStore, ServerConfig,
     pki_types::{PrivateKeyDer, pem::PemObject},
     server::{Accepted, ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -44,6 +44,19 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
         .with_single_cert(chain, key)?;
     config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
     Ok(Arc::new(config))
+}
+
+/// For asking a server. It trusts the public authorities, and the one in `ca_file` too.
+pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(file) = ca_file {
+        roots.add_parsable_certificates(transport::read_certificates(file)?);
+    }
+    Ok(ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 /// How a site's certificate is doing.

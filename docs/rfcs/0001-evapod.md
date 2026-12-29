@@ -61,8 +61,13 @@ certificate, stays in the configuration and is not used.
 
 For `cloudflare`, the person installs `cloudflared`; evapod never downloads it. evapod checks its version at
 the start and refuses one older than a documented minimum. The token is read from a private file and never put
-on a command line. The child must not outlive its parent: on Linux the kernel can end it, elsewhere evapod
-looks for a leftover child when it starts.
+on a command line. The child must not outlive its parent, also when the parent is killed. So a second, small
+process of evapod stands between them and holds one end of a pipe; when the other end closes, it ends
+`cloudflared`. That works the same on Linux and macOS, and needs no unsafe code.
+
+evapod cannot see the settings at Cloudflare, so it asks for each site over the internet and looks whether the
+question arrives at itself. A request on the local address without Cloudflare's header is refused: taken for one
+from this machine, it could get rights at an origin that trusts its neighbours.
 
 ### 2. iroh carries the connection, behind one module
 

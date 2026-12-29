@@ -1,8 +1,11 @@
 //! The closed list of ways an agent reaches the internet.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::timeout};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::{
     agent, cloudflared,
@@ -14,7 +17,6 @@ use crate::{
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Connecting,
-    /// Connected, or for a child process: running.
     Connected,
     /// Failed, and waiting before the next try.
     Waiting,
@@ -36,6 +38,32 @@ impl From<ConnectorConfig> for Connector {
     }
 }
 
+/// Where the steps for a move from one connector to the other are.
+pub const MOVING: &str = "https://github.com/cloudhal-dev/evapod/blob/main/docs/moving.md";
+/// A connector that is away for this long may stay away.
+pub const AWAY: Duration = Duration::from_secs(60);
+
+/// Calls `say` once for each time that a connector has been away for a while.
+async fn when_away(mut status: watch::Receiver<Status>, say: impl Fn()) {
+    let is_connected = |status: &Status| *status == Status::Connected;
+    let watch = async {
+        loop {
+            let is_back = match timeout(AWAY, status.wait_for(is_connected)).await {
+                Ok(back) => back.map(|_| true)?,
+                Err(_) => false,
+            };
+            if !is_back {
+                say();
+                status.wait_for(is_connected).await?;
+            }
+            status.wait_for(|status| !is_connected(status)).await?;
+        }
+    };
+    // It fails when the connector has ended, and then nobody asks any more.
+    let _: Result<(), watch::error::RecvError> = watch.await;
+    std::future::pending().await
+}
+
 impl Connector {
     /// Runs until `stop`, reconnecting or restarting as needed.
     pub async fn run(
@@ -43,11 +71,69 @@ impl Connector {
         status: watch::Sender<Status>,
         stop: CancellationToken,
     ) -> anyhow::Result<()> {
+        // What to do then is up to the person: evapod never moves by itself.
+        let away = when_away(status.subscribe(), || {
+            warn!(
+                "not connected for a minute; the reason is above and in `evapod status`. If it stays like \
+                 this, you can move to the other connector: {MOVING}"
+            );
+        });
+        let run = self.run_quietly(status, stop);
+        tokio::select! {
+            result = run => result,
+            () = away => unreachable!("it never ends"),
+        }
+    }
+
+    async fn run_quietly(
+        self,
+        status: watch::Sender<Status>,
+        stop: CancellationToken,
+    ) -> anyhow::Result<()> {
         match self {
             Self::Evapod(config) => agent::run(config, status, stop).await,
             Self::Cloudflare(config) => {
-                cloudflared::run(config, cloudflared::Timing::default(), status, stop).await
+                let (guard, timing) = (cloudflared::this_program()?, Default::default());
+                cloudflared::run(config, guard, timing, status, stop).await
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::time::sleep;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn it_says_once_that_the_connector_is_away() {
+        let (status, changes) = watch::channel(Status::Connecting);
+        let said = AtomicUsize::new(0);
+        let steps = async {
+            let after = async |seconds| {
+                sleep(Duration::from_secs(seconds)).await;
+                said.load(Ordering::Relaxed)
+            };
+            assert_eq!(after(59).await, 0);
+            // Trying again is not being back.
+            status.send(Status::Waiting).unwrap();
+            assert_eq!(after(2).await, 1);
+            assert_eq!(after(600).await, 1);
+            status.send(Status::Connected).unwrap();
+            assert_eq!(after(600).await, 1);
+            status.send(Status::Waiting).unwrap();
+            assert_eq!(after(30).await, 1);
+            status.send(Status::Connected).unwrap();
+            assert_eq!(after(600).await, 1);
+            status.send(Status::Waiting).unwrap();
+            assert_eq!(after(61).await, 2);
+        };
+        tokio::select! {
+            () = steps => {}
+            () = when_away(changes, || { said.fetch_add(1, Ordering::Relaxed); }) => unreachable!(),
         }
     }
 }

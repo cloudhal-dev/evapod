@@ -93,9 +93,28 @@ fn set_websocket(headers: &mut HeaderMap) {
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
 }
 
+/// What Cloudflare says about a visitor: the address, and whether they came with `http` or `https`.
+/// `None` when there is not exactly one address. Only `cloudflared` may be asked for these.
+pub fn from_cloudflare(headers: &HeaderMap) -> Option<(IpAddr, &'static str)> {
+    let mut addresses = headers.get_all("cf-connecting-ip").iter();
+    let address = addresses.next()?.to_str().ok()?.trim().parse().ok()?;
+    if addresses.next().is_some() {
+        return None;
+    }
+    let scheme = headers.get("x-forwarded-proto");
+    let is_http = scheme.is_some_and(|scheme| scheme.as_bytes().eq_ignore_ascii_case(b"http"));
+    Some((address, if is_http { "http" } else { "https" }))
+}
+
 /// Rewrites a visitor's request headers for the origin. `visitor` comes from the gateway's stream
-/// header, the only source of the visitor's address.
-pub fn rewrite_request(headers: &mut HeaderMap, visitor: IpAddr, host: &str, websocket: bool) {
+/// header or from [`from_cloudflare`], the only sources of the visitor's address.
+pub fn rewrite_request(
+    headers: &mut HeaderMap,
+    visitor: IpAddr,
+    scheme: &'static str,
+    host: &str,
+    websocket: bool,
+) {
     remove_hop_by_hop(headers);
     remove_where(headers, is_visitor_claim);
     if websocket {
@@ -117,7 +136,7 @@ pub fn rewrite_request(headers: &mut HeaderMap, visitor: IpAddr, host: &str, web
     let value = |text: &str| HeaderValue::from_str(text).expect("a checked name or address");
     headers.insert(http::header::HOST, value(host));
     headers.insert("x-forwarded-for", value(&visitor.to_string()));
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     headers.insert("x-forwarded-host", value(host));
 }
 
@@ -149,6 +168,7 @@ mod tests {
         rewrite_request(
             &mut headers,
             "192.0.2.7".parse().unwrap(),
+            "https",
             "app.example.com",
             false,
         );
