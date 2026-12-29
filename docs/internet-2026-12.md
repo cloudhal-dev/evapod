@@ -84,7 +84,25 @@ WebSocket worked. The page was open for minutes and is off again.
 for minutes that there is no such name, and the browser found nothing although the site was up. The README now says
 so.
 
+## Does the CAA record protect?
+
+Yes, at Let's Encrypt. In the staging environment, with one agent and one account that had never got a certificate
+for the name:
+
+| The record names | What the authority did |
+|---|---|
+| another account | refused: "CAA record for ... prevents issuance" |
+| this account, one minute later | issued |
+
+Only the record was different. The agent showed the refusal in `evapod status`, and got the certificate by itself
+at its next try.
+
+**Look at what your DNS provider really answers.** Cloudflare says that, depending on the settings for its own
+certificates, it answers with [more CAA records](https://developers.cloudflare.com/ssl/edge-certificates/caa-records/)
+than its dashboard shows. One that names `letsencrypt.org` without an account would undo the protection. For our
+name, which does not go through Cloudflare, it announced that and then added none.
+
 ## Not measured yet
 
-The CAA record against a real authority. A relay with a real certificate: the gateway cannot order one for it yet. A
+A relay with a real certificate: the gateway cannot order one for it yet. A
 line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
