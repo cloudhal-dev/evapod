@@ -51,7 +51,7 @@ connected gets anything. Each also needs a certificate, and only the one that se
 | Changing rules | needs a restart of the agent | needs a restart too: evapod keeps the rules in the file and not at Cloudflare |
 | Starting with the machine | [services](service.md) for Linux and the Mac | the same ones; not tried with `cloudflared` yet |
 | Where your web server listens | `http://`, at a host and a port | the same |
-| Watching it | `evapod status`, also as JSON; no metrics for Prometheus yet | the same, and Cloudflare's dashboard |
+| Watching it | `evapod status`, also as JSON, [ends with an error when something needs a person](service.md#being-told-when-something-is-wrong); no metrics for Prometheus yet | the same, and Cloudflare's dashboard |
 | Login in front of a site | none, except the link of `evapod share` | Cloudflare Access |
 | Large attacks | what your server and its provider withstand | Cloudflare's network |
 | HTTP/3, IPv6 for visitors | no HTTP/3; IPv6 is not tested | both, from Cloudflare |
@@ -65,7 +65,7 @@ From this comparison, in the order of what harms somebody most who depends on ev
 2. Service files for systemd and launchd. *Done; on Linux tried with [a real restart](service.md#what-we-tried).*
 3. What to copy to be able to set up a lost gateway again. *Done and tried, but not yet with a new address.*
 4. `evapod status` as an alarm: an error when a certificate runs out, a site has no agent, or the DNS leads elsewhere. A line in the
-   log when a web server fails.
+   log when a web server fails. *[Done](service.md#being-told-when-something-is-wrong).*
 5. A clear sentence when UDP is blocked and the gateway has no relay.
 6. An agent that lets requests finish when it stops, and that reads its rules again without a pause.
 

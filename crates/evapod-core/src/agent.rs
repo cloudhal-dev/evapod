@@ -144,6 +144,7 @@ impl Agent {
                 served: served(&site.site.hostname),
                 certificate: site.certificate.state(),
                 caa: site.certificate.caa(),
+                origins_down: site.site.ingress.down(),
             })
             .collect();
         sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));

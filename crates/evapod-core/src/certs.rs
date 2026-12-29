@@ -46,6 +46,23 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
     Ok(Arc::new(config))
 }
 
+/// From when and until when a certificate is valid, in seconds since 1970.
+pub(crate) fn validity(certificate: &[u8]) -> anyhow::Result<(u64, u64)> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(certificate)?;
+    let seconds = |time: x509_parser::time::ASN1Time| u64::try_from(time.timestamp());
+    let validity = parsed.validity();
+    Ok((seconds(validity.not_before)?, seconds(validity.not_after)?))
+}
+
+/// Of the first certificate, which is the site's own.
+fn until(file: &Path) -> anyhow::Result<u64> {
+    let chain = transport::read_certificates(file)?;
+    let first = chain.first().context("no certificate")?;
+    let (_, until) =
+        validity(first).with_context(|| format!("cannot read the dates in {}", file.display()))?;
+    Ok(until)
+}
+
 /// For asking a server. It trusts the public authorities, and the one in `ca_file` too.
 pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
@@ -63,13 +80,19 @@ pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CertificateState {
-    Files,
+    /// The owner has to renew it, and then evapod has to start again.
+    Files {
+        /// In seconds since 1970.
+        until: u64,
+    },
     /// Not there yet.
     Ordered,
     /// From the authority, and renewed by itself.
     Issued {
         /// In seconds since 1970.
         until: u64,
+        /// If it is still this one then, renewing has failed for a long time.
+        late_at: u64,
         /// Why the last try to renew it failed.
         problem: Option<String>,
     },
@@ -81,7 +104,13 @@ pub enum CertificateState {
 #[derive(Debug)]
 pub struct HostCertificate {
     clients: Arc<ServerConfig>,
-    acme: Option<Acme>,
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Files { until: u64 },
+    Acme(Acme),
 }
 
 #[derive(Debug)]
@@ -128,14 +157,16 @@ impl HostCertificate {
         match config {
             CertificateConfig::Files(files) => Ok(Self {
                 clients: from_files(files, alpn)?,
-                acme: None,
+                source: Source::Files {
+                    until: until(&files.cert_file)?,
+                },
             }),
             CertificateConfig::Acme(config) => {
                 let shown = Arc::new(acme::Shown::default());
                 let keeper = acme::Keeper::new(hostname, config, shown.clone())?;
                 Ok(Self {
                     clients: with_resolver(Arc::new(ForClients(shown.clone())), alpn),
-                    acme: Some(Acme {
+                    source: Source::Acme(Acme {
                         check: for_checks(shown.clone()),
                         shown,
                         task: tokio::spawn(keeper.run()).abort_handle(),
@@ -145,13 +176,25 @@ impl HostCertificate {
         }
     }
 
+    fn acme(&self) -> Option<&Acme> {
+        match &self.source {
+            Source::Files { .. } => None,
+            Source::Acme(acme) => Some(acme),
+        }
+    }
+
     /// For `evapod status`.
     pub fn state(&self) -> CertificateState {
-        let Some(acme) = &self.acme else {
-            return CertificateState::Files;
+        let acme = match &self.source {
+            Source::Files { until } => return CertificateState::Files { until: *until },
+            Source::Acme(acme) => acme,
         };
         match acme.shown.progress() {
-            (Some(until), problem) if until > now() => CertificateState::Issued { until, problem },
+            (Some((until, late_at)), problem) if until > now() => CertificateState::Issued {
+                until,
+                late_at,
+                problem,
+            },
             (_, Some(problem)) => CertificateState::Problem(problem),
             (_, None) => CertificateState::Ordered,
         }
@@ -159,7 +202,7 @@ impl HostCertificate {
 
     /// The DNS record that lets only this evapod get certificates for the name.
     pub fn caa(&self) -> Option<String> {
-        self.acme.as_ref()?.shown.caa()
+        self.acme()?.shown.caa()
     }
 
     /// Picks the settings for one connection. The second value is true when the connection is a
@@ -173,8 +216,8 @@ impl HostCertificate {
 
     /// Whether there is one to show. Until the first order is done there is none.
     pub fn is_there(&self) -> bool {
-        let acme = self.acme.as_ref();
-        acme.is_none_or(|acme| acme.shown.certificate().is_some())
+        self.acme()
+            .is_none_or(|acme| acme.shown.certificate().is_some())
     }
 
     pub fn for_clients(&self) -> Arc<ServerConfig> {
@@ -183,7 +226,7 @@ impl HostCertificate {
 
     /// `None` if the certificate does not come from an authority.
     pub fn for_checks(&self) -> Option<Arc<ServerConfig>> {
-        Some(self.acme.as_ref()?.check.clone())
+        Some(self.acme()?.check.clone())
     }
 }
 

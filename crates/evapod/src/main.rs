@@ -85,11 +85,15 @@ enum Command {
     },
     /// On both: show how the running gateway or agent is doing
     ///
-    /// Ends with an error when nothing answers or the agent is not connected.
+    /// Ends with an error when nothing answers or when something needs a person: no agent, a certificate that
+    /// runs out, a name that leads elsewhere, a web server that does not answer.
     Status {
-        /// For programs
+        /// For programs. What needs a person is in `problems`
         #[arg(long)]
         json: bool,
+        /// Do not look where the names lead. For a machine that sees other addresses than visitors do
+        #[arg(long)]
+        no_dns: bool,
         config: PathBuf,
     },
     /// On both: create a secret key and print its public key
@@ -186,7 +190,11 @@ fn main() -> anyhow::Result<()> {
             let code = code.map(typed).transpose()?;
             runtime()?.block_on(share::share(&what, code.as_deref(), folder, public, hours))?;
         }
-        Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
+        Command::Status {
+            json,
+            no_dns,
+            config,
+        } => runtime()?.block_on(status::show(&config, json, !no_dns))?,
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
         Command::Guard {
             grace_ms,

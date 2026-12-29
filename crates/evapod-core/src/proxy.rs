@@ -13,11 +13,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use http::{
-    Method, Request, Response, StatusCode, Version,
-    header::CONTENT_TYPE,
-    uri::{Authority, Scheme},
-};
+use http::{Method, Request, Response, StatusCode, Version, header::CONTENT_TYPE, uri::Scheme};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
     body::{Body as _, Incoming},
@@ -49,6 +45,7 @@ use crate::{
     ingress::{Ingress, request_host},
     limits::{ConnectionCap, Place, WaitingRoom},
     link::{Shared, Visit, tell_nobody},
+    origin,
     splice::CHUNK,
     status::VisitorCounts,
     transport::POST_QUANTUM,
@@ -57,7 +54,6 @@ use crate::{
 type Body = BoxBody<Bytes, hyper::Error>;
 
 const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
-const ORIGIN_CONNECT: Duration = Duration::from_secs(5);
 /// Shorter than the 5 seconds after which a common origin (Node.js) closes an idle connection, so
 /// a request does not race with that close.
 const ORIGIN_IDLE: Duration = Duration::from_secs(4);
@@ -186,7 +182,7 @@ impl Proxy {
     pub fn new(limit: RequestLimit) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(ORIGIN_CONNECT));
+        connector.set_connect_timeout(Some(origin::CONNECT));
         connector.set_recv_buffer_size(Some(ORIGIN_BUFFER as usize));
         connector.set_send_buffer_size(Some(ORIGIN_BUFFER as usize));
         Self {
@@ -417,7 +413,7 @@ impl Proxy {
         };
         *request.uri_mut() = http::Uri::builder()
             .scheme(Scheme::HTTP)
-            .authority(origin.clone())
+            .authority(origin.authority().clone())
             .path_and_query(path)
             .build()?;
 
@@ -446,9 +442,18 @@ impl Proxy {
         });
 
         let (mut response, connection) = if request.body().is_end_stream() {
-            (self.origins.request(request).await?, None)
+            // With a body it can fail because the visitor left, so that says nothing about the origin.
+            let response = self.origins.request(request).await.map_err(|error| {
+                let error = anyhow::Error::from(error);
+                origin.failed(&site.hostname, &error);
+                error
+            })?;
+            (response, None)
         } else {
-            let (response, connection) = upload(request, origin).await?;
+            let tcp = origin.connect().await.inspect_err(|error| {
+                origin.failed(&site.hostname, error);
+            })?;
+            let (response, connection) = upload(request, tcp).await?;
             (response, Some(connection))
         };
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
@@ -492,13 +497,10 @@ impl Proxy {
 /// after the visitor has left. The answer ends when the connection is dropped.
 async fn upload(
     mut request: Request<Body>,
-    origin: &Authority,
+    tcp: TcpStream,
 ) -> anyhow::Result<(Response<Incoming>, AbortOnDropHandle<hyper::Result<()>>)> {
     let path = request.uri().path_and_query().cloned();
     *request.uri_mut() = path.context("a request without a path")?.into();
-    let tcp = timeout(ORIGIN_CONNECT, TcpStream::connect(origin.as_str()))
-        .await
-        .context("the origin did not accept a connection in time")??;
     tcp.set_nodelay(true)?;
     let socket = SockRef::from(&tcp);
     socket.set_recv_buffer_size(ORIGIN_BUFFER as usize)?;

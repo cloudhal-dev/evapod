@@ -14,6 +14,7 @@ use crate::{
     cloudflared::reach::Reach,
     config::BandwidthConfig,
     connector::Status,
+    origin::OriginDown,
     transport::{Connection, POST_QUANTUM, PeerKey},
 };
 
@@ -84,6 +85,7 @@ pub struct CloudflareReport {
 pub struct CloudflareSite {
     pub hostname: String,
     pub reach: Reach,
+    pub origins_down: Vec<OriginDown>,
 }
 
 /// How a connector is doing.
@@ -105,6 +107,7 @@ pub struct SiteReport {
     /// The DNS record that lets only this evapod's account at the certificate authority get
     /// certificates for the name. Nobody has looked whether it is there.
     pub caa: Option<String>,
+    pub origins_down: Vec<OriginDown>,
 }
 
 /// Visitor connections of one agent. Those that never finished their TLS handshake are in `now` only.

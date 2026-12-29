@@ -1,6 +1,7 @@
 //! A gateway, an agent, an origin and a visitor in one process, on loopback.
 
 use std::{
+    collections::HashSet,
     convert::Infallible,
     fs,
     net::SocketAddr,
@@ -875,6 +876,55 @@ async fn both_sides_tell_how_they_are_doing() {
     assert!(!a.sites[0].served);
     agent.stop().await;
     assert!(ask(&lab, "agent.key").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_server_that_does_not_answer_is_in_the_status() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    // One is not there, and one takes connections and closes them.
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closes = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, closes_at) = (gone.local_addr().unwrap(), closes.local_addr().unwrap());
+    drop(gone);
+    tokio::spawn(async move {
+        loop {
+            drop(closes.accept().await);
+        }
+    });
+    let mut config = lab.agent_config(&gateway);
+    for (path, origin) in [("/get", at), ("/post", at), ("/closes", closes_at)] {
+        config.sites[0].rules.push(IngressConfig {
+            path: path.into(),
+            origin: format!("http://{origin}"),
+        });
+    }
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let down = async || {
+        let Report::Agent(report) = ask(&lab, "agent.key").await.unwrap() else {
+            panic!("not an agent");
+        };
+        let down = report.sites[0].origins_down.clone();
+        let origins = down.into_iter().map(|down| down.origin);
+        origins.collect::<HashSet<_>>()
+    };
+    let visit = async |path: &str| {
+        let visit = lab.visit(gateway.visitor_address(), SITE, get(path));
+        visit.await.unwrap().0
+    };
+    assert_eq!(visit("/public").await, StatusCode::OK);
+    assert_eq!(visit("/unknown").await, StatusCode::NOT_FOUND);
+    assert_eq!(down().await, HashSet::new());
+    assert_eq!(visit("/closes").await, StatusCode::BAD_GATEWAY);
+    assert_eq!(down().await, HashSet::from([closes_at.to_string()]));
+    let upload = "POST /post HTTP/1.1\r\nhost: app.example.com\r\ncontent-length: 1\r\n\r\nx";
+    let answer = raw(&lab, gateway.visitor_address(), upload).await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let both = HashSet::from([closes_at.to_string(), at.to_string()]);
+    assert_eq!(down().await, both);
+    assert_eq!(visit("/get").await, StatusCode::BAD_GATEWAY);
+    assert_eq!(down().await, both);
 }
 
 /// Joins like the command does. The certificate is ours, so no authority is asked.

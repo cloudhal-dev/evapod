@@ -206,6 +206,7 @@ pub async fn run(
                 .map(|hostname| CloudflareSite {
                     hostname,
                     reach: Reach::Unknown,
+                    origins_down: Vec::new(),
                 })
                 .collect(),
             requests: 0,
@@ -240,6 +241,10 @@ impl Engine {
     fn tell(&self) -> CloudflareReport {
         let mut report = self.report.lock().expect("no panic while held").clone();
         report.requests = self.proxy.visitors().since_start;
+        for site in &mut report.sites {
+            let known = self.sites.get(&site.hostname);
+            site.origins_down = known.map(|site| site.ingress.down()).unwrap_or_default();
+        }
         report
     }
 
@@ -460,6 +465,7 @@ impl Engine {
         let CloudflareSite {
             hostname,
             reach: before,
+            ..
         } = &mut report.sites[number];
         if *before == reach {
             return;

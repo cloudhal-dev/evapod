@@ -99,6 +99,33 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.cloudhal-dev.ev
 It starts with the Mac, before anybody logs in. If the disk is encrypted with FileVault, somebody has to type the password
 after each restart first. A Mac that sleeps serves nobody.
 
+## Being told when something is wrong
+
+evapod sends no messages, but `evapod status` ends with an error when something needs a person, and says what:
+
+| | At the gateway | Next to your web server |
+|---|---|---|
+| evapod is not running, or not connected | yes | yes |
+| an agent is not connected (one that only shares a page may be away) | yes | |
+| the gateway does not allow a name | | yes |
+| there is no certificate, it could not be renewed for long, or one from files runs out within 14 days | for its relay | yes |
+| the name leads elsewhere in the DNS | | yes |
+| your web server did not answer a visitor, and is not back yet | | yes |
+
+So let the machine ask every five minutes. On Linux, a file `/etc/cron.d/evapod` with this line does it. `your-command` stands for
+whatever sends you a message, and gets the text:
+
+```text
+*/5 * * * * evapod text=$(/usr/local/bin/evapod status /var/lib/evapod/my-agent/agent.toml 2>&1 >/dev/null) || your-command "$text"
+```
+
+- **Right after a start** evapod may still be connecting. Act when it says the same thing twice.
+- **`--json`** gives the same list in `problems`, for a program.
+- **`--no-dns`** leaves out where the names lead. Use it if your network gives this machine other addresses than visitors get.
+- A machine that is off tells nobody. So let another one open your site from time to time.
+- evapod learns that a web server does not answer when a visitor comes, and then looks every ten seconds whether it is back. One that
+  takes a request and never answers it does not count.
+
 ## What to keep a copy of
 
 Copies must be encrypted or in a place that only you can read.

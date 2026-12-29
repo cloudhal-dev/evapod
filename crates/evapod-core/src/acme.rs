@@ -125,6 +125,8 @@ struct State {
     /// The answer for a check that is under way.
     check: Option<Arc<CertifiedKey>>,
     until: u64,
+    /// See [`certs::CertificateState::Issued`].
+    late_at: u64,
     problem: Option<String>,
     caa: Option<String>,
 }
@@ -142,11 +144,15 @@ impl Shown {
         self.change(|state| state.check.clone())
     }
 
-    /// Until when the certificate is valid, in seconds since 1970, and what went wrong last.
-    pub fn progress(&self) -> (Option<u64>, Option<String>) {
+    /// Until when the certificate is valid and from when on that is alarming, in seconds since 1970, and
+    /// what went wrong last.
+    pub fn progress(&self) -> (Option<(u64, u64)>, Option<String>) {
         self.change(|state| {
-            let until = state.certificate.is_some().then_some(state.until);
-            (until, state.problem.clone())
+            let times = (state.until, state.late_at);
+            (
+                state.certificate.is_some().then_some(times),
+                state.problem.clone(),
+            )
         })
     }
 
@@ -164,6 +170,8 @@ impl Shown {
         self.change(|state| {
             state.certificate = Some(certificate.key.clone());
             state.until = certificate.not_after;
+            // The first try is at a sixth at the latest.
+            state.late_at = certificate.renew_at(1.0 / 3.0);
         });
     }
 }
@@ -625,10 +633,7 @@ impl Certificate {
         let key = PrivateKeyDer::from_pem_slice(pem).context("no key")?;
         let chain: Vec<_> = CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>()?;
         let first = chain.first().context("no certificate")?;
-        let (_, parsed) = x509_parser::parse_x509_certificate(first)?;
-        let seconds = |time: x509_parser::time::ASN1Time| u64::try_from(time.timestamp());
-        let not_before = seconds(parsed.validity().not_before)?;
-        let not_after = seconds(parsed.validity().not_after)?;
+        let (not_before, not_after) = certs::validity(first)?;
         ensure!(not_before < not_after, "it is never valid");
         Ok(Self {
             key: CertifiedKey::from_der(chain, key, &crypto_provider())?.into(),
@@ -1021,6 +1026,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let expected = crate::certs::CertificateState::Issued {
             until: now as u64 + 8000,
+            late_at: now as u64 + 7100,
             problem: None,
         };
         assert_eq!(site.state(), expected);

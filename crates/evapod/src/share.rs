@@ -166,7 +166,7 @@ fn stage(report: &AgentReport) -> Stage {
     }
     for site in &report.sites {
         match &site.certificate {
-            CertificateState::Files | CertificateState::Issued { .. } => {}
+            CertificateState::Files { .. } | CertificateState::Issued { .. } => {}
             CertificateState::Ordered => return Stage::Certificate,
             CertificateState::Problem(problem) => return Stage::NoCertificate(problem.clone()),
         }
@@ -195,7 +195,7 @@ async fn tell(socket: PathBuf, config: EvapodConfig, origin: String, public: boo
             Stage::Certificate => eprintln!("Waiting for the certificate ..."),
             Stage::NoCertificate(problem) => {
                 eprintln!("No certificate yet, trying again later: {problem}");
-                eprint!("{}", crate::status::where_names_point(&config).await);
+                eprint!("{}", crate::status::where_names_point(&config).await.0);
             }
             Stage::Ready if was_ready => eprintln!("Shared again."),
             Stage::Ready => {
@@ -274,6 +274,7 @@ mod tests {
                 served: false,
                 certificate: CertificateState::Ordered,
                 caa: None,
+                origins_down: vec![],
             }],
             visitors: VisitorCounts::default(),
             bandwidth: BandwidthConfig::default(),
@@ -287,6 +288,7 @@ mod tests {
         assert_eq!(stage(&report), Stage::NoCertificate("x".into()));
         report.sites[0].certificate = CertificateState::Issued {
             until: 1,
+            late_at: 1,
             problem: Some("not renewed".into()),
         };
         assert_eq!(stage(&report), Stage::Ready);
