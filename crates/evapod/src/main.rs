@@ -23,7 +23,7 @@ use evapod_core::{
     limits::raise_open_files,
     proxy::MAX_REQUESTS,
     state::State,
-    transport::PeerKey,
+    transport::{self, PeerKey},
 };
 use tokio::{signal, sync::watch};
 use tokio_util::sync::CancellationToken;
@@ -64,8 +64,8 @@ enum Command {
     Run { config: PathBuf },
     /// On your machine: show a local port to others until you press Ctrl-C
     ///
-    /// The address stays the same the next time. It is random but NOT a secret: every certificate is
-    /// published, with the name in it. Whoever finds the address can see what you share.
+    /// It prints a link, and only those who have it can see the page. The next time the address is the same and
+    /// the link is new, so an old one opens nothing.
     Share {
         /// A port on this machine, or a web server such as http://127.0.0.1:3000
         what: String,
@@ -75,6 +75,13 @@ enum Command {
         /// Where the address and its certificate are kept [default: .evapod/share in your home]
         #[arg(long)]
         folder: Option<PathBuf>,
+        /// Let in everybody who has the address, without a link. Strangers find it within a second: every
+        /// certificate is published, with the name in it
+        #[arg(long)]
+        public: bool,
+        /// It ends by itself after this time
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=168))]
+        hours: u32,
     },
     /// On both: show how the running gateway or agent is doing
     ///
@@ -145,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     let Arguments { command } = Arguments::parse();
     let usual = match command {
         // It says itself how it is doing.
-        Command::Share { .. } => "error",
+        Command::Share { .. } => &format!("error,{}", transport::HARMLESS_ERRORS),
         _ => "warn,evapod=info,evapod_core=info,cloudflared=info",
     };
     tracing_subscriber::fmt()
@@ -169,9 +176,15 @@ fn main() -> anyhow::Result<()> {
         Command::Run { config } => {
             runtime()?.block_on(run(config::load(&config)?, std::future::pending()))?;
         }
-        Command::Share { what, code, folder } => {
+        Command::Share {
+            what,
+            code,
+            folder,
+            public,
+            hours,
+        } => {
             let code = code.map(typed).transpose()?;
-            runtime()?.block_on(share::share(&what, code.as_deref(), folder))?;
+            runtime()?.block_on(share::share(&what, code.as_deref(), folder, public, hours))?;
         }
         Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
@@ -350,6 +363,7 @@ fn ask_for_files(needed: usize) {
 }
 
 /// Runs the connector until a signal comes. `meanwhile` goes on next to it.
+/// Until a signal comes, `meanwhile` ends, or the connector gives up.
 async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow::Result<()> {
     // With `cloudflared`, each request also has a connection from there.
     ask_for_files(2 * MAX_REQUESTS);
@@ -365,7 +379,7 @@ async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow
     tokio::select! {
         result = &mut connector => return result,
         result = stop_signal() => result?,
-        () = async { meanwhile.await; std::future::pending().await } => {}
+        () = meanwhile => {}
     }
     stop.cancel();
     connector.await

@@ -28,6 +28,7 @@ use evapod_core::{
     connector::Status,
     gateway::Gateway,
     join, keys,
+    link::{LinkKey, Shared},
     state::State,
     status::{self, Report},
     transport::{self, Endpoint, PeerKey, RelayUrl, Way},
@@ -233,6 +234,7 @@ impl Lab {
                     path: "/public".into(),
                     origin: format!("http://{}", self.origin),
                 }],
+                shared: None,
             }],
         }
     }
@@ -332,6 +334,69 @@ async fn a_visitor_reaches_the_origin_and_only_what_the_rules_name() {
         error.contains("UnrecognizedName") || error.contains("UnrecognisedName"),
         "{error}"
     );
+
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// The origin answers with what it sees, so an answer without `path:` did not come from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_visitors_with_the_link_reach_the_origin() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    let link = LinkKey::generate().unwrap();
+    config.sites[0].shared = Some(Shared::WithLink(link.clone()));
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+
+    let websocket = |request: http::request::Builder| {
+        request
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+    };
+    for request in [
+        get("/public/page"),
+        get("/public/page").header("cookie", "__Host-evapod=guess"),
+        get("/private"),
+        get("/.evapod/guess"),
+        get("/.evapod/"),
+        websocket(get("/public/stuck")),
+        get("/public/page").method("POST"),
+    ] {
+        let (status, text) = lab.visit(address, SITE, request).await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(!text.contains("path:"), "{text}");
+    }
+
+    let tls = lab.handshake(address, SITE).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    // Programs that send messages add such things to a link.
+    let opened = get(&format!("{}?from=chat", link.path()));
+    let opened = opened.body(Empty::<Bytes>::new()).unwrap();
+    let opened = sender.send_request(opened).await.unwrap();
+    assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+    assert_eq!(opened.headers()["location"], "/");
+    let cookie = opened.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+    let key = cookie.split_once('=').unwrap().1;
+
+    let request = get("/public/page").header("cookie", format!("a=1; {cookie}; b=2"));
+    let (status, seen) = lab.visit(address, SITE, request).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen.contains("cookie: a=1; b=2\n"), "{seen}");
+    assert!(!seen.contains(key), "{seen}");
+    let request = websocket(get("/public/stuck")).header("cookie", cookie);
+    let request = request.header("origin", "https://other.example.com");
+    let (status, _) = lab.visit(address, SITE, request).await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let request = websocket(get("/public/stuck")).header("cookie", cookie);
+    let (status, _) = lab.visit(address, SITE, request).await.unwrap();
+    assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
 
     agent.stop().await;
     gateway.shutdown().await;
