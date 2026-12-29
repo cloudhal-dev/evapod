@@ -448,7 +448,7 @@ impl Engine {
                         next[number] = Next::Ask(
                             Instant::now()
                                 + match reach {
-                                    Reach::Here => self.timing.check_again,
+                                    Reach::Here | Reach::Guarded(_) => self.timing.check_again,
                                     _ => self.timing.check_soon,
                                 },
                         );
@@ -473,6 +473,10 @@ impl Engine {
         match &reach {
             Reach::No(why) => warn!(site = hostname, why, "visitors do not arrive here"),
             Reach::Here => info!(site = hostname, "visitors arrive here"),
+            Reach::Guarded(guard) => info!(
+                site = hostname,
+                guard, "nobody can see whether visitors arrive"
+            ),
             Reach::Unknown => info!(site = hostname, "the tunnel has an entry for this name now"),
         }
         *before = reach;

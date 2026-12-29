@@ -108,23 +108,32 @@ evapod sends no messages, but `evapod status` ends with an error when something 
 | evapod is not running, or not connected | yes | yes |
 | an agent is not connected (one that only shares a page may be away) | yes | |
 | the gateway does not allow a name | | yes |
-| there is no certificate, it could not be renewed for long, or one from files runs out within 14 days | for its relay | yes |
+| there is no certificate, or evapod could not renew it for long | for its relay | yes |
+| a certificate from files runs out within 14 days, or is in the last third of a short life | for its relay | yes |
 | the name leads elsewhere in the DNS | | yes |
-| your web server did not answer a visitor, and is not back yet | | yes |
+| your web server took no connection after a visitor came, and still takes none | | yes |
 
-So let the machine ask every five minutes. On Linux, a file `/etc/cron.d/evapod` with this line does it. `your-command` stands for
-whatever sends you a message, and gets the text:
+So let the machine ask every five minutes. On Linux, a file `/etc/cron.d/evapod` with this line does it. Right after a start evapod
+may still be connecting, so it asks again after a minute before it says anything. `/path/to/your-command` stands for whatever
+sends you a message. It gets the text, and gets it again every five minutes until all is well:
 
 ```text
-*/5 * * * * evapod text=$(/usr/local/bin/evapod status /var/lib/evapod/my-agent/agent.toml 2>&1 >/dev/null) || your-command "$text"
+*/5 * * * * evapod /usr/local/bin/evapod status /var/lib/evapod/my-agent/agent.toml >/dev/null 2>&1 || sleep 60; text=$(/usr/local/bin/evapod status /var/lib/evapod/my-agent/agent.toml 2>&1 >/dev/null) || /path/to/your-command "$text"
 ```
 
-- **Right after a start** evapod may still be connecting. Act when it says the same thing twice.
-- **`--json`** gives the same list in `problems`, for a program.
+- **`--standby`** is for an agent that waits while another one serves, such as [before a move](moving.md). It gets no certificate from an
+  authority until the name leads to it, and that is no fault.
 - **`--no-dns`** leaves out where the names lead. Use it if your network gives this machine other addresses than visitors get.
-- A machine that is off tells nobody. So let another one open your site from time to time.
-- evapod learns that a web server does not answer when a visitor comes, and then looks every ten seconds whether it is back. One that
-  takes a request and never answers it does not count.
+- **`--json`** gives the same list in `problems`, for a program. `about` stays the same as long as a problem lasts; `what` can
+  contain how long it has lasted.
+
+What it does not notice:
+
+- A machine that is off tells nobody. So let another one open your site from time to time. That also finds most of the following.
+- A web server that takes a request and then never answers, closes the connection or answers with an error of its own. When a visitor
+  got no answer, there is a line in the log, at most one an hour.
+- An old IPv6 address of your site in the DNS, if evapod knows the gateway only by its IPv4 address. The text shows both.
+- With Cloudflare, whether visitors arrive behind a login: evapod's own question does not get through it either.
 
 ## What to keep a copy of
 

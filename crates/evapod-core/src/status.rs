@@ -148,7 +148,10 @@ pub fn socket(configured: Option<&Path>, secret_file: &Path) -> PathBuf {
 /// Text without characters that a terminal obeys. Some of what we show comes from the other side of a
 /// connection, which could otherwise change what is seen on the screen.
 pub fn plain(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    // The others change the direction of what follows, and so what a person reads.
+    let turns = |c| matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let is_fine = |c: &char| !c.is_control() && !turns(*c);
+    text.chars().filter(is_fine).collect()
 }
 
 /// How long one question may take, so that somebody who does not read cannot block the others.

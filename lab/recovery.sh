@@ -4,7 +4,7 @@
 source "$(dirname "$0")/common.sh"
 ROUNDS=${1:-5}; ONLY=${2:-}
 setup
-cc -O2 -dynamiclib -o "$RUN/netwatch.dylib" "$LAB/netwatch.c"
+build_netwatch
 SHIM="NETWATCH_CUT=$RUN/cut NETWATCH_CUT_PORT=7443 DYLD_INSERT_LIBRARIES=$RUN/netwatch.dylib"
 start_origin; start_gateway; start_agent $SHIM
 sleep 1

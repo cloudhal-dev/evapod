@@ -879,21 +879,38 @@ async fn both_sides_tell_how_they_are_doing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_web_server_that_does_not_answer_is_in_the_status() {
+async fn a_web_server_that_takes_no_connections_is_in_the_status() {
     let lab = Lab::new().await;
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
-    // One is not there, and one takes connections and closes them.
-    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Two are not there. One closes each connection at once, and one does when it has read the request, as
+    // many web servers do with a request that they do not like.
+    let gone = [
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let gone = gone.map(|listener| listener.local_addr().unwrap());
     let closes = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (at, closes_at) = (gone.local_addr().unwrap(), closes.local_addr().unwrap());
-    drop(gone);
+    let reads = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closes_at = closes.local_addr().unwrap();
+    let reads_at = reads.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
             drop(closes.accept().await);
         }
     });
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = reads.accept().await.unwrap();
+            tokio::spawn(async move { stream.read(&mut [0; 1024]).await });
+        }
+    });
     let mut config = lab.agent_config(&gateway);
-    for (path, origin) in [("/get", at), ("/post", at), ("/closes", closes_at)] {
+    for (path, origin) in [
+        ("/get", gone[0]),
+        ("/post", gone[1]),
+        ("/closes", closes_at),
+        ("/reads", reads_at),
+    ] {
         config.sites[0].rules.push(IngressConfig {
             path: path.into(),
             origin: format!("http://{origin}"),
@@ -915,16 +932,25 @@ async fn a_web_server_that_does_not_answer_is_in_the_status() {
     };
     assert_eq!(visit("/public").await, StatusCode::OK);
     assert_eq!(visit("/unknown").await, StatusCode::NOT_FOUND);
-    assert_eq!(down().await, HashSet::new());
-    assert_eq!(visit("/closes").await, StatusCode::BAD_GATEWAY);
-    assert_eq!(down().await, HashSet::from([closes_at.to_string()]));
-    let upload = "POST /post HTTP/1.1\r\nhost: app.example.com\r\ncontent-length: 1\r\n\r\nx";
-    let answer = raw(&lab, gateway.visitor_address(), upload).await;
-    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
-    let both = HashSet::from([closes_at.to_string(), at.to_string()]);
-    assert_eq!(down().await, both);
+    assert_eq!(visit("/reads").await, StatusCode::BAD_GATEWAY);
     assert_eq!(visit("/get").await, StatusCode::BAD_GATEWAY);
-    assert_eq!(down().await, both);
+    for path in ["/post", "/closes", "/reads"] {
+        let upload = format!("POST {path} HTTP/1.1\r\nhost: {SITE}\r\ncontent-length: 1\r\n\r\nx");
+        let answer = raw(&lab, gateway.visitor_address(), &upload).await;
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    }
+    let expected: HashSet<_> = [gone[0], gone[1], closes_at]
+        .map(|at| at.to_string())
+        .into();
+    let told = async {
+        while down().await != expected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(PATIENCE, told).await.unwrap();
+    // Longer than a look takes.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(down().await, expected);
 }
 
 /// Joins like the command does. The certificate is ours, so no authority is asked.

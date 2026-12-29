@@ -122,6 +122,12 @@ $(tail -n +2 <<<"$TRANSPORT")}
 EOF
 }
 
+# Cuts and watches the network of one process. On Linux it would cut nothing, and the result would look good.
+build_netwatch() {
+  [ "$(uname)" = Darwin ] || { echo "this part needs a Mac" >&2; exit 1; }
+  cc -O2 -dynamiclib -o "$RUN/netwatch.dylib" "$LAB/netwatch.c" || exit 1
+}
+
 wait_for() { # <file> <text>
   for _ in $(seq 300); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done
   echo "no \"$2\" in $1:" >&2; tail -5 "$1" >&2; exit 1

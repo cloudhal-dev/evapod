@@ -11,7 +11,7 @@ case $MODE in
   direct) start_agent ;;
   refused) start_agent sandbox-exec -f "$LAB/no-udp.sb" ;;
   dropped)
-    cc -O2 -dynamiclib -o "$RUN/netwatch.dylib" "$LAB/netwatch.c"
+    build_netwatch
     touch "$RUN/block"
     start_agent NETWATCH_BLOCK="$RUN/block" DYLD_INSERT_LIBRARIES="$RUN/netwatch.dylib" ;;
 esac

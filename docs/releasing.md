@@ -58,15 +58,16 @@ A command, an option or a field of a configuration file goes away in two steps: 
 accepts it, and a later one, a minor version, takes it out. The protocol has its own rule: a gateway speaks the version before
 its own for at least six months (RFC 0001, section 11), so update the gateway first.
 
-There is no calendar. A release comes when its milestone is empty, and for a high or critical security defect within 72 hours.
+There is no calendar. A release comes when nothing is left in its milestone but the release itself, and for a high or critical security defect within 72 hours.
 Only the newest one gets repairs.
 
 [CHANGELOG.md](../CHANGELOG.md) is written by hand, in words for people who use evapod, with the change itself. The section of a
-version becomes the text of its release.
+version becomes the text of its release, where only whole addresses work as links.
 
 ## Making a release
 
-1. With one pull request, set the version in `Cargo.toml` and turn "Unreleased" in `CHANGELOG.md` into `## 0.1.0 (2027-01-31)`.
+1. With one pull request, set the version in `Cargo.toml` and `Cargo.lock` and turn "Unreleased" in `CHANGELOG.md` into
+   `## 0.1.0 (2027-01-31)`. The checks fail when the changelog says nothing about the version, because a tag cannot be repaired.
 2. Tag that commit on `main` and push the tag. A tag cannot be moved or deleted afterwards.
 
    ```bash

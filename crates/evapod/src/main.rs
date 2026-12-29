@@ -94,6 +94,10 @@ enum Command {
         /// Do not look where the names lead. For a machine that sees other addresses than visitors do
         #[arg(long)]
         no_dns: bool,
+        /// This agent stands by while another one serves, so it has no certificate from an authority yet, and
+        /// the names lead elsewhere
+        #[arg(long)]
+        standby: bool,
         config: PathBuf,
     },
     /// On both: create a secret key and print its public key
@@ -193,8 +197,12 @@ fn main() -> anyhow::Result<()> {
         Command::Status {
             json,
             no_dns,
+            standby,
             config,
-        } => runtime()?.block_on(status::show(&config, json, !no_dns))?,
+        } => {
+            let expected = status::Expected { no_dns, standby };
+            runtime()?.block_on(status::show(&config, json, expected))?;
+        }
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
         Command::Guard {
             grace_ms,

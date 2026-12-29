@@ -16,8 +16,6 @@ use serde::Serialize;
 use tokio::{net::lookup_host, task::JoinSet, time::timeout};
 
 const LOOKUP: Duration = Duration::from_secs(3);
-/// So long before a certificate from files runs out, somebody should renew it.
-const RUNS_OUT: u64 = 14 * 24 * 60 * 60;
 
 /// Something that does not get well by itself, or has not for too long.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -44,8 +42,17 @@ struct Told<'a> {
     problems: &'a [Problem],
 }
 
+/// What the owner knows and evapod does not.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Expected {
+    /// This machine sees other addresses than visitors do.
+    pub no_dns: bool,
+    /// Another agent serves. Until this one does, it gets no certificate from an authority.
+    pub standby: bool,
+}
+
 /// An error when nothing answers or when something needs a person, so that a script can tell.
-pub async fn show(file: &Path, as_json: bool, look_at_dns: bool) -> anyhow::Result<()> {
+pub async fn show(file: &Path, as_json: bool, expected: Expected) -> anyhow::Result<()> {
     let config = config::load_either(file)?;
     let (socket, secret) = match &config {
         Config::Gateway(config) => (&config.status_socket, &config.secret_key_file),
@@ -59,9 +66,10 @@ pub async fn show(file: &Path, as_json: bool, look_at_dns: bool) -> anyhow::Resu
         Config::Gateway(config) => config.join.as_ref().and_then(|j| j.share_domain.as_deref()),
         Config::Agent(_) => None,
     };
-    let mut problems = problems(&report, share_domain, now());
+    let mut problems = problems(&report, share_domain, expected.standby, now());
     let mut names = None;
-    if look_at_dns
+    if !expected.no_dns
+        && !expected.standby
         && let Config::Agent(config) = &config
         && let ConnectorConfig::Evapod(config) = &config.connector
     {
@@ -75,7 +83,7 @@ pub async fn show(file: &Path, as_json: bool, look_at_dns: bool) -> anyhow::Resu
             report: &report,
             problems,
         };
-        println!("{}", serde_json::to_string_pretty(&told)?);
+        println!("{}", escaped(&serde_json::to_string_pretty(&told)?));
     } else {
         print!("{}{}", in_words(&report, now()), names.unwrap_or_default());
     }
@@ -83,6 +91,20 @@ pub async fn show(file: &Path, as_json: bool, look_at_dns: bool) -> anyhow::Resu
         bail!(list(&problems));
     }
     Ok(())
+}
+
+/// JSON allows some characters in a text that a terminal takes as commands. In JSON they can only be in a
+/// text, so there is another way to write each.
+fn escaped(json: &str) -> String {
+    let mut text = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c != '\n' && plain(c.encode_utf8(&mut [0; 4])).is_empty() {
+            text += &format!("\\u{:04x}", u32::from(c));
+        } else {
+            text.push(c);
+        }
+    }
+    text
 }
 
 fn list(problems: &[Problem]) -> String {
@@ -95,7 +117,7 @@ fn list(problems: &[Problem]) -> String {
 }
 
 /// `share_domain` is the gateway's. An agent that shares a page comes and goes.
-fn problems(report: &Report, share_domain: Option<&str>, now: u64) -> Vec<Problem> {
+fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64) -> Vec<Problem> {
     let mut found = Vec::new();
     match report {
         Report::Gateway(report) => {
@@ -127,7 +149,10 @@ fn problems(report: &Report, share_domain: Option<&str>, now: u64) -> Vec<Proble
                         "the gateway does not send its visitors here. Its owner has to allow the name",
                     ));
                 }
-                found.extend(of_certificate(name, &site.certificate, now));
+                let is_its_own = matches!(site.certificate, CertificateState::Files { .. });
+                if is_its_own || !standby {
+                    found.extend(of_certificate(name, &site.certificate, now));
+                }
                 found.extend(of_origins(name, &site.origins_down, now));
             }
         }
@@ -162,8 +187,8 @@ fn of_health(what: &str, health: &Health, now: u64) -> Option<Problem> {
 
 fn of_certificate(name: &str, state: &CertificateState, now: u64) -> Option<Problem> {
     let what = match state {
-        CertificateState::Files { until } if *until > now + RUNS_OUT => return None,
-        CertificateState::Files { until } => format!(
+        CertificateState::Files { late_at, .. } if *late_at > now => return None,
+        CertificateState::Files { until, .. } => format!(
             "the certificate {}. Renew the files and start evapod again",
             runs_out(*until, now)
         ),
@@ -294,7 +319,7 @@ fn certificate(
 
 fn certificate_state(state: &CertificateState, now: u64) -> String {
     match state {
-        CertificateState::Files { until } => {
+        CertificateState::Files { until, .. } => {
             format!("from files, {}", runs_out(*until, now))
         }
         CertificateState::Ordered => "not there yet".into(),
@@ -332,6 +357,9 @@ fn cloudflare(text: &mut String, report: &CloudflareReport, now: u64) -> std::fm
         let reach = match &site.reach {
             Reach::Unknown => "nobody has looked yet whether visitors arrive here".into(),
             Reach::Here => "visitors arrive here".into(),
+            Reach::Guarded(guard) => {
+                format!("evapod cannot see whether visitors arrive here: {guard}")
+            }
             Reach::No(why) => format!("visitors do NOT arrive here: {why}"),
         };
         writeln!(text, "\n{}\n  {reach}", site.hostname)?;
@@ -450,7 +478,8 @@ fn compare(site: &BTreeSet<IpAddr>, gateway: &BTreeSet<IpAddr>) -> String {
         all.join(", ")
     };
     if site.is_empty() {
-        "points nowhere; it needs a record with the gateway's address".into()
+        "points nowhere, or the DNS does not answer; it needs a record with the gateway's address"
+            .into()
     } else if gateway.is_empty() {
         format!("points to {}; the gateway's address is unknown", list(site))
     } else if site.is_subset(gateway) {
@@ -465,10 +494,13 @@ fn compare(site: &BTreeSet<IpAddr>, gateway: &BTreeSet<IpAddr>) -> String {
 }
 
 async fn addresses(name: &str) -> BTreeSet<IpAddr> {
-    match timeout(LOOKUP, lookup_host(name)).await {
-        Ok(Ok(found)) => found.map(|address| address.ip().to_canonical()).collect(),
-        _ => BTreeSet::new(),
+    // One lost packet is no reason to wake somebody up.
+    for _ in 0..2 {
+        if let Ok(Ok(found)) = timeout(LOOKUP, lookup_host(name)).await {
+            return found.map(|address| address.ip().to_canonical()).collect();
+        }
     }
+    BTreeSet::new()
 }
 
 #[cfg(test)]
@@ -645,7 +677,7 @@ mod tests {
 
     /// What needs a person at the time `now`, in one text.
     fn needs(report: Report, now: u64) -> String {
-        let problems = problems(&report, Some("share.example.com"), now);
+        let problems = problems(&report, Some("share.example.com"), false, now);
         let lines = problems.iter().map(|problem| {
             let about = problem.about.as_deref().unwrap_or("everything");
             format!("{about}: {}\n", problem.what)
@@ -656,9 +688,12 @@ mod tests {
     const DAY: u64 = 86400;
 
     #[test]
-    fn a_certificate_from_files_needs_a_person_two_weeks_before_it_runs_out() {
+    fn a_certificate_from_files_needs_a_person_when_it_is_late() {
         let needs = |now| {
-            let site = site(CertificateState::Files { until: 100 * DAY });
+            let site = site(CertificateState::Files {
+                until: 100 * DAY,
+                late_at: 86 * DAY,
+            });
             needs(Report::Agent(agent_with(site)), now)
         };
         assert_eq!(needs(85 * DAY), "");
@@ -699,8 +734,10 @@ mod tests {
 
     #[test]
     fn a_site_that_nobody_serves_needs_a_person() {
-        let files = || CertificateState::Files { until: 100 * DAY };
-        let mut report = agent_with(site(files()));
+        let mut report = agent_with(site(CertificateState::Files {
+            until: 100 * DAY,
+            late_at: 86 * DAY,
+        }));
         report.sites[0].served = false;
         report.sites[0].origins_down = vec![OriginDown {
             origin: "127.0.0.1:3000".into(),
@@ -770,10 +807,14 @@ mod tests {
 
     #[test]
     fn a_site_that_visitors_do_not_reach_through_cloudflare_needs_a_person() {
-        let reaches = [Reach::Unknown, Reach::Here, Reach::No("no address".into())];
-        let sites = reaches
-            .into_iter()
-            .zip(["a.example", "b.example", "c.example"]);
+        let reaches = [
+            Reach::Unknown,
+            Reach::Here,
+            Reach::No("no address".into()),
+            Reach::Guarded("a login".into()),
+        ];
+        let names = ["a.example", "b.example", "c.example", "d.example"];
+        let sites = reaches.into_iter().zip(names);
         let sites = sites.map(|(reach, name)| CloudflareSite {
             hostname: name.into(),
             reach,
@@ -801,7 +842,7 @@ mod tests {
     #[test]
     fn a_program_finds_what_needs_a_person_next_to_the_report() {
         let report = Report::Agent(agent_with(site(CertificateState::Ordered)));
-        let problems = problems(&report, None, 0);
+        let problems = problems(&report, None, false, 0);
         let told = Told {
             report: &report,
             problems: &problems,
@@ -811,6 +852,28 @@ mod tests {
         assert_eq!(json["sites"][0]["hostname"], "app.example.com");
         assert_eq!(json["problems"][0]["about"], "app.example.com");
         assert_eq!(json["problems"][0]["what"], "there is no certificate yet");
+    }
+
+    #[test]
+    fn an_agent_that_stands_by_needs_no_certificate_from_an_authority() {
+        let needs = |certificate| {
+            let report = Report::Agent(agent_with(site(certificate)));
+            problems(&report, None, true, 10).len()
+        };
+        assert_eq!(needs(CertificateState::Problem("another one".into())), 0);
+        assert_eq!(needs(CertificateState::Ordered), 0);
+        // This one would be missing on the day on which it has to serve.
+        let (until, late_at) = (20, 5);
+        assert_eq!(needs(CertificateState::Files { until, late_at }), 1);
+    }
+
+    #[test]
+    fn json_cannot_write_to_the_terminal() {
+        let text = "a\u{9b}31m\u{7f}\u{202e}\u{1b}\nü";
+        let json = escaped(&serde_json::to_string_pretty(&[text]).unwrap());
+        let shown = json.replace('\n', "");
+        assert_eq!(plain(&shown), shown, "{json:?}");
+        assert_eq!(serde_json::from_str::<Vec<String>>(&json).unwrap(), [text]);
     }
 
     /// Reasons can be in the words of somebody else.

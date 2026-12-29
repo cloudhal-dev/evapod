@@ -49,18 +49,25 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
 /// From when and until when a certificate is valid, in seconds since 1970.
 pub(crate) fn validity(certificate: &[u8]) -> anyhow::Result<(u64, u64)> {
     let (_, parsed) = x509_parser::parse_x509_certificate(certificate)?;
-    let seconds = |time: x509_parser::time::ASN1Time| u64::try_from(time.timestamp());
+    // A date before 1970 is odd and no reason to refuse it: it says "since ever".
+    let seconds = |time: x509_parser::time::ASN1Time| time.timestamp().max(0) as u64;
     let validity = parsed.validity();
-    Ok((seconds(validity.not_before)?, seconds(validity.not_after)?))
+    Ok((seconds(validity.not_before), seconds(validity.not_after)))
 }
 
+/// Two weeks before the end somebody should renew it, or in the last third of a short life.
+const RENEW: u64 = 14 * 24 * 60 * 60;
+
 /// Of the first certificate, which is the site's own.
-fn until(file: &Path) -> anyhow::Result<u64> {
+fn dates(file: &Path) -> anyhow::Result<Source> {
     let chain = transport::read_certificates(file)?;
     let first = chain.first().context("no certificate")?;
-    let (_, until) =
+    let (from, until) =
         validity(first).with_context(|| format!("cannot read the dates in {}", file.display()))?;
-    Ok(until)
+    Ok(Source::Files {
+        until,
+        late_at: until - RENEW.min(until.saturating_sub(from) / 3),
+    })
 }
 
 /// For asking a server. It trusts the public authorities, and the one in `ca_file` too.
@@ -84,6 +91,8 @@ pub enum CertificateState {
     Files {
         /// In seconds since 1970.
         until: u64,
+        /// When it is time to renew it.
+        late_at: u64,
     },
     /// Not there yet.
     Ordered,
@@ -109,7 +118,7 @@ pub struct HostCertificate {
 
 #[derive(Debug)]
 enum Source {
-    Files { until: u64 },
+    Files { until: u64, late_at: u64 },
     Acme(Acme),
 }
 
@@ -157,9 +166,7 @@ impl HostCertificate {
         match config {
             CertificateConfig::Files(files) => Ok(Self {
                 clients: from_files(files, alpn)?,
-                source: Source::Files {
-                    until: until(&files.cert_file)?,
-                },
+                source: dates(&files.cert_file)?,
             }),
             CertificateConfig::Acme(config) => {
                 let shown = Arc::new(acme::Shown::default());
@@ -186,7 +193,12 @@ impl HostCertificate {
     /// For `evapod status`.
     pub fn state(&self) -> CertificateState {
         let acme = match &self.source {
-            Source::Files { until } => return CertificateState::Files { until: *until },
+            Source::Files { until, late_at } => {
+                return CertificateState::Files {
+                    until: *until,
+                    late_at: *late_at,
+                };
+            }
             Source::Acme(acme) => acme,
         };
         match acme.shown.progress() {
@@ -291,6 +303,36 @@ mod tests {
         }
         let group = server.negotiated_key_exchange_group()?;
         Some(group.name())
+    }
+
+    #[test]
+    fn a_certificate_from_files_is_late_in_the_last_two_weeks_or_the_last_third() {
+        const DAY: i64 = 86400;
+        let dates = |from: i64, until: i64| {
+            let folder = tempfile::tempdir().unwrap();
+            let mut params = rcgen::CertificateParams::new(["a.example".to_owned()]).unwrap();
+            let date = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+            (params.not_before, params.not_after) = (date(from), date(until));
+            let key = rcgen::KeyPair::generate().unwrap();
+            let file = folder.path().join("a.pem");
+            std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
+            match super::dates(&file).unwrap() {
+                Source::Files { until, late_at } => (until as i64, late_at as i64),
+                Source::Acme(_) => panic!("not from files"),
+            }
+        };
+        let start = 20_000 * DAY;
+        assert_eq!(
+            dates(start, start + 90 * DAY),
+            (start + 90 * DAY, start + 76 * DAY)
+        );
+        assert_eq!(
+            dates(start, start + 6 * DAY),
+            (start + 6 * DAY, start + 4 * DAY)
+        );
+        // Older than the time that computers count from.
+        assert_eq!(dates(-7300 * DAY, start), (start, start - 14 * DAY));
+        assert_eq!(dates(-7300 * DAY, -1), (0, 0));
     }
 
     #[test]

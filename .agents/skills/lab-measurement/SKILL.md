@@ -12,9 +12,12 @@ answers. They use fixed ports, so run one at a time.
 cargo build --release -p evapod -p evapod-lab
 bash lab/function.sh
 RUN=$(mktemp -d)/lab bash lab/standby.sh      # RUN is where keys, certificates and logs go
-BIN=$PWD/target/debug bash lab/join.sh        # for behaviour, never for numbers
+
+cargo build -p evapod -p evapod-lab           # quicker, for behaviour and never for numbers
+BIN=$PWD/target/debug bash lab/join.sh
 ```
 
+- `hosts.sh`, `recovery.sh`, `standby.sh` and `function.sh` with `refused` or `dropped` need a Mac, and say so elsewhere.
 - Loopback says nothing about distance, lost packets or a real network. `lab/linux-distance.sh` adds them, and needs Docker on
   Linux. What works on loopback is not yet proven over the internet.
 - Compare with the state before the change, on the same machine, in turns, at least three times. Name the spread.

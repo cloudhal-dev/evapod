@@ -46,6 +46,7 @@ expect "every connection is post-quantum" "4 0" \
   "$(evapod status --json "$RUN/agent.toml" | awk '/"post_quantum": true/ { yes++ } /"post_quantum": false/ { no++ } END { print yes+0, no+0 }')"
 kill $ORIGIN_PID; wait $ORIGIN_PID 2>/dev/null
 expect "a visitor while the web server is down" 502 "$(visit)"
+sleep 1
 evapod status --no-dns "$RUN/agent.toml" >/dev/null; expect "the status then" 1 $?
 "$BIN/evapod-lab" origin "$ORIGIN" &
 for _ in $(seq 150); do evapod status --no-dns "$RUN/agent.toml" >/dev/null 2>&1 && break; sleep 0.1; done

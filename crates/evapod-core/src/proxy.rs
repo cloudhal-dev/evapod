@@ -441,21 +441,21 @@ impl Proxy {
             }
         });
 
+        let asked = origin.asked(&site.hostname);
         let (mut response, connection) = if request.body().is_end_stream() {
-            // With a body it can fail because the visitor left, so that says nothing about the origin.
-            let response = self.origins.request(request).await.map_err(|error| {
-                let error = anyhow::Error::from(error);
-                origin.failed(&site.hostname, &error);
-                error
-            })?;
+            let response = self.origins.request(request).await;
+            let response = response
+                .map_err(anyhow::Error::from)
+                .inspect_err(|error| origin.failed(&site.hostname, error))?;
             (response, None)
         } else {
-            let tcp = origin.connect().await.inspect_err(|error| {
-                origin.failed(&site.hostname, error);
-            })?;
+            let connected = origin.connect().await;
+            let tcp = connected.inspect_err(|error| origin.failed(&site.hostname, error))?;
+            // After this it can also fail because the visitor left.
             let (response, connection) = upload(request, tcp).await?;
             (response, Some(connection))
         };
+        asked.answered();
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switched {
             let visitor_side = visitor_side.context("the origin switched protocols unasked")?;

@@ -6,7 +6,7 @@
 source "$(dirname "$0")/common.sh"
 SECONDS_TO_WATCH=${1:-60}
 setup
-cc -O2 -dynamiclib -o "$RUN/netwatch.dylib" "$LAB/netwatch.c"
+build_netwatch
 watch_with() { echo "NETWATCH_LOG=$RUN/$1.net DYLD_INSERT_LIBRARIES=$RUN/netwatch.dylib"; }
 start_origin
 start_gateway $(watch_with gateway); start_agent $(watch_with agent)
