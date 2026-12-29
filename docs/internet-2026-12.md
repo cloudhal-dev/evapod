@@ -102,7 +102,24 @@ certificates, it answers with [more CAA records](https://developers.cloudflare.c
 than its dashboard shows. One that names `letsencrypt.org` without an account would undo the protection. For our
 name, which does not go through Cloudflare, it announced that and then added none.
 
+## The relay with a certificate of its own
+
+The gateway got it by itself, for its own host name and with three lines in `gateway.toml`: 8 seconds after its start
+in the staging environment of Let's Encrypt, and 7 seconds with the real one. A Mac trusts the certificate without
+any setting.
+
+Then the agent's side dropped every UDP packet except questions to the DNS, as a strict office network would:
+
+| | Only TCP on port 443 |
+|---|---|
+| `evapod join` with a code | 0.8 seconds |
+| Connections | four, all over the relay, all post-quantum |
+| Download of 10 MB, upload of 2 MB, with checksums | right |
+| Server-sent events, WebSocket, 100 requests at once | right |
+| Answer on a kept connection, p50 | 85 ms, as over UDP |
+| Answer on a new connection, p50 | 178 ms, and 175 over UDP |
+| The gateway restarts | a visitor has an answer after 0.9 seconds, and no new certificate is ordered |
+
 ## Not measured yet
 
-The relay with a certificate that the gateway ordered itself. It can do that now, and so far only a test authority
-on one machine has issued one (`lab/acme.sh`). A line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
+A line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
