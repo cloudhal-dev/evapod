@@ -28,8 +28,8 @@ other: you change the connector and the DNS record, and the rules for your sites
 
 ## Setting up a site
 
-Ordering and renewing certificates is tested with the test server of Let's Encrypt, on one machine. Nobody has
-tried it with a real authority yet; that is what is left of step 4 of the roadmap.
+We have done this once ourselves over the internet, with a real certificate from Let's Encrypt and a real browser
+([results](docs/internet-2026-12.md)). Nobody else has tried it yet.
 
 **On the server**, a file `gateway.toml`:
 
@@ -58,7 +58,8 @@ In a second terminal, as the same user, make a code. It works once and for ten m
 evapod gateway invite gateway.toml app.example.com
 ```
 
-Point `app.example.com` to the server in your DNS.
+Point `app.example.com` to the server in your DNS. Do not open the name before that: your own network may then
+remember for up to half an hour that it does not exist.
 
 **On your machine**, with the code and the address of your web server:
 
