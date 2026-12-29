@@ -34,7 +34,7 @@ jobs:
           key: lint-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: bash -n lab/*.sh scripts/*.sh crates/evapod/tests/*.sh
+      - run: bash -n lab/*.sh release/*.sh scripts/*.sh crates/evapod/tests/*.sh
 
   test:
     name: test (${{ matrix.os }})

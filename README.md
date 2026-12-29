@@ -201,6 +201,7 @@ need macOS.
 |---|---|
 | `crates/evapod-core` | the engine: gateway, agent, rules, connectors |
 | `crates/evapod` | the command |
+| [`release/`](docs/releasing.md) | how a release is built, signed and checked; there is none yet |
 | `crates/evapod-lab`, `lab/` | test server, load client and measurements; never shipped |
 | [`docs/rfcs`](docs/rfcs/0001-evapod.md) | the design |
 | [`docs/spike-2026-12.md`](docs/spike-2026-12.md) | what was measured, and what failed |

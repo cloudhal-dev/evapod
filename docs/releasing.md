@@ -1,0 +1,102 @@
+# Releasing
+
+How a release of evapod comes about, and how anybody can check one. There is none yet, and the
+[roadmap](roadmap.md) says what has to happen first.
+
+## Two proofs
+
+| | What it says | Who can make it |
+|---|---|---|
+| **The signature** on `SHA256SUMS` | we released these files | whoever has the key and its passphrase; GitHub has neither |
+| **GitHub's attestation** for each file | built by the workflow in this repository, from this commit | GitHub, for that workflow only |
+
+Somebody who takes over the GitHub account can build something and attach it to a release. Without the key they
+cannot sign it, and every evapod that is installed already refuses it. Somebody who steals the key has no build
+that comes from this repository.
+
+What neither prevents: a harmful change that we merge ourselves without noticing, and a new visitor who gets a
+false list of signers from a repository that was taken over.
+
+## Checking a release
+
+Put the file next to `SHA256SUMS` and `SHA256SUMS.sig` from the same release. If you have an evapod already:
+
+```bash
+evapod verify evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+It has the keys built in, and also says when the file is older than itself. Without one, OpenSSH does the same,
+with [`release/signers`](../release/signers) from this repository:
+
+```bash
+ssh-keygen -Y verify -f signers -I evapod -n evapod-release -s SHA256SUMS.sig < SHA256SUMS
+```
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Both have to succeed: the first says that the list is ours, the second that your file is on it. On macOS the
+second is `shasum -a 256 --check --ignore-missing SHA256SUMS`. For GitHub's attestation:
+
+```bash
+gh attestation verify evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz -R cloudhal-dev/evapod
+```
+
+**The files for Linux can be built again.** The same commit gives the same bytes in the image that
+[`release.yml`](../.github/workflows/release.yml) names, with `release/build.sh x86_64-unknown-linux-gnu`. So
+nobody has to believe GitHub about them. For macOS we do not promise that.
+
+## Making a release
+
+1. Set the version in `Cargo.toml` with a pull request, and merge it.
+2. Tag that commit on `main` and push the tag. A tag cannot be moved or deleted afterwards.
+
+   ```bash
+   git tag v0.1.0 origin/main
+   ```
+
+   ```bash
+   git push origin v0.1.0
+   ```
+
+3. The workflow builds for Linux and macOS and makes a **draft** that only maintainers see. If a Mac was missing, run
+   the failed jobs again.
+4. Sign it. The script first checks that the tag is on `main`, that the draft has exactly the files it should have, and
+   GitHub's attestation for each. Then it asks for the passphrase.
+
+   ```bash
+   release/sign.sh v0.1.0 ~/.ssh/evapod-release
+   ```
+
+5. Read the draft, and publish it with the command that the script printed.
+
+## The key
+
+A person makes it on their own machine, with a passphrase, and it never goes to GitHub:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/evapod-release -C evapod-release
+```
+
+The public half goes into `release/signers` with a pull request, as one line, without the comment at its end:
+
+```text
+evapod namespaces="evapod-release" ssh-ed25519 AAAA...
+```
+
+- **Make two,** and keep the second one somewhere else, such as on a USB stick in a drawer. An evapod trusts only the
+  keys that were on the list when it was built. If the only key is lost, no installed evapod can check a new
+  release any more.
+- **To replace a key,** add the new one, make a release that is still signed with the old one, and take the old
+  one out later.
+- **If a key is stolen,** take it out at once, release with the other one, and say so in a security advisory:
+  installed versions go on trusting it until they are updated.
+
+## Before the first release
+
+- A key in `release/signers`; without one the workflow makes no draft.
+- "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
+- The drafting part of the workflow has not run yet, because only a tag starts it. Look at the first draft closely.
+- The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
+  start it. That needs a paid developer account, or a way to install that does not go through a browser.

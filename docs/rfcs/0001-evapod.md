@@ -236,7 +236,8 @@ only when it is configured, and lets in only known keys.
 The usual tools do not know iroh's advisories (spike §7). So:
 - a daily CI job reads the advisory lists of iroh and noq and opens an issue for each new one;
 - a fix for a high or critical one is released within 72 hours;
-- releases are signed, and the command verifies one before it replaces itself;
+- releases are signed with a key that GitHub does not have, and the command verifies one before it replaces
+  itself. `evapod verify` checks a file that somebody downloaded ([how](../releasing.md));
 - `evapod gateway` says when it is out of date. It updates itself only when asked to, or when the
   owner has switched that on.
 
