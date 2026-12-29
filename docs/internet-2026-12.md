@@ -138,7 +138,20 @@ the code:
 the name in the public list of new certificates. Ours was a test page without any of these files. A project folder
 behind `python3 -m http.server` would have handed them over.
 
-So the warning that the address is not a secret is too weak. A visitor should need more than the name.
+So the warning that the address is not a secret was too weak, and since the same day a visitor needs
+[a link with a key](rfcs/0001-evapod.md#12-a-page-for-an-hour). The same test with it, under a new name:
+
+| | |
+|---|---|
+| Visitors' connections in two and a half minutes | 70, ours included |
+| Requests without the key that reached the web server | **0** |
+| In Chrome, the address alone | 403, with a sentence that says why |
+| In Chrome, the link | the page at `/`, with 20 files of 200 KB, all right. The key is not in the address bar |
+
+Two reviewers who had not written it then tried to break it on one machine, one with more than a hundred kinds of
+requests and a real browser. No request without the key got through. They found four other things, and all are changed: another page under
+the same domain could act with a visitor's cookie, a service worker outlived the sharing, the key could get to the web
+server in a `Referer` when somebody mistyped the link, and a forgotten sharing never ended.
 
 ## Not measured yet
 
