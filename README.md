@@ -114,9 +114,10 @@ ingress = [{ origin = "http://127.0.0.1:3000" }]
 `evapod run agent.toml` starts `cloudflared` and keeps it running; you do not start it yourself. In the settings
 of the tunnel, add each site with the service `http://127.0.0.1:2001`, always the same one. `evapod status
 agent.toml` shows that address, and for each site whether visitors arrive: evapod asks for the site over the
-internet, as a visitor would, and looks whether the question comes back to it. A new name takes about half a minute;
-do not open it earlier, because your own network may then remember for a while that it does not exist. If you put a login page or a bot
-check of Cloudflare in front of a site, the question stops there, and evapod says that nobody arrives.
+internet, as a visitor would, and looks whether the question comes back to it. A new name takes about half a
+minute; do not open it earlier, because your own network may then remember for a while that it does not exist.
+If you put a login page or a bot check of Cloudflare in front of a site, the question stops there, and evapod
+says that nobody arrives.
 
 When Cloudflare shows you a command that installs `cloudflared` as a service, do not run it. You need only the long
 token at its end. And switch on "Always Use HTTPS" there: otherwise visitors who type `http://` stay on it.

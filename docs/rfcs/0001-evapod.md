@@ -66,9 +66,10 @@ process of evapod stands between them and holds one end of a pipe; when the othe
 `cloudflared`. That works the same on Linux and macOS, and needs no unsafe code.
 
 evapod cannot see the settings at Cloudflare, so it asks for each site over the internet and looks whether the
-question arrives at itself. It does so only for names that the running `cloudflared` already has in its list:
-a question that comes too early makes resolvers remember that the name does not exist. A request on the local address without Cloudflare's header is refused: taken for one
-from this machine, it could get rights at an origin that trusts its neighbours.
+question arrives at itself. It does so only for names that the running `cloudflared` already has in its list: a
+question that comes too early makes resolvers remember that the name does not exist. A request on the local
+address without Cloudflare's header is refused: taken for one from this machine, it could get rights at an
+origin that trusts its neighbours.
 
 ### 2. iroh carries the connection, behind one module
 
