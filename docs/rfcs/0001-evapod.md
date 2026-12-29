@@ -169,21 +169,28 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | Connections per key | 16 |
 | Window per visitor | 2 MiB |
 | **Memory for waiting data, in total** | a quarter of the machine's memory, at least 128 MB |
-| A visitor that stops reading | kept for 30 minutes; when the memory limit is reached, one goes: of the address with the most of them, the one that has waited longest |
+| A visitor that stops reading | kept for 30 minutes; when the memory limit is reached, visitors go until there is room: of the address that has the most waiting, the one that has waited longest |
 | Agent handshakes under way | 256 in total, 32 per address |
 | Time until a silent peer counts as gone | 10 s |
 
 The total is new. In the spike memory is bounded only per visitor, and 4,096 stalled ones could take about
 10 GB (spike §3). With a total, a paused video no longer has to be cut off after two minutes. Nobody can see how
-much waits for one visitor, so each one that waits counts with a full window; a gateway with 1 GB of memory has
-room for about 120. The address with the most of them loses one first, because otherwise a single address
-could push out everybody who is only paused.
+much waits for one visitor, so each one that waits counts with the most it can be: a full window, and the buffer
+that the kernel allows its socket at that moment. That buffer is not in the memory of the program, but a container
+or a small server has to pay for it all the same, and Linux lets it grow to 6 MB. The address with the most
+loses a visitor first, because otherwise a single address could push out everybody who is only paused.
+
+An upload that nobody takes counts in the gateway too. It costs the program almost nothing there, and the kernel
+about 5 MB.
 
 `lab/waiting.sh` tests the total with 100 visitors on one machine. The other new figures in this table have not
 been tested under load.
 
-**The agent has a total too, for uploads.** While an origin is slow to read them, data waits in the window of the
-visitor's stream and in the one that HTTP/2 has for itself, together at most about 3 MB for a visitor. The rule
+**The agent has a total too.** While an origin is slow to read uploads, data waits in the window of the
+visitor's stream and in the one that HTTP/2 has for itself, together at most about 3 MB for a visitor. Every
+request also has a connection to the origin, and one HTTP/2 visitor can have 256 of them. So their buffers in the
+kernel have a fixed size, 128 KB in each direction, and each upload or answer that waits counts with them. An
+origin should be near the agent: at 1 ms this allows 160 MB/s for one transfer, at 20 ms 9. The rule
 is the same as in the gateway, and so is the default. When a visitor leaves, its connection to the origin is
 closed, also when the origin reads nothing; before that, such connections stayed for good. `lab/uploads.sh`
 tests the total.

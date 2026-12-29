@@ -138,39 +138,56 @@ impl ArrivalRate {
     }
 }
 
-/// Bounds the memory for data that waits: in a gateway for visitors that read slowly, in an agent for
-/// origins that do. Nobody can see how much waits for one visitor, only how much it can be at most,
-/// so each one that waits counts in full.
+/// Bounds the memory for data that waits: in a gateway for visitors or agents that take it slowly, in an
+/// agent for visitors or origins that do. Nobody can see how much waits for one of them, only how much
+/// it can be at most, so each one counts in full. That includes the socket buffers. They belong to the
+/// kernel, which counts them against the same memory limit.
 #[derive(Debug)]
 pub struct WaitingRoom {
-    places: usize,
+    bytes: u64,
     waiting: Mutex<Waiting>,
 }
 
 #[derive(Debug, Default)]
 struct Waiting {
     next: u64,
+    bytes: u64,
     /// In the order in which they began to wait.
-    since: BTreeMap<u64, (IpAddr, CancellationToken)>,
+    since: BTreeMap<u64, Entry>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    address: IpAddr,
+    bytes: u64,
+    out: CancellationToken,
 }
 
 impl Waiting {
-    /// The one that has waited longest, of the address with the most places. Otherwise one address
-    /// could take every place and push out everybody who is only paused.
-    fn next_to_go(&self) -> Option<u64> {
-        let mut addresses = HashMap::<_, (usize, u64)>::new();
-        for (ticket, (address, _)) in &self.since {
+    /// The one that has waited longest, of the address that has the most. Otherwise one address could
+    /// take the whole room and push out everybody who is only paused. What an address has is counted
+    /// in `share`s, so that among addresses with little the time decides and not a slightly larger
+    /// buffer.
+    fn next_to_go(&self, share: u64) -> Option<CancellationToken> {
+        let mut addresses = HashMap::<_, (u64, u64)>::new();
+        for (ticket, entry) in &self.since {
             // The first ticket of an address is its oldest one.
-            addresses.entry(address).or_insert((0, *ticket)).0 += 1;
+            addresses.entry(entry.address).or_insert((0, *ticket)).0 += entry.bytes;
         }
         let most = addresses
             .into_values()
-            .max_by_key(|(places, oldest)| (*places, Reverse(*oldest)));
-        most.map(|(_, oldest)| oldest)
+            .max_by_key(|(bytes, oldest)| (bytes / share, Reverse(*oldest)));
+        Some(self.since[&most?.1].out.clone())
+    }
+
+    fn remove(&mut self, ticket: u64) {
+        if let Some(entry) = self.since.remove(&ticket) {
+            self.bytes -= entry.bytes;
+        }
     }
 }
 
-/// One visitor that waits, until it is dropped.
+/// Something that waits, until it is dropped.
 #[derive(Debug)]
 pub struct Waiter {
     room: Arc<WaitingRoom>,
@@ -178,31 +195,39 @@ pub struct Waiter {
 }
 
 impl WaitingRoom {
-    pub fn new(total_bytes: u64, bytes_per_visitor: u64) -> Arc<Self> {
-        let places = total_bytes / bytes_per_visitor.max(1);
+    pub fn new(bytes: u64) -> Arc<Self> {
         Arc::new(Self {
-            places: usize::try_from(places).unwrap_or(usize::MAX).max(1),
+            bytes,
             waiting: Mutex::default(),
         })
     }
 
-    pub fn places(&self) -> usize {
-        self.places
-    }
-
-    /// Always lets the visitor in. When that is one too many, another one goes: its `out` is
-    /// cancelled.
-    pub fn enter(self: &Arc<Self>, address: IpAddr, out: CancellationToken) -> Waiter {
+    /// Always lets `bytes` in. When that is too much, others go: their `out` is cancelled, and
+    /// everything that came with the same one leaves together. The last one may stay, however much
+    /// it has.
+    pub fn enter(self: &Arc<Self>, address: IpAddr, bytes: u64, out: CancellationToken) -> Waiter {
         let mut waiting = self.waiting.lock().expect("no panic while counting");
         let ticket = waiting.next;
         waiting.next += 1;
-        let entry = (counted_as(address), out);
-        waiting.since.insert(ticket, entry);
-        if waiting.since.len() > self.places
-            && let Some(ticket) = waiting.next_to_go()
-            && let Some((_, out)) = waiting.since.remove(&ticket)
+        // One that has to go already is not counted a second time.
+        if !out.is_cancelled() {
+            waiting.bytes += bytes;
+            let address = counted_as(address);
+            let entry = Entry {
+                address,
+                bytes,
+                out,
+            };
+            waiting.since.insert(ticket, entry);
+        }
+        let share = (self.bytes / 8).max(1);
+        while waiting.bytes > self.bytes
+            && waiting.since.len() > 1
+            && let Some(out) = waiting.next_to_go(share)
         {
             out.cancel();
+            waiting.since.retain(|_, entry| !entry.out.is_cancelled());
+            waiting.bytes = waiting.since.values().map(|entry| entry.bytes).sum();
         }
         Waiter {
             room: self.clone(),
@@ -214,7 +239,7 @@ impl WaitingRoom {
 impl Drop for Waiter {
     fn drop(&mut self) {
         let mut waiting = self.room.waiting.lock().expect("no panic while counting");
-        waiting.since.remove(&self.ticket);
+        waiting.remove(self.ticket);
     }
 }
 
@@ -325,33 +350,62 @@ mod tests {
 
     #[test]
     fn the_longest_waiting_visitor_leaves_a_full_room() {
-        let room = WaitingRoom::new(250, 100);
-        assert_eq!(room.places(), 2);
+        let room = WaitingRoom::new(250);
         let [a, b, c, d] = [1, 2, 3, 4].map(|n| IpAddr::from([192, 0, 2, n]));
         let out = [(); 4].map(|()| CancellationToken::new());
-        let first = room.enter(a, out[0].clone());
-        let second = room.enter(b, out[1].clone());
+        let first = room.enter(a, 100, out[0].clone());
+        // A little more than the others must not matter.
+        let second = room.enter(b, 110, out[1].clone());
         assert!(!out[0].is_cancelled());
-        let _third = room.enter(c, out[2].clone());
+        let _third = room.enter(c, 100, out[2].clone());
         assert!(out[0].is_cancelled());
         assert!(!out[1].is_cancelled());
         // It leaves late, and must not take the place of somebody else with it.
         drop(first);
         drop(second);
-        let _fourth = room.enter(d, out[3].clone());
+        let _fourth = room.enter(d, 100, out[3].clone());
         assert!(!out[2].is_cancelled());
+        assert_eq!(room.waiting.lock().unwrap().bytes, 200);
+    }
+
+    #[test]
+    fn as_many_go_as_the_next_one_needs() {
+        let room = WaitingRoom::new(1000);
+        let enter = |n, bytes| {
+            let out = CancellationToken::new();
+            let address = IpAddr::from([192, 0, 2, n]);
+            (room.enter(address, bytes, out.clone()), out)
+        };
+        let small = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| enter(n, 100));
+        let large = enter(10, 120);
+        let gone = small.iter().filter(|(_, out)| out.is_cancelled());
+        assert_eq!(gone.count(), 2);
+        assert!(small[0].1.is_cancelled() && small[1].1.is_cancelled());
+        assert!(!large.1.is_cancelled());
+    }
+
+    #[test]
+    fn a_visitor_goes_with_everything_it_has() {
+        let room = WaitingRoom::new(300);
+        let [a, b] = [1, 2].map(|n| IpAddr::from([192, 0, 2, n]));
+        let [greedy, other] = [(); 2].map(|()| CancellationToken::new());
+        let _other = room.enter(b, 100, other.clone());
+        let _all = [(); 5].map(|()| room.enter(a, 60, greedy.clone()));
+        assert!(greedy.is_cancelled());
+        assert!(!other.is_cancelled());
+        assert_eq!(room.waiting.lock().unwrap().bytes, 100);
     }
 
     #[test]
     fn one_address_cannot_push_out_the_others() {
-        let room = WaitingRoom::new(300, 100);
+        let room = WaitingRoom::new(300);
         let paused = CancellationToken::new();
-        let _paused = room.enter("192.0.2.1".parse().unwrap(), paused.clone());
+        let _paused = room.enter("192.0.2.1".parse().unwrap(), 100, paused.clone());
         let greedy: IpAddr = "192.0.2.2".parse().unwrap();
         let mut held = Vec::new();
         for _ in 0..10 {
             let out = CancellationToken::new();
-            held.push((room.enter(greedy, out.clone()), out));
+            held.push((room.enter(greedy, 100, out.clone()), out));
         }
         assert!(!paused.is_cancelled());
         let left = held.iter().filter(|(_, out)| !out.is_cancelled());
@@ -360,7 +414,9 @@ mod tests {
 
     #[test]
     fn a_room_is_never_too_small_for_one() {
-        assert_eq!(WaitingRoom::new(1, 100).places(), 1);
+        let out = CancellationToken::new();
+        let _one = WaitingRoom::new(1).enter("192.0.2.1".parse().unwrap(), 100, out.clone());
+        assert!(!out.is_cancelled());
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::{
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
     redirect,
-    splice::{CHUNK, splice},
+    splice::{Room, splice},
     state::{State, now},
     status::{self, GatewayReport, Report, ServingAgent},
     transport::{Connection, Endpoint, Incoming, PeerKey, Relay, RelayServer, SecretKey},
@@ -149,6 +149,7 @@ struct Shared {
     visitors: Arc<ConnectionCap>,
     rate: ArrivalRate,
     waiting_room: Arc<WaitingRoom>,
+    stream_window: u32,
 }
 
 /// Where a visitor came in.
@@ -293,13 +294,7 @@ impl Gateway {
 
         let waiting_bytes = config.limits.waiting_bytes;
         let waiting_bytes = waiting_bytes.unwrap_or_else(limits::default_waiting_bytes);
-        let per_visitor = u64::from(config.transport.stream_window_bytes) + CHUNK as u64;
-        let waiting_room = WaitingRoom::new(waiting_bytes, per_visitor);
-        info!(
-            waiting_bytes,
-            visitors = waiting_room.places(),
-            "the memory for visitors that read slowly"
-        );
+        info!(waiting_bytes, "the memory for data that waits");
         let shared = Arc::new(Shared {
             configured: Mutex::new(config.agents),
             state,
@@ -315,7 +310,8 @@ impl Gateway {
                 config.limits.new_visitors_burst,
             ),
             limits: config.limits,
-            waiting_room,
+            waiting_room: WaitingRoom::new(waiting_bytes),
+            stream_window: config.transport.stream_window_bytes,
         });
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
@@ -539,8 +535,12 @@ async fn forward_visitor(
         });
         if let Ok(Ok((send, recv))) = opened.await {
             let stall = Duration::from_millis(shared.limits.stall_timeout_ms);
-            let room = &shared.waiting_room;
-            return splice(stream, send, recv, address.ip(), room, stall).await;
+            let room = Room {
+                room: &shared.waiting_room,
+                visitor: address.ip(),
+                stream_window: shared.stream_window,
+            };
+            return splice(stream, send, recv, room, stall).await;
         }
     }
     refuse(stream, hello::ALERT_INTERNAL_ERROR).await;

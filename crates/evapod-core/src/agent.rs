@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -53,15 +54,13 @@ pub async fn run(
     let endpoint = Endpoint::dialing(secret_key, relay, &config.transport).await?;
     let waiting_bytes = config.waiting_bytes;
     let waiting_bytes = waiting_bytes.unwrap_or_else(limits::default_waiting_bytes);
-    let per_visitor = inflow::most_per_visitor(config.transport.stream_window_bytes);
-    let waiting_room = WaitingRoom::new(waiting_bytes, per_visitor);
-    info!(
-        waiting_bytes,
-        visitors = waiting_room.places(),
-        "the memory for uploads that wait for an origin"
-    );
+    // However little is configured, one upload may wait.
+    let least = inflow::least_room(config.transport.stream_window_bytes);
+    let waiting_bytes = waiting_bytes.max(least);
+    info!(waiting_bytes, "the memory for data that waits");
     let agent = Agent {
-        waiting_room,
+        waiting_room: WaitingRoom::new(waiting_bytes),
+        stream_window: config.transport.stream_window_bytes,
         endpoint: endpoint.clone(),
         gateway: config.gateway,
         sites: Arc::new(sites),
@@ -97,6 +96,7 @@ struct Agent {
     limits: BandwidthConfig,
     bandwidth: Bandwidth,
     waiting_room: Arc<WaitingRoom>,
+    stream_window: u32,
     run: u64,
     state: Mutex<State>,
     status: watch::Sender<Status>,
@@ -265,9 +265,11 @@ impl Agent {
                 accepted = connection.accept() => match accepted {
                     Ok((send, recv)) => {
                         let (proxy, sites) = (self.proxy.clone(), self.sites.clone());
-                        let (room, bandwidth) = (self.waiting_room.clone(), self.bandwidth.clone());
+                        let (room, window) = (self.waiting_room.clone(), self.stream_window);
+                        let bandwidth = self.bandwidth.clone();
                         visitors.spawn(async move {
-                            let served = serve_visitor(proxy, &sites, room, bandwidth, send, recv);
+                            let visitor = |address| Visitor::new(address, room, window);
+                            let served = serve_visitor(proxy, &sites, visitor, bandwidth, send, recv);
                             if let Err(error) = served.await {
                                 debug!(error = format!("{error:#}"), "a visitor connection ended early");
                             }
@@ -297,7 +299,7 @@ fn is_closed_with(reason: &Closed, wanted: u32) -> bool {
 async fn serve_visitor(
     proxy: Proxy,
     sites: &HashMap<String, Arc<Site>>,
-    room: Arc<WaitingRoom>,
+    visitor: impl FnOnce(IpAddr) -> Arc<Visitor>,
     bandwidth: Bandwidth,
     send: SendStream,
     mut recv: RecvStream,
@@ -308,7 +310,7 @@ async fn serve_visitor(
     let site = sites
         .get(&header.server_name)
         .with_context(|| format!("no site {:?} here", header.server_name))?;
-    let visitor = Visitor::new(header.address.ip(), room);
+    let visitor = visitor(header.address.ip());
     let reader = Reader::new(visitor.clone(), recv, send.stopped());
     // An upload that waits for its turn waits in the room, like one that waits for its origin.
     let io = bandwidth.limit(tokio::io::join(reader, send));

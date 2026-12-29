@@ -1085,6 +1085,62 @@ async fn uploads_that_wait_for_a_slow_origin_make_room_for_the_next() {
     }
 }
 
+/// They cost the gateway's program nothing, but they fill the buffers that the kernel has for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_that_nobody_takes_make_room_in_the_gateway_too() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    // Room for one visitor that waits.
+    config.limits.waiting_bytes = Some(1);
+    let gateway = Gateway::start(config).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+
+    let first = flood(&lab, address, Flood::Http1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!first.is_finished(), "there was room for it");
+    let second = flood(&lab, address, Flood::Http1).await;
+    let gone = timeout(PATIENCE, first).await;
+    gone.expect("the first one had to go").unwrap();
+    assert!(!second.is_finished(), "the second one may stay");
+
+    second.abort();
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// One HTTP/2 visitor can make the agent open many connections to the origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visitor_that_reads_none_of_many_answers_is_cut_off() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    // The least there can be. It is enough for a few answers.
+    config.waiting_bytes = Some(1);
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+
+    let tls = lab.handshake_for(address, SITE, "h2").await.unwrap();
+    let handshake = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls));
+    let (sender, connection) = handshake.await.unwrap();
+    let connection = tokio::spawn(connection);
+    let mut answers = Vec::new();
+    for _ in 0..50 {
+        let request = Request::get(format!("https://{SITE}/public/large"));
+        let request = request.body(Full::<Bytes>::default()).unwrap();
+        // The later ones may already fail.
+        answers.push(sender.clone().send_request(request).await);
+    }
+    let cut = timeout(PATIENCE, connection).await;
+    cut.expect("it has far more than the room").unwrap().ok();
+    let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
 /// The origin reads nothing, so a connection to it would otherwise stay for good, with its data.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_visitor_that_leaves_takes_its_upload_with_it() {

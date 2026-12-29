@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     blob,
-    client::{Body, Target, empty},
+    client::{Body, Sender, Target, empty},
     origin::micros,
 };
 
@@ -32,6 +32,10 @@ pub async fn run(name: &str, target: Target, rest: &[&str]) -> anyhow::Result<Va
             stuck(&target, version, count.parse()?, seconds.parse()?).await
         }
         ("stall", [count, seconds]) => stall(&target, count.parse()?, seconds.parse()?).await,
+        ("streams", [method, connections, streams, seconds]) => {
+            let (connections, streams) = (connections.parse()?, streams.parse()?);
+            many_streams(&target, method, connections, streams, seconds.parse()?).await
+        }
         ("outage", [seconds]) => outage(&target, seconds.parse()?).await,
         _ => bail!("unknown scenario or wrong arguments"),
     }
@@ -314,6 +318,49 @@ async fn stall(t: &Target, count: usize, seconds: u64) -> anyhow::Result<Value> 
     }
     Ok(
         json!({ "scenario": "stall", "stalled": count, "seconds": seconds, "normal_visitor_ms": summary(normal) }),
+    )
+}
+
+/// HTTP/2 visitors with many requests at once. With GET they read none of the answers, with POST they
+/// upload to an origin that reads nothing. The agent has a connection to the origin for each.
+async fn many_streams(
+    t: &Target,
+    method: &str,
+    connections: usize,
+    streams: usize,
+    seconds: u64,
+) -> anyhow::Result<Value> {
+    let mut requests = JoinSet::new();
+    for _ in 0..connections {
+        let sender = t.connect("h2").await?;
+        for _ in 0..streams {
+            let Sender::H2(sender) = &sender else {
+                unreachable!("asked for h2")
+            };
+            let mut sender = Sender::H2(sender.clone());
+            let (path, body) = match method {
+                "GET" => ("/blob/1000000000", empty()),
+                "POST" => ("/stuck", Body::new(StreamBody::new(blob::body(1 << 30)))),
+                other => bail!("unknown method {other}"),
+            };
+            let request = t.request(&sender, method, path).body(body)?;
+            requests.spawn(async move {
+                let answer = sender.send(request).await;
+                if answer.is_ok() {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let mut refused = 0;
+    while requests.try_join_next().is_some() {
+        refused += 1;
+    }
+    let start = Instant::now();
+    hello(t).await?;
+    Ok(
+        json!({ "scenario": "streams", "method": method, "connections": connections, "streams": streams, "without_an_answer": refused, "normal_visitor_ms": ms(start) }),
     )
 }
 

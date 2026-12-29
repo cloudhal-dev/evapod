@@ -30,6 +30,7 @@ const USAGE: &str = "\
   latency <target> <keep|new> <requests>
   stall <target> <connections> <seconds>
   stuck <target> <h1|h2> <connections> <seconds>
+  streams <target> <GET|POST> <connections> <requests-on-each> <seconds>
   outage <target> <seconds>";
 
 #[tokio::main]
