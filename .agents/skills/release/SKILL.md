@@ -1,0 +1,18 @@
+---
+name: release
+description: Prepares a release of evapod up to the point where a person has to sign it. Use it only when a maintainer asks for a release.
+---
+
+# A release
+
+[docs/releasing.md](../../../docs/releasing.md) is the full text. An agent prepares, a person decides, signs and publishes.
+
+1. Is everything in the milestone closed? Are the required checks green on `main`? Run `scripts/advisories.sh`: nothing may be open.
+2. Choose the number by the rules under "Versions" in `docs/releasing.md`.
+3. One pull request: the version in `Cargo.toml` and `Cargo.lock`, and in `CHANGELOG.md` the heading "Unreleased" becomes `## 0.1.0 (2027-01-31)`, with a new
+   empty "Unreleased" above it. Read the section as somebody who only uses evapod: what do they have to do?
+4. **Ask the maintainer for the tag.** It cannot be moved or deleted afterwards.
+5. The workflow makes a draft. Check: four archives and `SHA256SUMS`, the text, and each archive starts on its system.
+6. **The maintainer signs** with `release/sign.sh`, in their own terminal, and publishes. Never open the private key and never ask for the
+   passphrase.
+7. Afterwards: install it as a new user would, `evapod verify` a file, and update what `docs/` says about versions.

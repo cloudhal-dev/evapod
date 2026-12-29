@@ -16,5 +16,8 @@ not on a date. There is no release before all of them are done.
 
 [What the two engines can do](engines.md) compares both area by area and ends with what is left before 0.1.
 
+The single pieces are [issues in the milestone 0.1](https://github.com/cloudhal-dev/evapod/milestone/1).
+[RFC 0002](rfcs/0002-installing.md) proposes how people will install it.
+
 Not in 0.1: Windows, HTTP/3 for visitors, raw TCP or UDP, wildcard certificates, more than one gateway for a name.
 The RFC says why.

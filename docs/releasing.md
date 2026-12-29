@@ -47,9 +47,26 @@ gh attestation verify evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz -R cloudhal-d
 [`release.yml`](../.github/workflows/release.yml) names, with `release/build.sh x86_64-unknown-linux-gnu`. So
 nobody has to believe GitHub about them. For macOS we do not promise that.
 
+## Versions
+
+`MAJOR.MINOR.PATCH`. Before 1.0:
+
+- **PATCH** (0.1.1) only repairs. Nobody has to change anything.
+- **MINOR** (0.2.0) can bring something new, and something that needs a hand. The changelog then says what to do, first of all.
+
+A command, an option or a field of a configuration file goes away in two steps: one release says that it will and still
+accepts it, and a later one, a minor version, takes it out. The protocol has its own rule: a gateway speaks the version before
+its own for at least six months (RFC 0001, section 11), so update the gateway first.
+
+There is no calendar. A release comes when its milestone is empty, and for a high or critical security defect within 72 hours.
+Only the newest one gets repairs.
+
+[CHANGELOG.md](../CHANGELOG.md) is written by hand, in words for people who use evapod, with the change itself. The section of a
+version becomes the text of its release.
+
 ## Making a release
 
-1. Set the version in `Cargo.toml` with a pull request, and merge it.
+1. With one pull request, set the version in `Cargo.toml` and turn "Unreleased" in `CHANGELOG.md` into `## 0.1.0 (2027-01-31)`.
 2. Tag that commit on `main` and push the tag. A tag cannot be moved or deleted afterwards.
 
    ```bash
@@ -101,4 +118,4 @@ The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0
 - "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
 - The drafting part of the workflow has not run yet, because only a tag starts it. Look at the first draft closely.
 - The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
-  start it. That needs a paid developer account, or a way to install that does not go through a browser.
+  start it. [RFC 0002](rfcs/0002-installing.md) proposes ways to install that do not go through a browser.

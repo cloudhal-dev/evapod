@@ -1,0 +1,23 @@
+name: Task
+description: A piece of agreed work. For maintainers, and for what is left over from a pull request.
+labels: ["triage"]
+body:
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What does somebody who uses evapod lose without it? One or two sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: What anybody can check, such as a test, a script or a command with its result.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where to look
+      description: Files, the section of an RFC, earlier findings. And what does not belong to it.
