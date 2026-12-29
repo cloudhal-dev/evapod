@@ -52,6 +52,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             if how == "half": self.wfile.write(body[: len(body) // 2])
+            if how == "moves": self.wfile.write(body); open("latest", "w").write("0.10.0")
             if how == "late": time.sleep(1); self.wfile.write(body)
             if how == "drips":
                 for byte in body: self.wfile.write(bytes([byte])); time.sleep(0.3)
@@ -142,7 +143,11 @@ for shell in ${SHELLS:-sh}; do
   if (cd "$top" && "$shell_path" "$script" --to bin/ > "$work/said" 2>&1) && [ -x "$bin/evapod" ]; then ok "a relative folder that is not there yet"; else bad "a relative folder"; fi
   if PATH=$bin:$PATH install && ! grep -q PATH "$work/said"; then ok "it says nothing about PATH when that is right"; else bad "a wrong word about PATH"; fi
   mkdir "$top/first"; cp "$bin/evapod" "$top/first/"
-  if PATH=$top/first:$PATH install && grep -q "takes $top/first/evapod first" "$work/said"; then ok "it names another evapod that comes first"; else bad "another evapod comes first"; fi
+  if PATH=$top/first:$PATH install && grep -q "takes .*/first/evapod" "$work/said"; then ok "it names another evapod that comes first"; else bad "another evapod comes first"; fi
+
+  if SUDO_USER=x install && ! grep -q "Your shell\|PATH" "$work/said"; then ok "with sudo it says nothing about PATH"; else bad "sudo and PATH"; fi
+  mkdir -p "$work/curl"; echo include > "$work/curl/.curlrc"
+  fresh; export CURL_HOME=$work/curl GREP_OPTIONS=--color=always; installs "settings of the person for curl and grep" 0.2.0; unset CURL_HOME GREP_OPTIONS
 
   fresh; echo x >> "$new/$name"; refuses "a changed archive" "NOT the file"
   there "evapod 0.1.0"; refuses "a changed archive, and evapod is there already" "NOT the file"
@@ -154,7 +159,10 @@ for shell in ${SHELLS:-sh}; do
     fresh; rm "${new:?}/${file:?}"; refuses "$file is missing" "cannot fetch"
     fresh; echo "$file half" > "$www/how"; refuses "$file stops halfway" "cannot fetch"
   done
-  fresh; echo "SHA256SUMS huge" > "$www/how"; refuses "a list of 40 MB" "cannot fetch"
+  for file in SHA256SUMS SHA256SUMS.sig "$name"; do
+    fresh; echo "$file huge" > "$www/how"; refuses "$file has 40 MB" "cannot fetch"
+  done
+  fresh; echo "SHA256SUMS.sig moves" > "$www/how"; installs "a release comes out in the middle" 0.2.0
   fresh; echo "SHA256SUMS drips" > "$www/how"; refuses "a list that comes too slowly" "cannot fetch"
   fresh; script=$work/https.sh; refuses "an address without https" "cannot fetch"; script=$work/install.sh
   fresh; rm "${new:?}/${name:?}"; sign "$new"; refuses "nothing for this system" "no archive for"
@@ -183,16 +191,23 @@ for shell in ${SHELLS:-sh}; do
     fresh; mkdir "$bin"; chmod 775 "$bin"; refuses "root, and a group can write to the folder" "others than root"
     fresh; mkdir "$bin"; chown 1234 "$top"; refuses "root, and the folder above is somebody else's" "others than root"
     fresh; chmod 777 "$top"; refuses "root, and all can write to the folder above" "others than root"
-    fresh; chmod 1777 "$top"; installs "root, and the folder above is like /tmp" 0.2.0
+    fresh; mkdir "$bin"; chmod 1777 "$top"; installs "root, and the folder above is like /tmp" 0.2.0
+    fresh; chmod 1777 "$top"; refuses "root, and the folder would be a new one in one like /tmp" "others than root"
+    fresh; mkdir "$bin"; chmod 1777 "$bin"; refuses "root, and the folder is like /tmp" "others than root"
+    fresh; ln -s "$top/later" "$bin"; refuses "root, and the folder is a link to nothing" "is no folder"
+    if [ "$(uname -s)" = Darwin ]; then
+      fresh; mkdir "$bin"; chmod +a "everyone allow add_file,delete_child" "$bin"; refuses "root, and an access list lets all write" "others than root"
+      chmod -N "$bin"
+    fi
     fresh; there "evapod 0.1.0"; chown 1234 "$bin/evapod"; refuses "root, and evapod is somebody else's" "others than root can change"
-    fresh; fakes; fake curl "touch '$top/ran'; exit 1"; PATH=$work/fake:$PATH install || true
+    fresh; fakes; for program in id curl; do fake $program "touch '$top/ran'; echo 501; exit 1"; done; PATH=$work/fake:$PATH install || true
     if [ -e "$top/ran" ]; then bad "root ran a program out of PATH"; else ok "root runs no program of others out of PATH"; fi
   else
     fresh; mkdir "$bin"; chmod 500 "$bin"; refuses "a folder that is not ours" "may not write"
     # Each of them is missed before anything else is used.
     for missing in awk curl tar ssh-keygen; do
       fresh; fakes
-      for program in id awk curl tar ssh-keygen; do [ $program = $missing ] || fake $program "exec $(command -v $program) \"\$@\""; done
+      for program in awk curl tar ssh-keygen; do [ $program = $missing ] || fake $program "exec $(command -v $program) \"\$@\""; done
       refuses_with "$work/fake" "without $missing" "needs $missing"
     done
     linux='case $1 in -m) echo x86_64 ;; *) echo Linux ;; esac'

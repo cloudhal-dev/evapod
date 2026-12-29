@@ -48,14 +48,20 @@ is_version() {
   echo "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
 }
 
-# Whether nobody but root can change what lies at this path. In a folder like /tmp, others cannot touch what is root's.
+# Whether nobody but root can change what lies at this path. If not, `open` says where. A folder above it may be like /tmp,
+# where others cannot touch what is root's. The path itself may not: others could put something into it after this.
 only_root() { # <path without links>
-  path=$1
+  open=$1 sticky=0
+  flags=-ldn
+  if [ $system = apple-darwin ]; then flags=-lden; fi # shows the access lists as well
   while :; do
     # shellcheck disable=SC2012 # `find` is missing on small systems, and only the first ten letters count.
-    ls -ldn "${path:-/}" | awk '{ exit !($3 == 0 && (substr($1, 6, 1) substr($1, 9, 1) !~ /w/ || substr($1, 10, 1) ~ /[tT]/)) }' || return 1
-    [ -n "$path" ] || return 0
-    path=${path%/*}
+    ls $flags "${open:-/}" | awk -v sticky=$sticky '
+      NR == 1 { fine = $3 == 0 && (substr($1, 6, 1) substr($1, 9, 1) !~ /w/ || (sticky && substr($1, 10, 1) ~ /[tT]/)) }
+      NR > 1 && / allow / { fine = 0 }
+      END { exit !fine }' || return 1
+    [ -n "$open" ] || return 0
+    open=${open%/*} sticky=1
   done
 }
 
@@ -88,7 +94,7 @@ find_target() {
 find_folder() {
   case $to in /*) ;; *) to=$PWD/$to ;; esac
   base=$to rest=
-  while [ ! -e "$base" ]; do
+  while [ ! -e "$base" ] && [ ! -L "$base" ]; do
     rest=/${base##*/}$rest
     base=${base%/*}
     [ -n "$base" ] || base=/
@@ -98,12 +104,15 @@ find_folder() {
   base=$(cd -P "$base" && pwd -P) || die "you may not look into $to"
   base=${base%/}
   to=$base$rest
-  [ -w "${base:-/}" ] || die "you may not write to $to. Use sudo, or another folder: --to \"\$HOME/.local/bin\""
+  if [ ! -w "${base:-/}" ]; then
+    [ "$me" != 0 ] || die "not even root can write to $to. Take another folder with --to"
+    die "you may not write to $to. Use sudo, or another folder: --to \"\$HOME/.local/bin\""
+  fi
   [ ! -L "$to/evapod" ] || die "$to/evapod is a link, so something else put it there, such as Homebrew. Update it with that, or take the link away"
   [ ! -d "$to/evapod" ] || die "$to/evapod is a folder"
-  if [ "$(id -u)" = 0 ]; then
+  if [ "$me" = 0 ]; then
     # Otherwise somebody else could change a program that root runs.
-    only_root "$base" || die "others than root can write to $to or to a folder above it. Leave out sudo, or take another folder with --to"
+    only_root "$base" || die "others than root can change ${open:-/}. Leave out sudo, or take another folder with --to"
     [ ! -e "$to/evapod" ] || only_root "$to/evapod" || die "others than root can change $to/evapod. Take it away first"
   fi
 }
@@ -122,8 +131,9 @@ main() {
   done
 
   # Root takes the programs of the system, and none from a folder of somebody else.
-  search=$PATH
-  if [ "$(id -u)" = 0 ]; then PATH=/usr/bin:/bin:/usr/sbin:/sbin; fi
+  search=$PATH system_path=/usr/bin:/bin:/usr/sbin:/sbin
+  me=$(PATH=$system_path; id -u) || die "it cannot find out who you are"
+  if [ "$me" = 0 ]; then PATH=$system_path; fi
   need awk
   need curl
   need tar
@@ -166,8 +176,9 @@ main() {
     fi
   fi
 
+  # Not `latest` again, which may be another one by now.
   from=$RELEASES/download/v$version
-  fetch "$archive" 200000
+  fetch "$archive" 40000
   listed=$(grep -F "  $archive" "$work/SHA256SUMS" | cut -d ' ' -f 1)
   [ "$(sha256 "$work/$archive")" = "$listed" ] ||
     die "$archive is NOT the file that we signed. Try again, and if it stays so, please tell us: https://github.com/cloudhal-dev/evapod/security"
@@ -178,6 +189,7 @@ main() {
     die "the program does not run here. If the disk of $to does not allow programs (noexec), take another folder with --to"
   mkdir -p "$to" || die "cannot make $to"
   mv -f "$new" "$to/evapod"
+  rm -rf "${work:?}"
 
   echo "evapod $version is in $to${before:+, where $before was}. Its signature is ours."
   if [ -n "$before" ]; then echo "What runs already goes on with the old one until you restart it."; fi
@@ -187,7 +199,7 @@ main() {
     if [ -z "$found" ]; then
       echo "Your shell does not look into that folder yet: add it to PATH."
     elif ! [ "$found" -ef "$to/evapod" ]; then
-      echo "But your shell takes $found first."
+      echo "But your shell takes $found. Put $to before it in PATH."
     fi
   fi
   echo "What to do next: https://github.com/cloudhal-dev/evapod#setting-up-a-site"

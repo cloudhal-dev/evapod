@@ -36,8 +36,8 @@ curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/insta
 `--version 0.1.0` takes that version; without it, evapod never goes back to an older one. The same line is also the update. It needs
 `curl` and `ssh-keygen` (the package `openssh-client` or `openssh-clients`), and on Linux 64 bits and glibc 2.31 or newer, so not Alpine.
 
-With `sudo` it refuses a folder that others than root can change, because they could then change a program that root runs. That is so for
-`/usr/local/bin` where Homebrew runs on a Mac with Intel's processor. Leave out `sudo` there. It also refuses to replace a link, which is
+With `sudo` it refuses a folder that others than root can change, because they could then change a program that root runs. It says which
+folder that is. For `/usr/local/bin` it is so where Homebrew runs on a Mac with Intel's processor: leave out `sudo` there. It also refuses to replace a link, which is
 how Homebrew puts its programs there.
 
 **What it does not protect against:** somebody who has taken over our GitHub account.

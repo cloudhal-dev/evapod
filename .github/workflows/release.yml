@@ -54,7 +54,7 @@ jobs:
       - run: release/build.sh aarch64-apple-darwin
       - run: release/build.sh x86_64-apple-darwin
       - run: tar -xzf dist/*-aarch64-apple-darwin.tar.gz -C "$RUNNER_TEMP" && "$RUNNER_TEMP"/evapod-*/evapod --version
-      - run: release/try-install.sh dist
+      - run: release/try-install.sh dist && sudo release/try-install.sh
       # Only looks. A release does not wait for Homebrew.
       - run: release/try-formula.sh
         if: github.event_name == 'pull_request'
