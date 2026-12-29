@@ -72,14 +72,8 @@ const WHOLE_ORDER: Duration = Duration::from_secs(10 * 60);
 
 const LOOKUP: Duration = Duration::from_secs(5);
 const KNOCK: Duration = Duration::from_secs(10);
-/// Between two looks whether we can be reached. It grows from the first to the second.
-const LOOK_AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(60)];
 /// Failed looks before it is called a problem. The first ones come before an agent is connected.
 const LOOKS_BEFORE_A_PROBLEM: u32 = 3;
-/// Some networks do not let a machine reach its own public address, and the authority still can. So
-/// after this time we order without having met ourselves.
-const ORDER_ANYWAY: Duration = Duration::from_secs(10 * 60);
-
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// After each failed order. Let's Encrypt allows five failed checks per name and hour.
@@ -91,6 +85,27 @@ const AFTER_FAILURE: [Duration; 6] = [
     HOUR,
     Duration::from_secs(3 * 60 * 60),
 ];
+
+/// How long to wait for what.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// Between two looks whether we can be reached. It grows from the first to the second.
+    look_again: [Duration; 2],
+    /// Some networks do not let a machine reach its own public address, and the authority still can.
+    /// So after this time we order without having met ourselves.
+    order_anyway: Duration,
+    /// When that has failed, the name probably leads to somebody else: an evapod that stands by for
+    /// a move looks like this for months. So this long we only look, and order when we meet ourselves.
+    order_anyway_again: Duration,
+    after_failure: [Duration; 6],
+}
+
+const PACE: Pace = Pace {
+    look_again: [Duration::from_secs(1), MINUTE],
+    order_anyway: Duration::from_secs(10 * 60),
+    order_anyway_again: Duration::from_secs(24 * 60 * 60),
+    after_failure: AFTER_FAILURE,
+};
 
 /// How often the authority is asked when it wants us to renew: as often as it says, within these.
 const ASK_AGAIN: [Duration; 2] = [MINUTE, Duration::from_secs(24 * 60 * 60)];
@@ -162,6 +177,7 @@ pub struct Keeper {
     folder: PathBuf,
     http: Http,
     shown: Arc<Shown>,
+    pace: Pace,
 }
 
 impl Keeper {
@@ -184,6 +200,7 @@ impl Keeper {
             http: Http::new(config.ca_file.as_deref())?,
             folder,
             shown,
+            pace: PACE,
         })
     }
 
@@ -232,11 +249,11 @@ impl Keeper {
 
     /// Orders until there is a new certificate.
     async fn obtain(&self, mut replaces: Option<CertificateIdentifier<'static>>) -> Certificate {
-        for pause in AFTER_FAILURE
-            .into_iter()
-            .chain(std::iter::repeat(AFTER_FAILURE[AFTER_FAILURE.len() - 1]))
-        {
-            let met_ourselves = self.wait_until_reachable().await;
+        let mut pauses = self.pace.after_failure.into_iter();
+        let mut pause = Duration::ZERO;
+        let mut anyway = self.pace.order_anyway;
+        loop {
+            let met_ourselves = self.wait_until_reachable(anyway).await;
             info!(
                 hostname = self.hostname,
                 met_ourselves, "ordering a certificate"
@@ -272,10 +289,15 @@ impl Keeper {
                 Err(_) => (anyhow::anyhow!("the authority took too long"), false),
             };
             self.failed(&error);
-            let slowly = limited || !met_ourselves;
-            sleep(if slowly { pause.max(HOUR) } else { pause }).await;
+            if limited || met_ourselves {
+                pause = pauses.next().unwrap_or(pause);
+                sleep(if limited { pause.max(HOUR) } else { pause }).await;
+            }
+            anyway = match met_ourselves {
+                true => self.pace.order_anyway,
+                false => self.pace.order_anyway_again,
+            };
         }
-        unreachable!("the pauses never end")
     }
 
     /// Returns the certificate, and the text to keep.
@@ -341,18 +363,18 @@ impl Keeper {
         Ok(certificate)
     }
 
-    /// Waits until a connection to the name ends here, and says whether it did. It gives up when that
-    /// may be only the fault of this network.
-    async fn wait_until_reachable(&self) -> bool {
+    /// Waits until a connection to the name ends here, and says whether it did. It gives up after
+    /// `anyway` when that may be only the fault of this network.
+    async fn wait_until_reachable(&self, anyway: Duration) -> bool {
         let start = tokio::time::Instant::now();
-        let mut pause = LOOK_AGAIN[0];
+        let mut pause = self.pace.look_again[0];
         for looks in 1_u32.. {
             let problem = match self.meet_ourselves().await {
                 Ok(()) => return true,
                 Err(problem) => problem,
             };
             let may_be_only_here = !matches!(problem, NotReached::NoRecord(_));
-            if may_be_only_here && start.elapsed() >= ORDER_ANYWAY {
+            if may_be_only_here && start.elapsed() >= anyway {
                 return false;
             }
             if looks == LOOKS_BEFORE_A_PROBLEM {
@@ -362,7 +384,7 @@ impl Keeper {
                 self.shown.problem(problem.to_string());
             }
             sleep(pause).await;
-            pause = (pause * 2).min(LOOK_AGAIN[1]);
+            pause = (pause * 2).min(self.pace.look_again[1]);
         }
         unreachable!("the looks never end")
     }
@@ -796,7 +818,7 @@ fn read_private(file: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, sync::watch};
     use tokio_rustls::LazyConfigAcceptor;
 
     use super::*;
@@ -900,13 +922,72 @@ mod tests {
         tokio::spawn(async move { while stranger.accept().await.is_ok() {} });
         let keeper = keeper(folder.path(), Some(address));
         let start = tokio::time::Instant::now();
-        assert!(!keeper.wait_until_reachable().await);
+        let anyway = PACE.order_anyway;
+        assert!(!keeper.wait_until_reachable(anyway).await);
         let waited = start.elapsed();
-        assert!(
-            waited >= ORDER_ANYWAY && waited < ORDER_ANYWAY * 2,
-            "{waited:?}"
-        );
+        assert!(waited >= anyway && waited < anyway * 2, "{waited:?}");
         assert!(keeper.shown.progress().1.is_some());
+    }
+
+    /// Passes connections on to the address in the channel, like a name whose record can change.
+    async fn name(leads_to: watch::Receiver<SocketAddr>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut visitor, _)) = listener.accept().await {
+                let to = *leads_to.borrow();
+                tokio::spawn(async move {
+                    let mut end = TcpStream::connect(to).await?;
+                    tokio::io::copy_bidirectional(&mut visitor, &mut end).await
+                });
+            }
+        });
+        address
+    }
+
+    /// Whoever prepares a move starts the new agent while the name still leads to the old way. On the
+    /// day of the move the certificate has to come at once.
+    #[tokio::test]
+    async fn an_agent_that_stands_by_orders_as_soon_as_the_name_leads_to_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let stranger = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (moved, leads_to) = watch::channel(stranger.local_addr().unwrap());
+        tokio::spawn(async move { while stranger.accept().await.is_ok() {} });
+
+        // An authority that takes connections and never gives an answer.
+        let authority = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config(folder.path(), Some(name(leads_to).await));
+        config.directory_url = format!("https://{}/dir", authority.local_addr().unwrap());
+        let (count, mut asked) = watch::channel(0);
+        tokio::spawn(async move {
+            while authority.accept().await.is_ok() {
+                count.send_modify(|count| *count += 1);
+            }
+        });
+
+        let shown = Arc::new(Shown::default());
+        let mine = site(shown.clone()).await;
+        let mut keeper = Keeper::new(NAME, &config, shown).unwrap();
+        keeper.pace.look_again = [Duration::from_millis(5), Duration::from_millis(20)];
+        keeper.pace.order_anyway = Duration::from_millis(100);
+        let keeper = tokio::spawn(keeper.run());
+
+        let soon = Duration::from_secs(5);
+        let first = asked.wait_for(|asked| *asked > 0);
+        timeout(soon, first).await.expect("one try").unwrap();
+        // What belongs to this try, and then it must be quiet.
+        sleep(Duration::from_millis(300)).await;
+        let before = *asked.borrow();
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(*asked.borrow(), before, "it asks again and again");
+
+        moved.send(mine).unwrap();
+        let next = asked.wait_for(|asked| *asked > before);
+        timeout(soon, next)
+            .await
+            .expect("no order after the move")
+            .unwrap();
+        keeper.abort();
     }
 
     #[test]
