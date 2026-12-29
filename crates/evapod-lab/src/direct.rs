@@ -29,13 +29,13 @@ pub async fn run(
         }],
     })?);
     let proxy = Proxy::default();
-    let room = WaitingRoom::new(limits::default_waiting_bytes(), 1 << 20);
+    let room = WaitingRoom::new(limits::default_waiting_bytes());
     let listener = TcpListener::bind(addr).await?;
     loop {
         let (stream, visitor) = listener.accept().await?;
         stream.set_nodelay(true)?;
         let (proxy, site) = (proxy.clone(), site.clone());
-        let visitor = Visitor::new(visitor.ip(), room.clone());
+        let visitor = Visitor::new(visitor.ip(), room.clone(), 0);
         tokio::spawn(async move { proxy.serve(stream, visitor, site).await });
     }
 }

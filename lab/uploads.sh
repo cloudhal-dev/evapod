@@ -15,6 +15,6 @@ while kill -0 $client 2>/dev/null; do
 done
 echo "agent at most: $peak KB with a total of $((TOTAL / 1000)) KB"
 echo "visitors cut for room: $(grep -c 'the memory for waiting data is full' "$RUN/agent.log")"
-grep -o 'the memory for uploads.*' "$RUN/agent.log"
+grep -o 'the memory for data that waits.*' "$RUN/agent.log"
 # The rest is for the program itself, and for those that are cut and not gone yet.
 [ $peak -lt $((TOTAL / 1000 * 3 / 2 + 10000)) ] || { echo "FAILED: the total does not hold" >&2; exit 1; }

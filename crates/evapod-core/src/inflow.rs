@@ -1,8 +1,10 @@
-//! What visitors send, on its way to an origin. An origin can be slower than its visitors, and then
-//! data waits here. It is counted, so that all of it together stays below a limit.
+//! What passes through an agent, in both directions. An origin can be slower than its visitors and a
+//! visitor slower than its origin, and then data waits here. It is counted, so that all of it together
+//! stays below a limit.
 //!
-//! Data waits in two places. In front of TLS it is the window of the visitor's stream. Behind TLS,
-//! HTTP/2 has a window of its own, which fills even while the stream is read. For both, a task takes
+//! What a visitor sends waits in two places. In front of TLS it is the window of the visitor's stream.
+//! Behind TLS, HTTP/2 has a window of its own, which fills even while the stream is read. And every
+//! request has a connection to its origin, with buffers in the kernel. For each of these, a task takes
 //! what arrives and hands it on, and notices when nobody wants it.
 
 use std::{
@@ -11,10 +13,10 @@ use std::{
     pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
-    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
+use futures_util::FutureExt;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -27,49 +29,68 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     limits::{Waiter, WaitingRoom},
-    splice::CHUNK,
+    splice::{CHUNK, KEEPS_UP},
     transport::RecvStream,
 };
 
 /// What one HTTP/2 connection may have sent and not seen taken, over all its requests.
 pub const H2_WINDOW: u32 = 1 << 20;
-/// An origin that takes the next piece within this time keeps up. Without it, every fast upload
-/// would count as waiting between two pieces.
-const KEEPS_UP: Duration = Duration::from_millis(20);
+/// The size of each buffer of a connection to an origin. Left alone, Linux lets them grow to several
+/// megabytes, and one HTTP/2 visitor can make the agent open hundreds of these connections. Origins
+/// are near, so this is enough: at 1 ms it allows 160 MB/s.
+pub const ORIGIN_BUFFER: u32 = 128 * 1024;
+/// Linux doubles the size that a program asks for, for its own bookkeeping.
+const IN_THE_KERNEL: u64 = 2 * ORIGIN_BUFFER as u64;
+/// The most that the HTTP client reads from an origin at once. Smaller pieces make HTTP/2 slower.
+pub const ORIGIN_CHUNK: usize = 2 * CHUNK;
+/// The most that waits for one answer besides the kernel's buffer: a piece on its way to the visitor
+/// and one with the HTTP client.
+const ANSWER: u64 = 2 * ORIGIN_CHUNK as u64;
 
-/// The most that can wait for one visitor: both windows, and a piece in each hand.
-pub fn most_per_visitor(stream_window: u32) -> u64 {
+/// The most that can wait of what one visitor sends: both windows, and a piece in each hand.
+fn most_per_visitor(stream_window: u32) -> u64 {
     u64::from(stream_window) + u64::from(H2_WINDOW) + 4 * CHUNK as u64
 }
 
-/// One visitor connection. However many of its uploads wait, it takes one place in the room.
+/// What a room must have for one upload to be able to wait.
+pub fn least_room(stream_window: u32) -> u64 {
+    most_per_visitor(stream_window) + IN_THE_KERNEL
+}
+
+/// One visitor connection.
 #[derive(Debug)]
 pub struct Visitor {
     address: IpAddr,
     room: Arc<WaitingRoom>,
+    windows: u64,
     /// Another visitor needed the memory.
     pushed_out: CancellationToken,
     left: CancellationToken,
-    waiting: Mutex<Uploads>,
+    uploads: Mutex<Uploads>,
 }
 
+/// All uploads of a visitor share the windows, so these count once.
 #[derive(Debug, Default)]
 struct Uploads {
-    number: usize,
-    place: Option<Waiter>,
+    waiting: usize,
+    windows: Option<Waiter>,
 }
 
 /// One upload that waits, until it is dropped.
-struct Waits<'a>(&'a Visitor);
+struct UploadWaits {
+    visitor: Arc<Visitor>,
+    _connection: Waiter,
+}
 
 impl Visitor {
-    pub fn new(address: IpAddr, room: Arc<WaitingRoom>) -> Arc<Self> {
+    pub fn new(address: IpAddr, room: Arc<WaitingRoom>, stream_window: u32) -> Arc<Self> {
         Arc::new(Self {
             address,
             room,
+            windows: most_per_visitor(stream_window),
             pushed_out: CancellationToken::new(),
             left: CancellationToken::new(),
-            waiting: Mutex::default(),
+            uploads: Mutex::default(),
         })
     }
 
@@ -86,37 +107,60 @@ impl Visitor {
         }
     }
 
-    fn waits(&self) -> Waits<'_> {
-        let mut waiting = self.waiting.lock().expect("no panic while counting");
-        waiting.number += 1;
-        if waiting.place.is_none() {
-            let place = self.room.enter(self.address, self.pushed_out.clone());
-            waiting.place = Some(place);
-        }
-        Waits(self)
+    fn waits(&self, bytes: u64) -> Waiter {
+        self.room
+            .enter(self.address, bytes, self.pushed_out.clone())
     }
 
-    /// Hands `item` on. An error means that nobody will take it any more.
-    async fn hand_on<T>(&self, to: &mpsc::Sender<T>, item: T) -> Result<(), ()> {
-        let mut free = pin!(to.reserve());
-        let free = match timeout(KEEPS_UP, free.as_mut()).await {
-            Ok(free) => free,
-            Err(_) => {
-                let _waits = self.waits();
-                free.await
-            }
-        };
-        free.map_err(drop)?.send(item);
-        Ok(())
+    /// `size` is the size of the whole upload, if it is known.
+    fn upload_waits(self: &Arc<Self>, size: Option<u64>) -> UploadWaits {
+        let mut uploads = self.uploads.lock().expect("no panic while counting");
+        uploads.waiting += 1;
+        if uploads.windows.is_none() {
+            uploads.windows = Some(self.waits(self.windows));
+        }
+        UploadWaits {
+            visitor: self.clone(),
+            _connection: self.waits(size.unwrap_or(u64::MAX).min(IN_THE_KERNEL)),
+        }
+    }
+
+    /// `size` is the size of the whole answer, if it is known.
+    fn answer_waits(&self, size: Option<u64>) -> Waiter {
+        self.waits(size.unwrap_or(u64::MAX).min(IN_THE_KERNEL + ANSWER))
     }
 }
 
-impl Drop for Waits<'_> {
+/// Hands `item` on and returns when it has been taken. An error means that nobody will take it any more.
+async fn hand_on<T, W>(to: &mpsc::Sender<T>, item: T, waits: impl FnOnce() -> W) -> Result<(), ()> {
+    to.send(item).await.map_err(drop)?;
+    taken(to, waits).await
+}
+
+/// Returns when nothing is left in the channel, which has one place. If that takes a while, it counts
+/// as waiting.
+async fn taken<T, W>(to: &mpsc::Sender<T>, waits: impl FnOnce() -> W) -> Result<(), ()> {
+    let mut free = pin!(to.reserve());
+    let free = match timeout(KEEPS_UP, free.as_mut()).await {
+        Ok(free) => free,
+        Err(_) => {
+            let _waits = waits();
+            free.await
+        }
+    };
+    free.map(drop).map_err(drop)
+}
+
+impl Drop for UploadWaits {
     fn drop(&mut self) {
-        let mut waiting = self.0.waiting.lock().expect("no panic while counting");
-        waiting.number -= 1;
-        if waiting.number == 0 {
-            waiting.place = None;
+        let mut uploads = self
+            .visitor
+            .uploads
+            .lock()
+            .expect("no panic while counting");
+        uploads.waiting -= 1;
+        if uploads.waiting == 0 {
+            uploads.windows = None;
         }
     }
 }
@@ -150,7 +194,7 @@ impl Reader {
                 };
                 let last = read.is_err();
                 tokio::select! {
-                    handed_on = visitor.hand_on(&sender, read) => {
+                    handed_on = hand_on(&sender, read, || visitor.upload_waits(None)) => {
                         if handed_on.is_err() || last {
                             return;
                         }
@@ -186,27 +230,50 @@ impl AsyncRead for Reader {
     }
 }
 
-/// The body of one HTTP/2 request.
+/// The body of a request or an answer, read by a task of its own.
 #[derive(Debug)]
-pub struct Upload {
+pub struct Passing {
     frames: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
-    /// Decides how the request to the origin is framed, so it must be the one of the real body.
+    /// Decides how the message is framed on its way on, so it must be the one of the real body.
     size: SizeHint,
 }
 
-impl Upload {
-    pub fn new(visitor: Arc<Visitor>, mut body: Incoming) -> Self {
+impl Passing {
+    /// The body of one HTTP/2 request.
+    pub fn upload(visitor: Arc<Visitor>, body: Incoming) -> Self {
+        let size = body.size_hint().upper();
+        Self::new(body, (), move || visitor.upload_waits(size))
+    }
+
+    /// The body of an answer. `connection` is dropped with it.
+    pub fn answer(visitor: Arc<Visitor>, body: Incoming, connection: impl Send + 'static) -> Self {
+        let size = body.size_hint().upper();
+        Self::new(body, connection, move || visitor.answer_waits(size))
+    }
+
+    fn new<W: Send>(
+        mut body: Incoming,
+        connection: impl Send + 'static,
+        waits: impl Fn() -> W + Send + Sync + 'static,
+    ) -> Self {
         let size = body.size_hint();
         let (sender, frames) = mpsc::channel(1);
+        // Usually the start has come with the head. Then both also leave together, in one packet.
+        let mut last = false;
+        if let Some(Some(first)) = body.frame().now_or_never() {
+            last = first.is_err();
+            sender.try_send(first).expect("the channel is empty");
+        }
         tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    frame = body.frame() => frame,
+            let _connection = connection;
+            while taken(&sender, &waits).await.is_ok() && !last {
+                let next = tokio::select! {
+                    next = body.frame() => next,
                     () = sender.closed() => return,
                 };
-                let Some(frame) = frame else { return };
-                let last = frame.is_err();
-                if visitor.hand_on(&sender, frame).await.is_err() || last {
+                let Some(next) = next else { return };
+                last = next.is_err();
+                if sender.send(next).await.is_err() {
                     return;
                 }
             }
@@ -215,7 +282,7 @@ impl Upload {
     }
 }
 
-impl Body for Upload {
+impl Body for Passing {
     type Data = Bytes;
     type Error = hyper::Error;
 
@@ -240,36 +307,51 @@ impl Body for Upload {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::FutureExt;
-
     use super::*;
 
     fn visitor(n: u8, room: &Arc<WaitingRoom>) -> Arc<Visitor> {
-        Visitor::new(IpAddr::from([192, 0, 2, n]), room.clone())
+        Visitor::new(IpAddr::from([192, 0, 2, n]), room.clone(), 0)
+    }
+
+    fn is_cut(visitor: &Visitor) -> bool {
+        visitor.cut().now_or_never().is_some()
     }
 
     #[test]
-    fn a_visitor_takes_one_place_for_all_its_uploads() {
-        let room = WaitingRoom::new(2, 1);
+    fn the_windows_count_once_for_all_uploads_of_a_visitor() {
+        let room = WaitingRoom::new(2 * (most_per_visitor(0) + 3 * IN_THE_KERNEL));
         let (a, b, c) = (visitor(1, &room), visitor(2, &room), visitor(3, &room));
-        let uploads = [a.waits(), a.waits(), a.waits()];
-        let _b = b.waits();
-        assert!(a.cut().now_or_never().is_none());
-        assert!(b.cut().now_or_never().is_none());
-        // The last one gives the place back.
+        let uploads = [None; 3].map(|size| a.upload_waits(size));
+        let _b = [None; 3].map(|size| b.upload_waits(size));
+        assert!(!is_cut(&a) && !is_cut(&b));
+        // The last one gives the place of the windows back.
         drop(uploads);
-        let _c = c.waits();
-        assert!(b.cut().now_or_never().is_none());
-        let _a = a.waits();
-        assert!(b.cut().now_or_never().is_some());
-        assert!(c.cut().now_or_never().is_none());
+        let _c = [None; 3].map(|size| c.upload_waits(size));
+        assert!(!is_cut(&b));
+        let _a = a.upload_waits(None);
+        assert!(is_cut(&b));
+        assert!(!is_cut(&c));
+    }
+
+    #[test]
+    fn small_answers_count_with_their_size() {
+        let room = WaitingRoom::new(IN_THE_KERNEL + ANSWER);
+        let a = visitor(1, &room);
+        let _small = [Some(1000); 100].map(|size| a.answer_waits(size));
+        assert!(!is_cut(&a));
+        let _large = a.answer_waits(None);
+        assert!(
+            is_cut(&a),
+            "one visitor alone cannot have more than the room"
+        );
     }
 
     #[tokio::test]
     async fn only_what_nobody_takes_counts_as_waiting() {
-        let room = WaitingRoom::new(1, 1);
+        let room = WaitingRoom::new(least_room(0));
         let (a, b) = (visitor(1, &room), visitor(2, &room));
-        let _b = b.waits();
+        let _b = b.upload_waits(None);
+        let waits = || a.upload_waits(None);
         let (sender, mut receiver) = mpsc::channel(1);
         let taker = async {
             for _ in 0..100 {
@@ -278,14 +360,14 @@ mod tests {
         };
         let giver = async {
             for n in 0..100 {
-                a.hand_on(&sender, n).await.unwrap();
+                hand_on(&sender, n, waits).await.unwrap();
             }
         };
         tokio::join!(taker, giver);
-        assert!(b.cut().now_or_never().is_none(), "a kept up");
-        a.hand_on(&sender, 0).await.unwrap();
-        let stuck = timeout(KEEPS_UP * 10, a.hand_on(&sender, 0));
+        assert!(!is_cut(&b), "a kept up");
+        // Also the last piece counts, although the task would have no other one to hand on.
+        let stuck = timeout(KEEPS_UP * 10, hand_on(&sender, 0, waits));
         assert!(stuck.await.is_err());
-        assert!(b.cut().now_or_never().is_some());
+        assert!(is_cut(&b));
     }
 }

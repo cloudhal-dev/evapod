@@ -2,12 +2,10 @@
 
 use std::{
     convert::Infallible,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    task::{self, Poll},
     time::Duration,
 };
 
@@ -20,7 +18,7 @@ use http::{
 };
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
-    body::{Body as _, Frame, Incoming, SizeHint},
+    body::{Body as _, Incoming},
     client::conn::http1,
     service::service_fn,
 };
@@ -29,6 +27,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
+use socket2::SockRef;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -42,7 +41,7 @@ use crate::{
     certs::SiteCertificate,
     config::SiteConfig,
     headers,
-    inflow::{H2_WINDOW, Upload, Visitor},
+    inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
     status::VisitorCounts,
     transport::POST_QUANTUM,
@@ -116,10 +115,13 @@ impl Default for Proxy {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(ORIGIN_CONNECT));
+        connector.set_recv_buffer_size(Some(ORIGIN_BUFFER as usize));
+        connector.set_send_buffer_size(Some(ORIGIN_BUFFER as usize));
         Self {
             origins: Client::builder(TokioExecutor::new())
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(ORIGIN_IDLE)
+                .http1_max_buf_size(ORIGIN_CHUNK)
                 .build(connector),
             counts: Arc::default(),
         }
@@ -256,16 +258,17 @@ impl Proxy {
         *request.version_mut() = Version::HTTP_11;
         let request = request.map(|body| {
             if is_h2 && !body.is_end_stream() {
-                Upload::new(visitor.clone(), body).boxed()
+                Passing::upload(visitor.clone(), body).boxed()
             } else {
                 body.boxed()
             }
         });
 
-        let mut response = if request.body().is_end_stream() {
-            self.origins.request(request).await?.map(BodyExt::boxed)
+        let (mut response, connection) = if request.body().is_end_stream() {
+            (self.origins.request(request).await?, None)
         } else {
-            upload(request, origin).await?
+            let (response, connection) = upload(request, origin).await?;
+            (response, Some(connection))
         };
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switched {
@@ -289,51 +292,39 @@ impl Proxy {
         }
         headers::rewrite_response(response.headers_mut(), switched);
         *response.version_mut() = Version::default();
-        Ok(Some(response))
+        Ok(Some(response.map(|body| {
+            if body.is_end_stream() {
+                body.boxed()
+            } else {
+                Passing::answer(visitor.clone(), body, connection).boxed()
+            }
+        })))
     }
 }
 
 /// Sends a request with a body on a connection of its own, which ends together with the request. One
 /// from the pool would stay as long as the origin does not read, with all the data it holds, also
-/// after the visitor has left.
-async fn upload(mut request: Request<Body>, origin: &Authority) -> anyhow::Result<Response<Body>> {
+/// after the visitor has left. The answer ends when the connection is dropped.
+async fn upload(
+    mut request: Request<Body>,
+    origin: &Authority,
+) -> anyhow::Result<(Response<Incoming>, AbortOnDropHandle<hyper::Result<()>>)> {
     let path = request.uri().path_and_query().cloned();
     *request.uri_mut() = path.context("a request without a path")?.into();
     let tcp = timeout(ORIGIN_CONNECT, TcpStream::connect(origin.as_str()))
         .await
         .context("the origin did not accept a connection in time")??;
     tcp.set_nodelay(true)?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
+    let socket = SockRef::from(&tcp);
+    socket.set_recv_buffer_size(ORIGIN_BUFFER as usize)?;
+    socket.set_send_buffer_size(ORIGIN_BUFFER as usize)?;
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(ORIGIN_CHUNK)
+        .handshake(TokioIo::new(tcp))
+        .await?;
     let connection = AbortOnDropHandle::new(tokio::spawn(connection));
     let response = sender.send_request(request).await?;
-    Ok(response.map(|body| Answer { body, connection }.boxed()))
-}
-
-/// The answer to an [`upload`]. Dropping it closes the connection.
-struct Answer {
-    body: Incoming,
-    #[expect(dead_code, reason = "held for its drop")]
-    connection: AbortOnDropHandle<hyper::Result<()>>,
-}
-
-impl hyper::body::Body for Answer {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        context: &mut task::Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.body).poll_frame(context)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
+    Ok((response, connection))
 }
 
 fn message(status: StatusCode) -> Response<Body> {

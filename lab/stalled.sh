@@ -56,7 +56,9 @@ show() {
       /sys/fs/cgroup/memory.stat' sh $part 2>/dev/null || echo "  $part is gone, out of memory: $(docker inspect -f '{{.State.OOMKilled}}' $NAME-$part)"
   done
 }
-for scenario in "stall $COUNT 12" "stuck h1 $COUNT 12"; do
+# Few HTTP/2 connections with many requests each cost an agent as much as many visitors.
+for scenario in "stall $COUNT 12" "stuck h1 $COUNT 12" "streams GET $((COUNT / 50 + 1)) 200 12" \
+  "streams POST $((COUNT / 50 + 1)) 200 12"; do
   container origin 4 2g /bin/evapod/evapod-lab origin 0.0.0.0:7080
   container gateway 2 "$MEMORY" /bin/evapod/evapod gateway /run/lab/gateway.toml
   container agent 3 2g /bin/evapod/evapod run /run/lab/agent.toml
