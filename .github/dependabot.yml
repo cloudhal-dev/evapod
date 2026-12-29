@@ -13,6 +13,12 @@ updates:
         patterns: ["*"]
         exclude-patterns: ["iroh*", "noq*"]
         update-types: [minor, patch]
+  # What the container image stands on.
+  - package-ecosystem: docker
+    directory: /release
+    schedule: { interval: weekly }
+    cooldown: { default-days: 5 }
+    commit-message: { prefix: chore }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }

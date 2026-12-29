@@ -17,3 +17,4 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 - The connector `cloudflare`, with the same rules for your sites, and a guide for
   [moving](https://github.com/cloudhal-dev/evapod/blob/main/docs/moving.md) between the two. There, Cloudflare can read what visitors send.
 - [Services](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md) for Linux and the Mac, and what to keep a copy of.
+- [A container image](https://github.com/cloudhal-dev/evapod/blob/main/docs/container.md) for both processors, without a shell and without root.

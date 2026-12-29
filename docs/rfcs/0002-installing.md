@@ -1,6 +1,6 @@
 # RFC 0002: how people get evapod
 
-- Status: **Proposed**, 2026-12-29. It decides nothing about how a release is made; that is in [releasing](../releasing.md).
+- Status: **Accepted**, 2026-12-29, with a container image on ghcr.io as one of the ways for 0.1. It decides nothing about how a release is made; that is in [releasing](../releasing.md).
 - Prices, rules and versions of others were read on that day.
 
 ## Summary
@@ -14,7 +14,7 @@ says clearly that it does not.
 | `install.sh`, one line in a terminal | a server, and a Mac without Homebrew | 0.1 |
 | Our own Homebrew tap | the Mac | 0.1 |
 | crates.io | people with Rust; and so that nobody else has the name | with 0.1, never before |
-| A container image | a gateway on a server that runs only containers | when somebody asks for it |
+| A container image on `ghcr.io` | servers on which everything runs in containers | 0.1 |
 | Homebrew's own collection, packages of distributions | | when others want evapod there |
 
 ## What decides
@@ -77,11 +77,21 @@ crates.io does not allow a package that only holds a name. So the **real** progr
 It needs an account in a person's name, and the packages have to be tried without publishing first: today `evapod` reads
 `release/signers`, which lies outside of its folder and would be missing.
 
+### A container image
+
+`ghcr.io/cloudhal-dev/evapod:0.1.0`, for both processors. It holds the two programs for Linux from the archives, unchanged, on Debian's C
+library, without a shell and without OpenSSL. [container.md](../container.md) says how to run it.
+
+- The image is also a **file of the release**, and so it has the same two proofs. A workflow copies it to `ghcr.io` when a person has signed and
+  published the release, after a look at our signature, and builds nothing. So no image can be seen before that, and no secret is needed.
+- `ghcr.io` belongs to the GitHub account. Somebody who takes that over can put another image under the same name. **Docker does not look
+  at our signature**, so the page shows how to get the digest out of the signed file, and to run exactly that one.
+- There is no `latest`. `0.1` follows the repairs and never goes back, and a new minor version, which can need a hand, comes only when somebody asks for it.
+- The engine `cloudflare` needs `cloudflared`, and that is not in the image.
+- It is one more thing to repair within 72 hours: a defect in the C library that reaches evapod needs a new version of ours.
+
 ### Not now
 
-- **A container image.** A gateway needs the ports 80 and 443 and a folder that stays. The service from
-  [service.md](../service.md) gives both, with stricter borders than a container has by default. An image would be a second thing to
-  sign and to repair within 72 hours.
 - **`.deb` and `.rpm`.** Worth it only with a repository that brings updates, and that is a server of its own with a key of its own.
 - **An evapod that updates itself.** RFC 0001, section 10 plans the command. It comes after 0.1, because the first release has nothing
   to update from.
@@ -96,6 +106,6 @@ It needs an account in a person's name, and the packages have to be tried withou
 
 ## Decided with the acceptance
 
-1. The table above, in this order.
+1. The table above, in this order. The first proposal had left the container image for later; the maintainer wanted it with 0.1.
 2. crates.io with 0.1, by hand, by a person.
 3. No paid check by Apple for 0.1.
