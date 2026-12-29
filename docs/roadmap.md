@@ -11,7 +11,7 @@ not on a date. There is no release before all of them are done.
 | 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | works with Let's Encrypt's test server on one machine; the rest needs the server of step 2 and a domain |
 | 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | both work on one machine; browsers trust it with step 4 |
 | 6. The `cloudflare` connector | tested with the real `cloudflared` | done ([results](cloudflare-2026-12.md)) |
-| 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | our own review is done ([results](security-review-2026-12.md)); somebody else's and the signing are left |
+| 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | our own review is done ([results](security-review-2026-12.md)); somebody else's is left. Releases can be [built, signed and checked](releasing.md); the key is missing |
 | 8. First public release, 0.1 | steps 1 to 7 | |
 
 Not in 0.1: Windows, HTTP/3 for visitors, raw TCP or UDP, wildcard certificates, more than one gateway for a name.

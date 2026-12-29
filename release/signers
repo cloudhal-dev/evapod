@@ -1,0 +1,2 @@
+# Who may sign a release of evapod, in the format that ssh-keygen calls "allowed signers". Every evapod has this
+# list built in. docs/releasing.md says how a key gets here. As long as there is none, there can be no release.

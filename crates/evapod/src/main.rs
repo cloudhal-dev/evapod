@@ -1,5 +1,6 @@
 //! The `evapod` command.
 
+mod release;
 mod share;
 mod status;
 
@@ -94,6 +95,14 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// Check that an evapod you have downloaded is a release of ours
+    ///
+    /// It has to lie next to the files SHA256SUMS and SHA256SUMS.sig of the same release. This evapod knows
+    /// the keys with which releases are signed.
+    Verify {
+        /// For example evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+        file: PathBuf,
+    },
     /// Print a script with which your shell completes evapod's commands
     Completions { shell: Shell },
 }
@@ -177,6 +186,7 @@ fn main() -> anyhow::Result<()> {
             // Dropping the runtime would wait for standard input, which does not end while evapod lives.
             std::process::exit(code);
         }
+        Command::Verify { file } => println!("{}", release::verify(&file)?),
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,
