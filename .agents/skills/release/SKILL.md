@@ -13,7 +13,7 @@ description: Prepares a release of evapod up to the point where a person has to 
    empty "Unreleased" above it. `release/notes.sh 0.1.0` prints what people will read; its links have to be whole addresses. Read it as
    somebody who only uses evapod: what do they have to do?
 4. **Ask the maintainer for the tag.** It cannot be moved or deleted afterwards.
-5. The workflow makes a draft. Check: four archives and `SHA256SUMS`, the text, and each archive starts on its system.
+5. The workflow makes a draft. Check: four archives, the image, `install.sh` and `SHA256SUMS`, the text, and each archive starts on its system.
 6. **The maintainer signs** with `release/sign.sh`, in their own terminal, and publishes. Never open the private key and never ask for the
    passphrase.
 7. Afterwards: install it as a new user would, `evapod verify` a file, and update what `docs/` says about versions.
