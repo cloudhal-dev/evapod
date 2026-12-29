@@ -6,10 +6,10 @@ not on a date. There is no release before all of them are done.
 | Step | Done when | State |
 |---|---|---|
 | 1. Transport behind our own types, several connections, limits in total | the tests pass, and only one module names iroh | done |
-| 2. Linux, on a real server | function, speed, packet loss and a week's memory are measured between a home network and a small server, with a real browser | works on Linux ([results](linux-2026-12.md)) and from a home network over the internet ([results](internet-2026-12.md)); a real browser and the week are left |
+| 2. Linux, on a real server | function, speed, packet loss and a week's memory are measured between a home network and a small server, with a real browser | works on Linux ([results](linux-2026-12.md)) and from a home network over the internet ([results](internet-2026-12.md)); the week is left |
 | 3. Joining, revoking, reload, status, the agent's limit on bandwidth | a person can set up a site from the README alone, in ten minutes | all five work; somebody still has to try the README alone |
-| 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | works with Let's Encrypt's test server on one machine; the rest needs the server of step 2 and a domain |
-| 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | both work on one machine; browsers trust it with step 4 |
+| 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | issued and renewed in the staging environment, and a real one issued ([results](internet-2026-12.md)); the CAA record is left |
+| 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | both work on one machine, and the redirect over the internet; `share` with a real certificate is left |
 | 6. The `cloudflare` connector | tested with the real `cloudflared` | done ([results](cloudflare-2026-12.md)) |
 | 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | our own review is done ([results](security-review-2026-12.md)); somebody else's is left. Releases can be [built, signed and checked](releasing.md) |
 | 8. First public release, 0.1 | steps 1 to 7 | |

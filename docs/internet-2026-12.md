@@ -3,7 +3,7 @@
 Step 2 of the [roadmap](roadmap.md) between a home network and a small cloud server in another country. Gateway: 2
 virtual cores, 1 GB of memory, Ubuntu 26.04. Agent and origin: a container on Ubuntu 24.04 at home, behind the home
 router, with no port opened. A round trip takes 84 ms. The visitor sits next to the gateway, so everything that it
-loads or sends crosses the home line once. Certificates came from our own test authority, not from a real one.
+loads or sends crosses the home line once. For the measurements the certificates came from our own test authority.
 
 One evening, one line, one server. Another line can behave differently.
 
@@ -62,7 +62,29 @@ congestion = "bbr"
 
 The limit on bandwidth holds on a real line too: with `to_visitors_mbit = 2`, 2.0 Mbit/s left the house.
 
+## A real certificate
+
+With a public host name, set up as the README says: invite, join, run. All of it with Let's Encrypt.
+
+| | |
+|---|---|
+| Staging: account and first certificate | 9 seconds after the agent had connected |
+| Staging: renewal | a certificate near its end was replaced after 9 seconds; 166 new connections meanwhile, none failed |
+| Production: the certificate | came at the first order, valid for 90 days; macOS and Chrome accept it |
+| After a restart of the agent | the same certificate, no new order |
+| `http://` | answered with a redirect to `https://` |
+
+For the renewal we did not wait two months. The agent got a certificate of our own that was about to end in place of
+the one it had, and noticed by itself that it was due.
+
+**In Chrome** the test page came over HTTP/2. 40 requests at once, a download, an upload, server-sent events and a
+WebSocket worked. The page was open for minutes and is off again.
+
+**What went wrong:** we had asked for the name once before its DNS record existed. The home router then remembered
+for minutes that there is no such name, and the browser found nothing although the site was up. The README now says
+so.
+
 ## Not measured yet
 
-A certificate from a real authority and a browser: both need a public host name. A line that builds up a queue. The
-week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
+The CAA record against a real authority. A relay with a real certificate: the gateway cannot order one for it yet. A
+line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
