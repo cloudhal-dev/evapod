@@ -6,3 +6,6 @@
 *.pem
 *.log
 .DS_Store
+# Settings of one person.
+/.claude/settings.local.json
+/.claude/worktrees

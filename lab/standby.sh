@@ -5,7 +5,7 @@
 source "$(dirname "$0")/common.sh"
 ROUNDS=${1:-2}
 setup
-cc -O2 -dynamiclib -o "$RUN/netwatch.dylib" "$LAB/netwatch.c"
+build_netwatch
 start_origin; start_gateway
 agents=0
 start_another() { # Starts the newest agent, in a folder of its own. [variables]

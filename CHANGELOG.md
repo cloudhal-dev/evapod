@@ -1,0 +1,17 @@
+# Changes
+
+What somebody who uses evapod notices, newest first. How versions are numbered is in
+[docs/releasing.md](docs/releasing.md#versions). There is no release yet.
+
+## Unreleased
+
+- `evapod gateway` and `evapod run`: your own way out, on any server with a public address. The gateway forwards encrypted
+  connections and cannot read what passes through it. [What it can see, and what somebody who controls it could
+  do](https://github.com/cloudhal-dev/evapod/blob/main/README.md#what-the-gateway-can-see).
+- Joining with a code that works once, taking the right back within a second, and `evapod status` on both sides.
+- Certificates from Let's Encrypt that are ordered and renewed by themselves.
+- A relay over TCP for networks that block UDP.
+- `evapod share`: a local port under a secret link, for a few hours.
+- The connector `cloudflare`, with the same rules for your sites, and a guide for
+  [moving](https://github.com/cloudhal-dev/evapod/blob/main/docs/moving.md) between the two. There, Cloudflare can read what visitors send.
+- [Services](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md) for Linux and the Mac, and what to keep a copy of.
