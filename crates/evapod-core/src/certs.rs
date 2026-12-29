@@ -46,6 +46,30 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
     Ok(Arc::new(config))
 }
 
+/// From when and until when a certificate is valid, in seconds since 1970.
+pub(crate) fn validity(certificate: &[u8]) -> anyhow::Result<(u64, u64)> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(certificate)?;
+    // A date before 1970 is odd and no reason to refuse it: it says "since ever".
+    let seconds = |time: x509_parser::time::ASN1Time| time.timestamp().max(0) as u64;
+    let validity = parsed.validity();
+    Ok((seconds(validity.not_before), seconds(validity.not_after)))
+}
+
+/// Two weeks before the end somebody should renew it, or in the last third of a short life.
+const RENEW: u64 = 14 * 24 * 60 * 60;
+
+/// Of the first certificate, which is the site's own.
+fn dates(file: &Path) -> anyhow::Result<Source> {
+    let chain = transport::read_certificates(file)?;
+    let first = chain.first().context("no certificate")?;
+    let (from, until) =
+        validity(first).with_context(|| format!("cannot read the dates in {}", file.display()))?;
+    Ok(Source::Files {
+        until,
+        late_at: until - RENEW.min(until.saturating_sub(from) / 3),
+    })
+}
+
 /// For asking a server. It trusts the public authorities, and the one in `ca_file` too.
 pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
@@ -63,13 +87,21 @@ pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CertificateState {
-    Files,
+    /// The owner has to renew it, and then evapod has to start again.
+    Files {
+        /// In seconds since 1970.
+        until: u64,
+        /// When it is time to renew it.
+        late_at: u64,
+    },
     /// Not there yet.
     Ordered,
     /// From the authority, and renewed by itself.
     Issued {
         /// In seconds since 1970.
         until: u64,
+        /// If it is still this one then, renewing has failed for a long time.
+        late_at: u64,
         /// Why the last try to renew it failed.
         problem: Option<String>,
     },
@@ -81,7 +113,13 @@ pub enum CertificateState {
 #[derive(Debug)]
 pub struct HostCertificate {
     clients: Arc<ServerConfig>,
-    acme: Option<Acme>,
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Files { until: u64, late_at: u64 },
+    Acme(Acme),
 }
 
 #[derive(Debug)]
@@ -128,14 +166,14 @@ impl HostCertificate {
         match config {
             CertificateConfig::Files(files) => Ok(Self {
                 clients: from_files(files, alpn)?,
-                acme: None,
+                source: dates(&files.cert_file)?,
             }),
             CertificateConfig::Acme(config) => {
                 let shown = Arc::new(acme::Shown::default());
                 let keeper = acme::Keeper::new(hostname, config, shown.clone())?;
                 Ok(Self {
                     clients: with_resolver(Arc::new(ForClients(shown.clone())), alpn),
-                    acme: Some(Acme {
+                    source: Source::Acme(Acme {
                         check: for_checks(shown.clone()),
                         shown,
                         task: tokio::spawn(keeper.run()).abort_handle(),
@@ -145,13 +183,30 @@ impl HostCertificate {
         }
     }
 
+    fn acme(&self) -> Option<&Acme> {
+        match &self.source {
+            Source::Files { .. } => None,
+            Source::Acme(acme) => Some(acme),
+        }
+    }
+
     /// For `evapod status`.
     pub fn state(&self) -> CertificateState {
-        let Some(acme) = &self.acme else {
-            return CertificateState::Files;
+        let acme = match &self.source {
+            Source::Files { until, late_at } => {
+                return CertificateState::Files {
+                    until: *until,
+                    late_at: *late_at,
+                };
+            }
+            Source::Acme(acme) => acme,
         };
         match acme.shown.progress() {
-            (Some(until), problem) if until > now() => CertificateState::Issued { until, problem },
+            (Some((until, late_at)), problem) if until > now() => CertificateState::Issued {
+                until,
+                late_at,
+                problem,
+            },
             (_, Some(problem)) => CertificateState::Problem(problem),
             (_, None) => CertificateState::Ordered,
         }
@@ -159,7 +214,7 @@ impl HostCertificate {
 
     /// The DNS record that lets only this evapod get certificates for the name.
     pub fn caa(&self) -> Option<String> {
-        self.acme.as_ref()?.shown.caa()
+        self.acme()?.shown.caa()
     }
 
     /// Picks the settings for one connection. The second value is true when the connection is a
@@ -173,8 +228,8 @@ impl HostCertificate {
 
     /// Whether there is one to show. Until the first order is done there is none.
     pub fn is_there(&self) -> bool {
-        let acme = self.acme.as_ref();
-        acme.is_none_or(|acme| acme.shown.certificate().is_some())
+        self.acme()
+            .is_none_or(|acme| acme.shown.certificate().is_some())
     }
 
     pub fn for_clients(&self) -> Arc<ServerConfig> {
@@ -183,7 +238,7 @@ impl HostCertificate {
 
     /// `None` if the certificate does not come from an authority.
     pub fn for_checks(&self) -> Option<Arc<ServerConfig>> {
-        Some(self.acme.as_ref()?.check.clone())
+        Some(self.acme()?.check.clone())
     }
 }
 
@@ -248,6 +303,36 @@ mod tests {
         }
         let group = server.negotiated_key_exchange_group()?;
         Some(group.name())
+    }
+
+    #[test]
+    fn a_certificate_from_files_is_late_in_the_last_two_weeks_or_the_last_third() {
+        const DAY: i64 = 86400;
+        let dates = |from: i64, until: i64| {
+            let folder = tempfile::tempdir().unwrap();
+            let mut params = rcgen::CertificateParams::new(["a.example".to_owned()]).unwrap();
+            let date = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+            (params.not_before, params.not_after) = (date(from), date(until));
+            let key = rcgen::KeyPair::generate().unwrap();
+            let file = folder.path().join("a.pem");
+            std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
+            match super::dates(&file).unwrap() {
+                Source::Files { until, late_at } => (until as i64, late_at as i64),
+                Source::Acme(_) => panic!("not from files"),
+            }
+        };
+        let start = 20_000 * DAY;
+        assert_eq!(
+            dates(start, start + 90 * DAY),
+            (start + 90 * DAY, start + 76 * DAY)
+        );
+        assert_eq!(
+            dates(start, start + 6 * DAY),
+            (start + 6 * DAY, start + 4 * DAY)
+        );
+        // Older than the time that computers count from.
+        assert_eq!(dates(-7300 * DAY, start), (start, start - 14 * DAY));
+        assert_eq!(dates(-7300 * DAY, -1), (0, 0));
     }
 
     #[test]

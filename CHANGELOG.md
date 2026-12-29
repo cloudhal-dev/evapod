@@ -8,7 +8,9 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 - `evapod gateway` and `evapod run`: your own way out, on any server with a public address. The gateway forwards encrypted
   connections and cannot read what passes through it. [What it can see, and what somebody who controls it could
   do](https://github.com/cloudhal-dev/evapod/blob/main/README.md#what-the-gateway-can-see).
-- Joining with a code that works once, taking the right back within a second, and `evapod status` on both sides.
+- Joining with a code that works once, and taking the right back within a second.
+- `evapod status` on both sides, which ends with an error when [something needs a
+  person](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#being-told-when-something-is-wrong).
 - Certificates from Let's Encrypt that are ordered and renewed by themselves.
 - A relay over TCP for networks that block UDP.
 - `evapod share`: a local port under a secret link, for a few hours.

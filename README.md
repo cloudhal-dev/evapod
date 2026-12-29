@@ -82,11 +82,14 @@ Both end with the terminal. [Running for good](docs/service.md) has services for
 back when a machine restarts, and says what to keep a copy of.
 
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
-record points to the gateway:
+record points to the gateway, and whether your web server answers:
 
 ```bash
 evapod status my-agent/agent.toml
 ```
+
+It ends with an error when something needs you, so [your machine can ask regularly](docs/service.md#being-told-when-something-is-wrong)
+and tell you.
 
 Visitors can use all of your internet connection, unless you set a limit. In `my-agent/agent.toml`, in
 megabits per second:

@@ -99,6 +99,43 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.cloudhal-dev.ev
 It starts with the Mac, before anybody logs in. If the disk is encrypted with FileVault, somebody has to type the password
 after each restart first. A Mac that sleeps serves nobody.
 
+## Being told when something is wrong
+
+evapod sends no messages, but `evapod status` ends with an error when something needs a person, and says what:
+
+| | At the gateway | Next to your web server |
+|---|---|---|
+| evapod is not running, or not connected | yes | yes |
+| an agent is not connected (one that only shares a page may be away) | yes | |
+| the gateway does not allow a name | | yes |
+| there is no certificate, or evapod could not renew it for long | for its relay | yes |
+| a certificate from files runs out within 14 days, or is in the last third of a short life | for its relay | yes |
+| the name leads elsewhere in the DNS | | yes |
+| your web server took no connection after a visitor came, and still takes none | | yes |
+
+So let the machine ask every five minutes. On Linux, a file `/etc/cron.d/evapod` with this line does it. Right after a start evapod
+may still be connecting, so it asks again after a minute before it says anything. `/path/to/your-command` stands for whatever
+sends you a message. It gets the text, and gets it again every five minutes until all is well:
+
+```text
+*/5 * * * * evapod /usr/local/bin/evapod status /var/lib/evapod/my-agent/agent.toml >/dev/null 2>&1 || sleep 60; text=$(/usr/local/bin/evapod status /var/lib/evapod/my-agent/agent.toml 2>&1 >/dev/null) || /path/to/your-command "$text"
+```
+
+- **`--standby`** is for an agent that waits while another one serves, such as [before a move](moving.md). It gets no certificate from an
+  authority until the name leads to it, and that is no fault.
+- **`--no-dns`** leaves out where the names lead. Use it if your network gives this machine other addresses than visitors get.
+- **`--json`** gives the same list in `problems`, for a program. `about` stays the same as long as a problem lasts; `what` can
+  contain how long it has lasted.
+
+What it does not notice:
+
+- A machine that is off tells nobody. So let another one open your site from time to time. That also finds most of the following.
+- A web server that takes connections and then closes them without an answer. There is a line in the log, at most one an hour.
+- A web server that never answers, or answers with an error of its own. The log says nothing about these.
+- A certificate from files that is not valid yet.
+- An old IPv6 address of your site in the DNS, if evapod knows the gateway only by its IPv4 address. The text shows both.
+- With Cloudflare, whether visitors arrive behind a login: evapod's own question does not get through it either.
+
 ## What to keep a copy of
 
 Copies must be encrypted or in a place that only you can read.

@@ -13,11 +13,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use http::{
-    Method, Request, Response, StatusCode, Version,
-    header::CONTENT_TYPE,
-    uri::{Authority, Scheme},
-};
+use http::{Method, Request, Response, StatusCode, Version, header::CONTENT_TYPE, uri::Scheme};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
     body::{Body as _, Incoming},
@@ -49,6 +45,7 @@ use crate::{
     ingress::{Ingress, request_host},
     limits::{ConnectionCap, Place, WaitingRoom},
     link::{Shared, Visit, tell_nobody},
+    origin,
     splice::CHUNK,
     status::VisitorCounts,
     transport::POST_QUANTUM,
@@ -57,7 +54,6 @@ use crate::{
 type Body = BoxBody<Bytes, hyper::Error>;
 
 const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
-const ORIGIN_CONNECT: Duration = Duration::from_secs(5);
 /// Shorter than the 5 seconds after which a common origin (Node.js) closes an idle connection, so
 /// a request does not race with that close.
 const ORIGIN_IDLE: Duration = Duration::from_secs(4);
@@ -184,9 +180,7 @@ impl Drop for Counted<'_> {
 
 impl Proxy {
     pub fn new(limit: RequestLimit) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(ORIGIN_CONNECT));
+        let mut connector = origin::connector();
         connector.set_recv_buffer_size(Some(ORIGIN_BUFFER as usize));
         connector.set_send_buffer_size(Some(ORIGIN_BUFFER as usize));
         Self {
@@ -417,7 +411,7 @@ impl Proxy {
         };
         *request.uri_mut() = http::Uri::builder()
             .scheme(Scheme::HTTP)
-            .authority(origin.clone())
+            .authority(origin.authority().clone())
             .path_and_query(path)
             .build()?;
 
@@ -445,12 +439,25 @@ impl Proxy {
             }
         });
 
+        let asked = origin.asked(&site.hostname);
         let (mut response, connection) = if request.body().is_end_stream() {
-            (self.origins.request(request).await?, None)
+            let response = self.origins.request(request).await;
+            let response = response
+                .map_err(anyhow::Error::from)
+                .inspect_err(|error| origin.failed(&site.hostname, error))?;
+            (response, None)
         } else {
-            let (response, connection) = upload(request, origin).await?;
+            let connected = origin.connect().await;
+            let tcp = connected.inspect_err(|error| origin.failed(&site.hostname, error))?;
+            let answered = upload(request, tcp).await.inspect_err(|error| {
+                if !is_from_visitor(error) {
+                    origin.failed(&site.hostname, error);
+                }
+            });
+            let (response, connection) = answered?;
             (response, Some(connection))
         };
+        asked.answered();
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switched {
             let visitor_side = visitor_side.context("the origin switched protocols unasked")?;
@@ -492,13 +499,10 @@ impl Proxy {
 /// after the visitor has left. The answer ends when the connection is dropped.
 async fn upload(
     mut request: Request<Body>,
-    origin: &Authority,
+    tcp: TcpStream,
 ) -> anyhow::Result<(Response<Incoming>, AbortOnDropHandle<hyper::Result<()>>)> {
     let path = request.uri().path_and_query().cloned();
     *request.uri_mut() = path.context("a request without a path")?.into();
-    let tcp = timeout(ORIGIN_CONNECT, TcpStream::connect(origin.as_str()))
-        .await
-        .context("the origin did not accept a connection in time")??;
     tcp.set_nodelay(true)?;
     let socket = SockRef::from(&tcp);
     socket.set_recv_buffer_size(ORIGIN_BUFFER as usize)?;
@@ -510,6 +514,12 @@ async fn upload(
     let connection = AbortOnDropHandle::new(tokio::spawn(connection));
     let response = sender.send_request(request).await?;
     Ok((response, connection))
+}
+
+/// The rest of the body did not come, for example because the visitor left.
+fn is_from_visitor(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<hyper::Error>();
+    error.is_some_and(hyper::Error::is_user)
 }
 
 /// Marks an answer that does not come from the origin.
@@ -620,5 +630,33 @@ mod tests {
                 "{protocol} {bytes:?}: {stayed:?}"
             );
         }
+    }
+
+    /// Otherwise the log blames the web server for somebody who closed the browser.
+    #[tokio::test]
+    async fn an_upload_that_the_visitor_breaks_off_is_not_the_web_servers_fault() {
+        let fails = async |body: Body| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let request = Request::post(format!("http://{address}/")).header("content-length", "9");
+            let origin = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // Nothing arrives when the body fails before the head was sent.
+                let _ = stream.read(&mut [0; 1024]).await;
+            };
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let (answer, ()) = tokio::join!(upload(request.body(body).unwrap(), tcp), origin);
+            answer.err().unwrap()
+        };
+        let whole = Full::from("123456789").map_err(|never| match never {});
+        let closed = fails(whole.boxed()).await;
+        assert!(!is_from_visitor(&closed));
+        // A body from a visitor fails with the same kind of error.
+        let left = futures_util::stream::iter([
+            Ok(hyper::body::Frame::data(Bytes::from("1234"))),
+            Err(closed.downcast().unwrap()),
+        ]);
+        let left = http_body_util::StreamBody::new(left);
+        assert!(is_from_visitor(&fails(BodyExt::boxed(left)).await));
     }
 }

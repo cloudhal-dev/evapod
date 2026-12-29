@@ -34,14 +34,24 @@ sed "s|^certificate = .*|$own|" "$RUN/my-agent/agent.toml" > "$RUN/agent.toml"
 mv "$RUN/my-agent/agent.key" "$RUN/agent.key"
 start_agent
 expect "a visitor" 200 "$(visit)"
-evapod status "$RUN/agent.toml"; expect "the agent's status" 0 $?
+# The name is in no DNS here.
+evapod status "$RUN/agent.toml"; expect "the status of an agent whose name leads nowhere" 1 $?
+evapod status --no-dns "$RUN/agent.toml"; expect "the agent's status" 0 $?
 evapod status "$RUN/gateway.toml"; expect "the gateway's status" 0 $?
 kill -9 $AGENT_PID; wait $AGENT_PID 2>/dev/null
 evapod status "$RUN/agent.toml"; expect "the status of a killed agent" 1 $?
 start_agent
-for _ in $(seq 50); do evapod status "$RUN/agent.toml" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 50); do evapod status --no-dns "$RUN/agent.toml" >/dev/null 2>&1 && break; sleep 0.1; done
 expect "every connection is post-quantum" "4 0" \
   "$(evapod status --json "$RUN/agent.toml" | awk '/"post_quantum": true/ { yes++ } /"post_quantum": false/ { no++ } END { print yes+0, no+0 }')"
+kill $ORIGIN_PID; wait $ORIGIN_PID 2>/dev/null
+expect "a visitor while the web server is down" 502 "$(visit)"
+sleep 1
+evapod status --no-dns "$RUN/agent.toml" >/dev/null; expect "the status then" 1 $?
+"$BIN/evapod-lab" origin "$ORIGIN" &
+for _ in $(seq 150); do evapod status --no-dns "$RUN/agent.toml" >/dev/null 2>&1 && break; sleep 0.1; done
+evapod status --no-dns "$RUN/agent.toml" >/dev/null; expect "the status after it is back" 0 $?
+grep "web server" "$RUN/agent.log" | sed 's/^/  | /'
 evapod gateway revoke "$RUN/gateway.toml" $SITE; expect "revoke" 0 $?
 start=$(now_ms); wait $AGENT_PID; expect "the agent ends" 1 $?
 echo "the agent ended $(($(now_ms) - start)) ms after the command"

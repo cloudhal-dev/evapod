@@ -1,45 +1,62 @@
 //! Which origin answers a request. The rules are fixed when the agent starts, and what no rule
 //! names is a 404.
 
-use anyhow::{Context, bail, ensure};
-use http::{Uri, uri::Authority};
+use std::sync::Arc;
 
-use crate::config::IngressConfig;
+use anyhow::ensure;
+use http::Uri;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::{
+    config::IngressConfig,
+    origin::{Origin, OriginDown},
+};
+
+#[derive(Debug)]
 struct Rule {
     /// Always starts with `/`.
     prefix: String,
-    origin: Authority,
+    /// Several rules can lead to the same one.
+    origin: Arc<Origin>,
 }
 
 /// The rules of one host name, tried in the order they are written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Ingress {
     rules: Vec<Rule>,
 }
 
 impl Ingress {
     pub fn new(rules: &[IngressConfig]) -> anyhow::Result<Self> {
-        let rules = rules
-            .iter()
-            .map(|rule| {
-                ensure!(
-                    rule.path.starts_with('/'),
-                    "the path {:?} must start with /",
-                    rule.path
-                );
-                Ok(Rule {
-                    prefix: rule.path.clone(),
-                    origin: parse_origin(&rule.origin)?,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Self { rules })
+        let mut known: Vec<Rule> = Vec::new();
+        for rule in rules {
+            ensure!(
+                rule.path.starts_with('/'),
+                "the path {:?} must start with /",
+                rule.path
+            );
+            let origin = Origin::parse(&rule.origin)?;
+            let same = known
+                .iter()
+                .find(|other| other.origin.authority() == origin.authority());
+            let origin = same.map_or_else(|| origin.into(), |other| other.origin.clone());
+            known.push(Rule {
+                prefix: rule.path.clone(),
+                origin,
+            });
+        }
+        Ok(Self { rules: known })
+    }
+
+    /// Those that do not answer.
+    pub fn down(&self) -> Vec<OriginDown> {
+        let mut down: Vec<_> = self.rules.iter().filter_map(|r| r.origin.down()).collect();
+        down.sort_by(|a, b| a.origin.cmp(&b.origin));
+        down.dedup();
+        down
     }
 
     /// The origin for a request path, or `None` for a 404.
-    pub fn origin(&self, path: &str) -> Option<&Authority> {
+    pub fn origin(&self, path: &str) -> Option<&Arc<Origin>> {
         if climbs(path) {
             return None;
         }
@@ -73,28 +90,6 @@ fn climbs(path: &str) -> bool {
         let name = segment.split(';').next().unwrap_or_default();
         name == "." || name == ".."
     })
-}
-
-fn parse_origin(origin: &str) -> anyhow::Result<Authority> {
-    let uri: Uri = origin
-        .parse()
-        .with_context(|| format!("the origin {origin:?} is not a URL"))?;
-    if uri.scheme_str() != Some("http") {
-        bail!("the origin {origin:?} must start with http://");
-    }
-    ensure!(
-        uri.path() == "/" && uri.query().is_none(),
-        "the origin {origin:?} must not have a path"
-    );
-    let authority = uri
-        .into_parts()
-        .authority
-        .context("the origin has no host")?;
-    ensure!(
-        !authority.as_str().contains('@'),
-        "the origin must not carry credentials"
-    );
-    Ok(authority)
 }
 
 /// The host a request is for, in lower case and without its port.
@@ -136,7 +131,14 @@ mod tests {
             ("/", "http://127.0.0.1:3"),
         ])
         .unwrap();
-        let port = |path| ingress.origin(path).unwrap().port_u16().unwrap();
+        let port = |path| {
+            ingress
+                .origin(path)
+                .unwrap()
+                .authority()
+                .port_u16()
+                .unwrap()
+        };
         assert_eq!(port("/api"), 1);
         assert_eq!(port("/api/v2"), 1);
         assert_eq!(port("/apix"), 3);

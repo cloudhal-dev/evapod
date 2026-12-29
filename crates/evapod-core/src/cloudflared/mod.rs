@@ -206,6 +206,7 @@ pub async fn run(
                 .map(|hostname| CloudflareSite {
                     hostname,
                     reach: Reach::Unknown,
+                    origins_down: Vec::new(),
                 })
                 .collect(),
             requests: 0,
@@ -240,6 +241,10 @@ impl Engine {
     fn tell(&self) -> CloudflareReport {
         let mut report = self.report.lock().expect("no panic while held").clone();
         report.requests = self.proxy.visitors().since_start;
+        for site in &mut report.sites {
+            let known = self.sites.get(&site.hostname);
+            site.origins_down = known.map(|site| site.ingress.down()).unwrap_or_default();
+        }
         report
     }
 
@@ -432,18 +437,18 @@ impl Engine {
                     (_, Next::Ask(when)) if when > Instant::now() => continue,
                     (leads, Next::Ask(_)) => {
                         let mut reach = self.check.ask(&site.hostname).await;
-                        if let (Reach::No(why), Some(Leads::Elsewhere(service))) =
-                            (&mut reach, leads)
+                        if let Some(Leads::Elsewhere(service)) = leads
+                            && reach != Reach::Here
                         {
-                            *why = format!(
+                            reach = Reach::No(format!(
                                 "the tunnel leads this name to {service}, not to http://{}",
                                 self.entrance
-                            );
+                            ));
                         }
                         next[number] = Next::Ask(
                             Instant::now()
                                 + match reach {
-                                    Reach::Here => self.timing.check_again,
+                                    Reach::Here | Reach::Guarded(_) => self.timing.check_again,
                                     _ => self.timing.check_soon,
                                 },
                         );
@@ -460,6 +465,7 @@ impl Engine {
         let CloudflareSite {
             hostname,
             reach: before,
+            ..
         } = &mut report.sites[number];
         if *before == reach {
             return;
@@ -467,6 +473,10 @@ impl Engine {
         match &reach {
             Reach::No(why) => warn!(site = hostname, why, "visitors do not arrive here"),
             Reach::Here => info!(site = hostname, "visitors arrive here"),
+            Reach::Guarded(guard) => info!(
+                site = hostname,
+                guard, "nobody can see whether visitors arrive"
+            ),
             Reach::Unknown => info!(site = hostname, "the tunnel has an entry for this name now"),
         }
         *before = reach;

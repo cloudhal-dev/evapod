@@ -40,7 +40,7 @@ start the new one and look at it before you touch the DNS.
 
 3. Start it with `evapod run`. It may stand by like this for as long as you want. It looks every minute where the
    name leads, and orders the certificate when it leads to the gateway. Until then `evapod status` says that somebody
-   else answers for the name. Once a day it asks for a certificate anyway, for networks that cannot reach themselves,
+   else answers for the name; with `--standby` it does not count that as a fault. Once a day it asks for a certificate anyway, for networks that cannot reach themselves,
    and the authority refuses.
 4. Change the DNS record: instead of the `CNAME` to `….cfargotunnel.com`, an `A` record (and `AAAA`, if it has
    one) with the address of your gateway. If your DNS stays at Cloudflare, switch the proxy off for it ("DNS
