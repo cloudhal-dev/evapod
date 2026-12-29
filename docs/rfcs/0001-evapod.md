@@ -253,7 +253,8 @@ without that promise.
 
 `evapod share 3000` publishes a local port under a random name below the gateway's own domain, until the
 command ends. It needs one wildcard DNS record for the gateway and no wildcard certificate, because each
-name gets its own. Two things to know: names in certificates are public, so a random name is **not a secret**;
+name gets its own. Two things to know: names in certificates are public, so a random name is **not a secret**
+(strangers [came within a second](../internet-2026-12.md#showing-a-page-for-an-hour));
 and an authority limits how many certificates a domain gets per week, so each agent gets one such name and
 keeps it.
 
