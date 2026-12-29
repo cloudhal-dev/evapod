@@ -43,7 +43,8 @@ not set that mark. So 0.1 goes without Apple's paid check, and the page says to 
 It is one of the files of the release. It finds out the system, fetches the archive with `SHA256SUMS` and its signature, checks
 both with `ssh-keygen` against the key that is **written in the script**, and puts the program into `/usr/local/bin` or a folder that
 the person names. If anything does not fit, it installs nothing. It changes nothing else: no service, no `PATH`, no `sudo` by itself.
-`release/sign.sh` refuses files that it does not know, so it has to learn this one, and the script goes on the signed list too.
+The script is on the signed list too, and `release/sign.sh` compares it with the one in the repository. It does not replace a newer evapod by an
+older one unless somebody names the version.
 
 Whoever has taken over our GitHub account can also change the script. It protects against a false archive, not against a false
 script, and the page says so. Somebody who has evapod already is protected better: `evapod verify` has the key built in.
