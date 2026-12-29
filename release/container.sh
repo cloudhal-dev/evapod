@@ -9,6 +9,8 @@ found=(dist/evapod-*-x86_64-unknown-linux-gnu.tar.gz)
 [ ${#found[@]} = 1 ] && [ -f "${found[0]}" ] || die "dist/ needs the archives of one version for Linux"
 version=${found[0]#dist/evapod-}; version=${version%-x86_64-unknown-linux-gnu.tar.gz}
 commit=$(git rev-parse HEAD)
+# tar follows it, and it would be in the image.
+umask 022
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 mkdir "$context/data" "$context/amd64" "$context/arm64"

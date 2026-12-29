@@ -4,8 +4,8 @@ For a server on which everything else runs in containers too. Without that, [the
 in better than Docker does by itself. **There is no release yet, so there is no image to fetch.**
 
 The image is `ghcr.io/cloudhal-dev/evapod`. `0.1.0` is one version and never changes; `0.1` gets the repairs. There is no `latest`,
-because a new minor version can need a hand. It holds evapod and Debian's C library, no shell, and not `cloudflared`: for the engine
-`cloudflare`, use the service.
+because a new minor version can need a hand. It holds evapod on Debian's C library, without a shell and without OpenSSL. It does not hold
+`cloudflared`: for the engine `cloudflare`, use the service.
 
 ## The gateway
 
@@ -87,15 +87,27 @@ docker compose exec evapod evapod status my-agent/agent.toml
 ## What is different from the service
 
 - **Visitors over IPv6 can all look the same.** If the network of the containers has no IPv6, Docker hands these visitors on under its own
-  address. Then the limits for one visitor count for all of them together, and your web server sees a wrong address. Give the network
-  IPv6 (`enable_ipv6: true`), or have no `AAAA` record. Over IPv4 the right address arrives.
-- **Being told when something is wrong:** the line for cron in [service.md](service.md#being-told-when-something-is-wrong) works with
-  `docker compose -f /path/to/compose.yaml exec -T evapod evapod status my-agent/agent.toml`.
+  address. Then the limits for one visitor count for all of them together, and your web server sees a wrong address. Either have no `AAAA`
+  record, or do both: write `[::]` instead of `0.0.0.0` for `listen` and `redirect_listen` in `gateway.toml`, which takes visitors of both kinds,
+  and add this to its `compose.yaml` (Docker 27 or newer). One without the other shuts visitors over IPv6 out. Leave `quic_listen` as it is:
+  there, `[::]` would shut out agents that come over IPv4.
+
+  ```yaml
+  networks: { default: { enable_ipv6: true } }
+  ```
+
+- **Being told when something is wrong:** what [service.md](service.md#being-told-when-something-is-wrong) says holds here too, but with this
+  line. It runs as `root`, because it needs somebody who may use Docker:
+
+  ```text
+  */5 * * * * root s="/usr/bin/docker compose -f /path/to/compose.yaml exec -T evapod evapod status my-agent/agent.toml"; $s >/dev/null 2>&1 || sleep 60; text=$($s 2>&1 >/dev/null) || /path/to/your-command "$text"
+  ```
+
 - **What to keep a copy of** is the same: the folder with the keys.
 - An update is `docker compose pull` and `docker compose up -d`. It cuts the connections, as a restart does.
 
-`lab/container.sh <image>` tries all of this but the certificate authority. We tried it with Docker on Linux only, not with Podman or
-Kubernetes.
+`lab/container.sh <image>` starts a gateway and an agent with these settings and lets visitors come over IPv4 and IPv6, before each release.
+The compose files and the line for cron we tried by hand. All of it with Docker on Linux only, not with Podman or Kubernetes.
 
 ## Checking the image
 

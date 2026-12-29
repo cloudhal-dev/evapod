@@ -92,7 +92,7 @@ version becomes the text of its release, where only whole addresses work as link
 
 5. Read the draft, and publish it with the command that the script printed.
 6. That starts [`image.yml`](../.github/workflows/image.yml), which copies the container image from the release to `ghcr.io`. If it fails, run it
-   again; it builds nothing. The first time, the package is private: make it public in its settings on GitHub.
+   again; it builds nothing, and an old version that comes again does not take the place of a newer one. The first time, the package is private: make it public in its settings on GitHub.
 
 ## The key
 

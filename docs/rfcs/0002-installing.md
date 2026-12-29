@@ -80,13 +80,13 @@ It needs an account in a person's name, and the packages have to be tried withou
 ### A container image
 
 `ghcr.io/cloudhal-dev/evapod:0.1.0`, for both processors. It holds the two programs for Linux from the archives, unchanged, on Debian's C
-library, and no shell. [container.md](../container.md) says how to run it.
+library, without a shell and without OpenSSL. [container.md](../container.md) says how to run it.
 
 - The image is also a **file of the release**, and so it has the same two proofs. A workflow copies it to `ghcr.io` when a person has signed and
   published the release, after a look at our signature, and builds nothing. So no image can be seen before that, and no secret is needed.
 - `ghcr.io` belongs to the GitHub account. Somebody who takes that over can put another image under the same name. **Docker does not look
   at our signature**, so the page shows how to get the digest out of the signed file, and to run exactly that one.
-- There is no `latest`. `0.1` follows the repairs, and a new minor version, which can need a hand, comes only when somebody asks for it.
+- There is no `latest`. `0.1` follows the repairs and never goes back, and a new minor version, which can need a hand, comes only when somebody asks for it.
 - The engine `cloudflare` needs `cloudflared`, and that is not in the image.
 - It is one more thing to repair within 72 hours: a defect in the C library that reaches evapod needs a new version of ours.
 

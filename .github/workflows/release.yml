@@ -82,7 +82,8 @@ jobs:
         run: |
           docker run -d --name registry -p 127.0.0.1:5000:5000 registry@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/
-          release/push-image.sh dist/*-container.tar 127.0.0.1:5000/evapod --dest-tls-verify=false
+          release/push-image.sh dist/*-container.tar 127.0.0.1:5000/evapod --insecure
+          release/try-push.sh dist/*-container.tar 127.0.0.1:5000/try
       - name: A gateway and an agent from it
         run: |
           image=127.0.0.1:5000/evapod@${{ steps.image.outputs.digest }}
@@ -115,9 +116,11 @@ jobs:
         run: |
           ls -l
           test "$(ls | wc -l)" = 5
-          test -f "evapod-${GITHUB_REF_NAME#v}-container.tar"
+          test "$(../release/image-digest.sh "evapod-${GITHUB_REF_NAME#v}-container.tar")" = "$IMAGE"
           test "$(ls "evapod-${GITHUB_REF_NAME#v}"-*.tar.gz | wc -l)" = 4
           LC_ALL=C sha256sum evapod-* > SHA256SUMS
+        env:
+          IMAGE: ${{ needs.container.outputs.digest }}
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with: { subject-path: dist/evapod-* }
       # For those who have only the image from the registry.

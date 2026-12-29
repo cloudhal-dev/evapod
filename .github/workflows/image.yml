@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   push:
-    if: github.repository == 'cloudhal-dev/evapod'
+    if: github.repository == 'cloudhal-dev/evapod' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -23,7 +23,9 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, ref: "${{ github.event.release.tag_name }}" }
+        with: { persist-credentials: false, fetch-depth: 0, ref: "refs/tags/${{ github.event.release.tag_name }}" }
+      - name: The tag is on main
+        run: git merge-base --is-ancestor HEAD origin/main
       - run: gh release download "$TAG" -D dist -p "evapod-${TAG#v}-container.tar" -p SHA256SUMS -p SHA256SUMS.sig
         env:
           GH_TOKEN: ${{ github.token }}
@@ -31,7 +33,8 @@ jobs:
       - name: Our key has signed it
         working-directory: dist
         run: |
-          ssh-keygen -Y verify -f ../release/signers -I evapod -n evapod-release -s SHA256SUMS.sig < SHA256SUMS
+          git show origin/main:release/signers > "$RUNNER_TEMP/signers"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I evapod -n evapod-release -s SHA256SUMS.sig < SHA256SUMS
           sha256sum --check --ignore-missing --strict SHA256SUMS
       - run: skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
         env:
