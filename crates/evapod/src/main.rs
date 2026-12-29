@@ -6,7 +6,7 @@ mod status;
 
 use std::{
     ffi::OsString,
-    io::IsTerminal,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -217,15 +217,20 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Verify { file } => println!("{}", release::verify(&file)?),
         Command::Completions { shell } => {
-            clap_complete::generate(
-                shell,
-                &mut Arguments::command(),
-                "evapod",
-                &mut std::io::stdout(),
-            );
+            // Some shells' generators panic if a write fails.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Arguments::command(), "evapod", &mut script);
+            io::stdout().write_all(&script).or_else(stdout_error)?;
         }
     }
     Ok(())
+}
+
+fn stdout_error(error: io::Error) -> anyhow::Result<()> {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return Ok(());
+    }
+    Err(error.into())
 }
 
 fn change_gateway(command: GatewayCommand) -> anyhow::Result<()> {
@@ -262,21 +267,28 @@ fn state(config: &GatewayConfig) -> anyhow::Result<Option<State>> {
 }
 
 fn agents(config: &GatewayConfig) -> anyhow::Result<()> {
-    let show = |key: &PeerKey, hostnames: &[String], how: &str| {
-        println!("{key}  {how:<13}  {}", hostnames.join(" "));
+    let mut out = io::stdout().lock();
+    let mut show = |key: &PeerKey, hostnames: &[String], how: &str| {
+        writeln!(out, "{key}  {how:<13}  {}", hostnames.join(" "))
     };
     for agent in &config.agents {
-        show(&agent.key, &agent.hostnames, "configuration");
+        if let Err(error) = show(&agent.key, &agent.hostnames, "configuration") {
+            return stdout_error(error);
+        }
     }
     let Some(state) = state(config)? else {
         return Ok(());
     };
     let loaded = state.load()?;
     for agent in &loaded.agents {
-        show(&agent.key, &agent.hostnames, "joined");
+        if let Err(error) = show(&agent.key, &agent.hostnames, "joined") {
+            return stdout_error(error);
+        }
     }
     for (key, invitation) in state.invitations()? {
-        show(&key, &invitation.hostnames, "invited");
+        if let Err(error) = show(&key, &invitation.hostnames, "invited") {
+            return stdout_error(error);
+        }
     }
     for problem in loaded.problems {
         error!(problem, "an agent that joined has no rights now");
