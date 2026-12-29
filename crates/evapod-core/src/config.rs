@@ -23,6 +23,7 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 
 /// Either of the two files.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "a process has only one")]
 pub enum Config {
     Gateway(GatewayConfig),
     Agent(AgentConfig),
@@ -114,7 +115,7 @@ pub struct GatewayConfig {
 pub struct GatewayRelayConfig {
     /// The URL agents dial, for example `https://relay.example.com`.
     pub url: RelayUrl,
-    pub certificate: CertificateFiles,
+    pub certificate: CertificateConfig,
     /// A certificate authority to trust for `url` besides the public ones.
     pub ca_file: Option<PathBuf>,
 }
@@ -308,7 +309,7 @@ pub struct AcmeConfig {
     pub cache_dir: PathBuf,
     /// A certificate authority to trust for `directory_url` besides the public ones.
     pub ca_file: Option<PathBuf>,
-    /// Before it orders, the agent tries whether a connection to port 443 of the name ends at itself.
+    /// Before it orders, evapod tries whether a connection to port 443 of the name ends at itself.
     /// This is the address to try instead, for a network in which the name leads somewhere else.
     pub check_address: Option<SocketAddr>,
 }

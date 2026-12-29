@@ -104,5 +104,5 @@ name, which does not go through Cloudflare, it announced that and then added non
 
 ## Not measured yet
 
-A relay with a real certificate: the gateway cannot order one for it yet. A
-line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
+The relay with a certificate that the gateway ordered itself. It can do that now, and so far only a test authority
+on one machine has issued one (`lab/acme.sh`). A line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.

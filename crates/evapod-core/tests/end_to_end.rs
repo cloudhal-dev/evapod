@@ -18,10 +18,12 @@ use std::{
 use bytes::Bytes;
 use evapod_core::{
     agent,
+    certs::CertificateState,
     config::{
-        AgentConfig, AllowedAgent, BandwidthConfig, CertificateConfig, CertificateFiles,
-        Connections, ConnectorConfig, EvapodConfig, GatewayAddress, GatewayConfig,
-        GatewayRelayConfig, IngressConfig, JoinConfig, LimitsConfig, SiteConfig, TransportSettings,
+        AcmeConfig, AgentConfig, AllowedAgent, BandwidthConfig, CertificateConfig,
+        CertificateFiles, Connections, ConnectorConfig, EvapodConfig, GatewayAddress,
+        GatewayConfig, GatewayRelayConfig, IngressConfig, JoinConfig, LimitsConfig, SiteConfig,
+        TransportSettings,
     },
     connector::Status,
     gateway::Gateway,
@@ -570,6 +572,16 @@ async fn an_agent_comes_back_after_the_gateway_restarts() {
 
 /// A gateway with a relay, and the configuration of an agent that knows only that relay.
 async fn relay_only(lab: &Lab) -> (Gateway, EvapodConfig) {
+    let certificate = CertificateConfig::Files(lab.certificate("localhost"));
+    let (_, gateway, config) = relay_only_with(lab, |_| certificate).await;
+    (gateway, config)
+}
+
+/// The relay's certificate may depend on its port. The first value is for starting the gateway again.
+async fn relay_only_with(
+    lab: &Lab,
+    certificate: impl FnOnce(u16) -> CertificateConfig,
+) -> (GatewayConfig, Gateway, EvapodConfig) {
     // The relay's URL is part of the configuration, so its port must be known first.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -580,15 +592,16 @@ async fn relay_only(lab: &Lab) -> (Gateway, EvapodConfig) {
     config.listen.set_port(port);
     config.relay = Some(GatewayRelayConfig {
         url: url.clone(),
-        certificate: lab.certificate("localhost"),
+        certificate: certificate(port),
         ca_file: Some(lab.path("ca.pem")),
     });
+    let gateway_config = config.clone();
     let gateway = Gateway::start(config).await.unwrap();
     let mut config = lab.agent_config(&gateway);
     config.gateway.addresses.clear();
     config.gateway.relay_url = Some(url);
     config.gateway.relay_ca_file = Some(lab.path("ca.pem"));
-    (gateway, config)
+    (gateway_config, gateway, config)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -602,6 +615,68 @@ async fn an_agent_that_knows_only_the_relay_connects() {
         .await
         .unwrap();
     assert_eq!(status, StatusCode::OK);
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// The authority is not there, so the order fails. That it was placed at all shows that the gateway
+/// answered its own check: before that it orders nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_gets_the_certificate_of_its_relay_itself() {
+    let lab = Lab::new().await;
+    let folder = lab.path("acme");
+    let (gateway_config, gateway, agent_config) = relay_only_with(&lab, |port| {
+        CertificateConfig::Acme(AcmeConfig {
+            directory_url: "https://127.0.0.1:1/dir".into(),
+            cache_dir: folder.clone(),
+            ca_file: None,
+            check_address: Some(([127, 0, 0, 1], port).into()),
+        })
+    })
+    .await;
+    let relay = async || {
+        let answer = status::ask(&lab.path("gateway.sock")).await.ok()?;
+        let Report::Gateway(report) = answer else {
+            panic!("not a gateway");
+        };
+        report.relay
+    };
+    let ordered = async {
+        loop {
+            if let Some(relay) = relay().await
+                && let CertificateState::Problem(problem) = relay.certificate
+            {
+                break problem;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let problem = timeout(PATIENCE, ordered).await.unwrap();
+    let expected = "cannot talk to the certificate authority";
+    assert!(problem.contains(expected), "{problem}");
+    // Until there is one, whoever comes is told so.
+    let refused = lab.handshake(gateway.visitor_address(), "localhost").await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("InternalError"), "{refused}");
+    gateway.shutdown().await;
+
+    // As if the order had worked before a restart.
+    let kept = fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+    let kept = kept.path().join("localhost.pem");
+    let read = |name| fs::read_to_string(lab.path(name)).unwrap();
+    // Copied first, because that keeps others from reading it.
+    fs::copy(lab.path("localhost.key"), &kept).unwrap();
+    fs::write(&kept, read("localhost.key") + &read("localhost.pem")).unwrap();
+    let gateway = Gateway::start(gateway_config).await.unwrap();
+    let mut agent = lab.run_agent(agent_config);
+    agent.until(Status::Connected).await;
+    let relay = relay().await.unwrap();
+    assert_eq!(relay.hostname, "localhost");
+    assert!(
+        matches!(relay.certificate, CertificateState::Issued { .. }),
+        "{relay:?}"
+    );
     agent.stop().await;
     gateway.shutdown().await;
 }
@@ -907,7 +982,7 @@ async fn a_code_works_over_the_relay() {
     config.listen.set_port(port);
     config.relay = Some(GatewayRelayConfig {
         url: format!("https://localhost:{port}").parse().unwrap(),
-        certificate: lab.certificate("localhost"),
+        certificate: CertificateConfig::Files(lab.certificate("localhost")),
         ca_file: Some(lab.path("ca.pem")),
     });
     let gateway = Gateway::start(config.clone()).await.unwrap();

@@ -19,7 +19,7 @@ service run by its authors.
 
 | Connector | How visitors reach you | What works today |
 |---|---|---|
-| `evapod` | through your own gateway | HTTP/1.1, HTTP/2, WebSocket and server-sent events, also where UDP is blocked; [tested over the internet](docs/internet-2026-12.md) from one home connection |
+| `evapod` | through your own gateway | HTTP/1.1, HTTP/2, WebSocket and server-sent events, also [where UDP is blocked](#networks-that-block-udp); [tested over the internet](docs/internet-2026-12.md) from one home connection |
 | `cloudflare` | through Cloudflare, with `cloudflared` as a child process | the same rules; HTTP/1.1, HTTP/2, WebSocket and server-sent events, [tested over the internet](docs/cloudflare-2026-12.md) from one home connection |
 
 evapod never changes from one to the other by itself. If you lose one, whatever the reason, you can move to the
@@ -96,6 +96,31 @@ from_visitors_mbit = 50    # what visitors upload: your download
 
 `evapod gateway agents gateway.toml` shows who may serve what, and
 `evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
+
+### Networks that block UDP
+
+Agents connect over UDP, and some offices and hotels let none out. For them the gateway can carry the same
+connection over TCP on port 443. Its own name is enough, so this needs no other DNS record. Add this to
+`gateway.toml` and start the gateway again:
+
+```toml
+[relay]
+url = "https://gateway.example.com"
+certificate = { from = "acme", cache_dir = "acme" }
+```
+
+The gateway gets and renews the certificate for its own name, in the same way as an agent does, with an account of
+its own at Let's Encrypt. `evapod status gateway.toml` shows how that goes. It still has no certificate for your
+sites and cannot read what passes.
+
+Codes that you make from now on contain this address, and an agent uses it only when UDP does not get through. An
+agent that joined earlier needs one more line under `[connector.gateway]` in its `agent.toml`:
+
+```toml
+relay_url = "https://gateway.example.com"
+```
+
+Leave this out if you do not trust the owners of the agents: one of them can make the gateway hold up to 128 MB.
 
 ## Going through Cloudflare
 

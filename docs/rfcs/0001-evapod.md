@@ -137,6 +137,7 @@ number is part of the registration.
 - `evapod status` shows the CAA record with `accounturi` that ties the name to this agent's ACME account.
   It is one DNS entry, and the best protection against what the next section admits. evapod does not look
   whether the record is there.
+- The gateway orders one in the same way, for its relay and under a name of its own. It never has one for a site.
 - The account key and the certificate live in a folder that only the owner can read. An agent refuses to
   order when that folder cannot be written, because it would order again on every start.
 

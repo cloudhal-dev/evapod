@@ -1,6 +1,6 @@
 #!/bin/bash
 # Certificates from an authority, through the gateway: ordered only when the name leads here, renewed in time,
-# kept over a restart, and what a person sees of it. Uses Pebble, the test server of Let's Encrypt (MPL-2.0),
+# kept over a restart, and what a person sees of it. The gateway's relay too. Uses Pebble, the test server of Let's Encrypt (MPL-2.0),
 # built without Docker or root:
 #   GOBIN=$PWD/bin go install github.com/letsencrypt/pebble/v2/cmd/...@v2.10.3
 # Usage: PEBBLE=<bin directory> acme.sh
@@ -78,4 +78,28 @@ sleep 5
 expect "status repeats the authority's reason" 1 "$(status | grep -c 'none yet.*the certificate authority says: .*policy')"
 expect "it does not ask again at once" 1 "$(grep -c 'ordering a certificate' "$RUN/agent.log")"
 status | grep 'certificate:' | sed 's/^/  | /'
+
+# The gateway orders the certificate of its relay by itself. The agent has no UDP and knows only the relay,
+# so it connects when that certificate is there and right.
+kill $AGENT_PID $GATEWAY_PID; wait $AGENT_PID $GATEWAY_PID
+relay_serial() {
+  echo | openssl s_client -connect $GATEWAY -servername localhost 2>/dev/null |
+    openssl x509 -noout -serial 2>/dev/null
+}
+ACME="{ from = \"acme\", directory_url = \"https://localhost:14000/dir\", cache_dir = \"$RUN/relay-acme\", ca_file = \"$CA\", check_address = \"$GATEWAY\" }"
+sed -i "" "s|^certificate = .*|certificate = $ACME|; s|^ca_file = .*|ca_file = \"$RUN/pebble-root.pem\"|" "$RUN/gateway.toml"
+CERTIFICATE= CA="$RUN/pebble-root.pem" agent_config "" "$RELAY_URL"
+before=$(orders); : > "$RUN/gateway.log"
+start_gateway; start=$(now_ms); start_agent sandbox-exec -f "$LAB/no-udp.sb"
+echo "        an agent came over the relay after $(( $(now_ms) - start )) ms"
+first=$(relay_serial)
+lab headers $GATEWAY $SITE "$RUN/certs/ca.pem" h2 >/dev/null; expect "a visitor gets through over the relay" 0 $?
+expect "one order for the relay" 1 $(( $(orders) - before ))
+for _ in $(seq 60); do next=$(relay_serial); [ -n "$next" ] && [ "$next" != "$first" ] && break; sleep 1; done
+echo "        renewed after $(( ($(now_ms) - start) / 1000 )) s of 60"
+expect "the relay's certificate is renewed in time" yes "$([ -n "$next" ] && [ "$next" != "$first" ] && echo yes)"
+lab headers $GATEWAY $SITE "$RUN/certs/ca.pem" h2 >/dev/null; expect "visitors still get through" 0 $?
+expect "the agent lost no connection" 0 "$(grep -c 'lost a connection' "$RUN/agent.log")"
+"$BIN/evapod" status "$RUN/gateway.toml" | sed 's/^/  | /'
+"$BIN/evapod" status "$RUN/agent.toml" | grep 'connection' | sed 's/^/  | /'
 exit $failed
