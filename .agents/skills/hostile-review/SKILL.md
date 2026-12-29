@@ -21,4 +21,6 @@ Then check each finding yourself before you change anything; they are wrong at t
 request why not. Write into the pull request how many there were and what became of them. When a fix is large, let them
 look again.
 
-What counts as harmful is in `SECURITY.md`. A finding about released code does not go into a public pull request: use a private advisory.
+What counts as harmful is in `SECURITY.md`. A finding in the change itself is fixed before anybody
+runs it, so the pull request may name it. One in code that is on `main` already is a vulnerability, also without a release: take the
+private way in `SECURITY.md`, and write nothing about it in public.

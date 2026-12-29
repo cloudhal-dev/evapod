@@ -16,7 +16,7 @@ start is an issue, not a large pull request.
 3. **A pull request** names the issue (`Fixes #12`) and does that and nothing else. Only small corrections need no issue. One
    without an agreed issue may be closed, however good it is: that is about our time, not about you.
 4. **The checks pass**, and for keys, rights, certificates, request parsing and limits somebody who did not write it has tried to break it.
-5. A maintainer merges it, with a merge commit.
+5. A maintainer merges it, with a merge commit, when the branch is up to date with `main` and every conversation is resolved.
 
 The milestone `0.1` holds what is left before the first release. An issue that takes more than a few days becomes several.
 
