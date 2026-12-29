@@ -18,7 +18,7 @@ use http::{
     header::CONTENT_TYPE,
     uri::{Authority, Scheme},
 };
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
     body::{Body as _, Incoming},
     client::conn::http1,
@@ -48,6 +48,7 @@ use crate::{
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
     limits::{ConnectionCap, Place, WaitingRoom},
+    link::{Shared, Visit, tell_nobody},
     splice::CHUNK,
     status::VisitorCounts,
     transport::POST_QUANTUM,
@@ -80,13 +81,19 @@ const GOODBYE: Duration = Duration::from_secs(5);
 pub struct Site {
     pub hostname: String,
     pub ingress: Ingress,
+    /// Set when it is shown for a while only.
+    pub shared: Option<Shared>,
 }
 
 impl Site {
     pub fn new(hostname: &str, rules: &[IngressConfig]) -> anyhow::Result<Self> {
         let hostname = hostname.to_ascii_lowercase();
         let ingress = Ingress::new(rules).with_context(|| format!("the site {hostname}"))?;
-        Ok(Self { hostname, ingress })
+        Ok(Self {
+            hostname,
+            ingress,
+            shared: None,
+        })
     }
 }
 
@@ -99,7 +106,8 @@ pub struct TlsSite {
 
 impl TlsSite {
     pub fn new(config: &SiteConfig) -> anyhow::Result<Self> {
-        let site = Site::new(&config.hostname, &config.rules)?;
+        let mut site = Site::new(&config.hostname, &config.rules)?;
+        site.shared.clone_from(&config.shared);
         let certificate = HostCertificate::new(&site.hostname, &config.certificate, HTTP_ALPN)
             .with_context(|| format!("the site {}", site.hostname))?;
         Ok(Self {
@@ -268,7 +276,20 @@ impl Proxy {
         let service = service_fn(|request| {
             let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.site.clone());
             let busy = Some(Busy::new(&requests));
-            async move { Ok::<_, Infallible>(proxy.answer(request, &visitor, &site, busy).await) }
+            async move {
+                let mut response = proxy.answer(request, &visitor, &site, busy).await;
+                if response.extensions_mut().remove::<Own>().is_some() {
+                    let refusal = visitor.refused();
+                    response = response.map(|body| {
+                        let body = body.map_frame(move |frame| {
+                            let _until_it_is_sent = &refusal;
+                            frame
+                        });
+                        body.boxed()
+                    });
+                }
+                Ok::<_, Infallible>(response)
+            }
         });
         let connection = server.serve_connection_with_upgrades(TokioIo::new(tls), service);
         let mut connection = pin!(connection);
@@ -333,7 +354,7 @@ impl Proxy {
 
     async fn answer(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
         busy: Option<Busy>,
@@ -346,6 +367,17 @@ impl Proxy {
         // It asks a proxy for a way to somewhere else, and the origin would not see the path.
         if request.method() == Method::CONNECT {
             return message(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if let Some(shared) = &site.shared {
+            let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+            let visit = shared.check(&site.hostname, &method, &path, request.headers_mut());
+            match (visit, shared) {
+                (Visit::Refused(why), _) => {
+                    return tell_nobody(answer_with(StatusCode::FORBIDDEN, why.into()));
+                }
+                (Visit::Link, Shared::WithLink(key)) => return key.welcome().map(|()| no_body()),
+                _ => {}
+            }
         }
         let Some(place) = self.underway.enter(visitor.address()) else {
             debug!(address = %visitor.address(), "refused a request: too many are under way");
@@ -480,6 +512,14 @@ async fn upload(
     Ok((response, connection))
 }
 
+/// Marks an answer that does not come from the origin.
+#[derive(Clone)]
+struct Own;
+
+fn no_body() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed()
+}
+
 fn message(status: StatusCode) -> Response<Body> {
     answer_with(status, format!("{status}\n"))
 }
@@ -488,6 +528,7 @@ fn answer_with(status: StatusCode, text: String) -> Response<Body> {
     let body = Full::from(text).map_err(|never| match never {});
     let mut response = Response::new(body.boxed());
     *response.status_mut() = status;
+    response.extensions_mut().insert(Own);
     let text = http::HeaderValue::from_static("text/plain; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, text);
     response
@@ -531,6 +572,7 @@ mod tests {
             hostname: "a.example".into(),
             certificate: CertificateConfig::Files(files),
             rules: vec![],
+            shared: None,
         });
 
         let (near, far) = duplex(1 << 20);

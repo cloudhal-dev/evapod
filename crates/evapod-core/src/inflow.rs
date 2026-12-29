@@ -11,7 +11,10 @@ use std::{
     io,
     net::IpAddr,
     pin::{Pin, pin},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -62,6 +65,10 @@ pub fn least_room(stream_window: u32) -> u64 {
 /// evapod has a setting for this, and cuts its visitors itself.
 const PATIENCE: Duration = Duration::from_secs(30 * 60);
 
+/// Answers of evapod itself, such as 404, that one visitor may leave unread. Each costs some kilobytes. They are
+/// so short that a visitor who reads at all never has many of them.
+const MAX_REFUSALS: usize = 32;
+
 /// One visitor connection, or one request that `cloudflared` passes on.
 #[derive(Debug)]
 pub struct Visitor {
@@ -76,6 +83,16 @@ pub struct Visitor {
     pushed_out: CancellationToken,
     left: CancellationToken,
     uploads: Mutex<Uploads>,
+    refusals: AtomicUsize,
+}
+
+/// Counts an answer of evapod itself until it is sent.
+pub struct Refusal(Arc<Visitor>);
+
+impl Drop for Refusal {
+    fn drop(&mut self) {
+        self.0.refusals.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// All uploads of a visitor share the windows, so these count once.
@@ -102,6 +119,7 @@ impl Visitor {
             pushed_out: CancellationToken::new(),
             left: CancellationToken::new(),
             uploads: Mutex::default(),
+            refusals: AtomicUsize::new(0),
         })
     }
 
@@ -122,6 +140,7 @@ impl Visitor {
             left: out.clone(),
             pushed_out: out,
             uploads: Mutex::default(),
+            refusals: AtomicUsize::new(0),
         })
     }
 
@@ -144,6 +163,15 @@ impl Visitor {
             () = self.pushed_out.cancelled() => "the memory for waiting data is full",
             () = self.left.cancelled() => "the visitor has left",
         }
+    }
+
+    /// To keep together with an answer of evapod itself. No limit on requests counts these, and a visitor
+    /// who takes none of them would let them pile up. So one with too many is cut off.
+    pub fn refused(self: &Arc<Self>) -> Refusal {
+        if self.refusals.fetch_add(1, Ordering::Relaxed) >= MAX_REFUSALS {
+            self.left.cancel();
+        }
+        Refusal(self.clone())
     }
 
     fn waits(&self, bytes: u64) -> Waiter {

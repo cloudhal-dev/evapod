@@ -57,6 +57,9 @@ const MAX_VISITOR_STREAMS: u32 = 4_096;
 /// memory, and nobody would read it.
 const MAX_AGENT_STREAMS: u32 = 1;
 
+/// For a log filter. The relay's client calls it an error when a connection that has done its work is closed.
+pub const HARMLESS_ERRORS: &str = "iroh::socket::transports::relay=off";
+
 /// X25519 and ML-KEM-768 together (RFC 10024). Who records a connection today cannot read it with a
 /// quantum computer later, and it is never weaker than X25519 alone.
 pub const POST_QUANTUM: NamedGroup = NamedGroup::X25519MLKEM768;
