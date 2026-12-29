@@ -184,8 +184,10 @@ evapod share 3000 --code <code>
 ```
 
 It is shown until you press Ctrl-C. **The address is random, but it is not a secret:** every certificate is
-published together with the name in it, so strangers can find it. Share nothing that they must not see. Some
-development servers refuse a name they do not know; there it has to be added to their settings.
+published together with the name in it. When we tried it, a stranger's program came
+[one second after the address appeared](docs/internet-2026-12.md#showing-a-page-for-an-hour) and asked for `.env`,
+`.git`, SSH keys and database dumps. So share nothing that strangers must not see, and never a folder with your
+project's files in it. Some development servers refuse a name they do not know; there it has to be added to their settings.
 
 ## What the gateway can see
 

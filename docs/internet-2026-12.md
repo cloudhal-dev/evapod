@@ -120,6 +120,26 @@ Then the agent's side dropped every UDP packet except questions to the DNS, as a
 | Answer on a new connection, p50 | 178 ms, and 175 over UDP |
 | The gateway restarts | a visitor has an answer after 0.9 seconds, and no new certificate is ordered |
 
+## Showing a page for an hour
+
+`evapod share` on a Mac in the same home network, with one wildcard record in the DNS and nothing to set up besides
+the code:
+
+| | |
+|---|---|
+| From the command to the address, the first time | 9.4 seconds, and 11.2 in the staging environment; most of it is the certificate |
+| The second time | 0.6 seconds, with the same address and no new order |
+| In Chrome | no warning, HTTP/2, a page with 20 files of 200 KB, all right |
+| After Ctrl-C | the address answers no more |
+| After `evapod gateway revoke` | the sharing ends, and the command says why |
+
+**Strangers came at once.** The address appeared at 20:45:09. At 20:45:10 somebody's program asked for `/.env`,
+`/.git/HEAD`, `/.ssh/id_rsa`, `/terraform.tfstate`, `/backup.sql` and more, 25 such files in all. It must have read
+the name in the public list of new certificates. Ours was a test page without any of these files. A project folder
+behind `python3 -m http.server` would have handed them over.
+
+So the warning that the address is not a secret is too weak. A visitor should need more than the name.
+
 ## Not measured yet
 
 A line that builds up a queue. The week is running: once a minute a visitor connects, loads and sends something, until 2027-01-05.
