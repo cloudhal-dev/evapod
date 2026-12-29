@@ -14,7 +14,7 @@ use evapod_core::{
     connector::Status,
     ingress::Ingress,
     join,
-    link::LinkKey,
+    link::{LinkKey, Shared},
     status::{self, AgentReport, Report},
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -23,12 +23,13 @@ use tokio::{net::TcpStream, time::timeout};
 const LOOK: Duration = Duration::from_millis(250);
 const ORIGIN_CONNECT: Duration = Duration::from_secs(1);
 
-/// Without `public`, a visitor needs the link, and it is a new one each time.
+/// Without `public`, a visitor needs the link, and it is a new one each time. It ends after `hours`.
 pub async fn share(
     what: &str,
     code: Option<&str>,
     folder: Option<PathBuf>,
     public: bool,
+    hours: u32,
 ) -> anyhow::Result<()> {
     let origin = origin(what)?;
     let folder = folder.map_or_else(default_folder, Ok)?;
@@ -61,10 +62,10 @@ pub async fn share(
             path: "/".into(),
             origin: origin.clone(),
         }];
-        site.link = match public {
-            true => None,
-            false => Some(LinkKey::generate()?),
-        };
+        site.shared = Some(match public {
+            true => Shared::Public,
+            false => Shared::WithLink(LinkKey::generate()?),
+        });
     }
     // Two at once would take turns with the visitors.
     let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
@@ -77,9 +78,15 @@ pub async fn share(
         eprintln!("Nothing answers at {origin} yet. Visitors get an error until it does.");
     }
 
-    let telling = tell(socket, config.clone(), origin);
+    // A forgotten one would stay open to everybody who has ever got the link.
+    let time = Duration::from_secs(60 * 60) * hours;
+    let telling = timeout(time, tell(socket, config.clone(), origin, public, hours));
     let connector = ConnectorConfig::Evapod(config);
-    let ended = crate::run(AgentConfig { connector }, telling).await;
+    let time_is_up = async {
+        let _ = telling.await;
+        eprintln!("The time is up.");
+    };
+    let ended = crate::run(AgentConfig { connector }, time_is_up).await;
     ended.with_context(|| {
         format!(
             "not shared any more. If the gateway took this address back, move {} away and ask for \
@@ -168,7 +175,7 @@ fn stage(report: &AgentReport) -> Stage {
 }
 
 /// Says every change once. Only the link goes to standard output.
-async fn tell(socket: PathBuf, config: EvapodConfig, origin: String) {
+async fn tell(socket: PathBuf, config: EvapodConfig, origin: String, public: bool, hours: u32) {
     let mut last = None;
     let mut was_ready = false;
     loop {
@@ -193,14 +200,20 @@ async fn tell(socket: PathBuf, config: EvapodConfig, origin: String) {
             Stage::Ready if was_ready => eprintln!("Shared again."),
             Stage::Ready => {
                 for site in &config.sites {
-                    let path = site.link.as_ref().map_or("/".into(), LinkKey::path);
+                    let path = match &site.shared {
+                        Some(Shared::WithLink(key)) => key.path(),
+                        _ => "/".into(),
+                    };
                     println!("https://{}{path}", site.hostname);
                 }
-                let who = match config.sites.iter().all(|site| site.link.is_some()) {
-                    true => "everybody who has this link",
-                    false => "everybody, also strangers who find the address",
+                let who = match public {
+                    false => "Whoever has this link",
+                    true => "Everybody, also strangers who find the address,",
                 };
-                eprintln!("shows {origin} to {who}, until you press Ctrl-C.");
+                eprintln!(
+                    "{who} can use everything that {origin} offers, until you press Ctrl-C, but for \
+                     {hours} hours at most."
+                );
                 if config
                     .sites
                     .iter()

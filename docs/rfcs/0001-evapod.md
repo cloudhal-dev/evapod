@@ -266,15 +266,19 @@ Only one `evapod share` runs at a time for a name, because two would take turns 
 path (`/.evapod/<key>`). The agent answers it with a cookie and sends the browser on to `/`. It answers every other
 request without that cookie with 403, before the origin hears of it, WebSockets included.
 
-- The key is in no address of a page, so it cannot get out in a `Referer`, and the agent takes it out of the cookies, so
-  the origin and its logs do not see it. The gateway sees neither, because the visitor's TLS ends at the agent.
-- The cookie's name begins with `__Host-`. Others share under the same domain, and a browser lets none of them set it.
-- The key is new each time. The name stays, and what is shared next week is not for whoever got a link today.
+- After the link the browser is at `/`, so the key is in no address of a page. The agent takes it out of the cookies, and
+  out of a `Referer` if it got there after all: the origin and its logs do not see it. The gateway does not either, because the visitor's TLS ends at the agent. Only
+  somebody who types the link with `http://` sends it to port 80 for all to read.
+- The cookie's name begins with `__Host-`, so nobody else who shares under the domain can set it. They can delete it:
+  for a browser, the whole domain is one site.
+- For the same reason the cookie would go along when another shared page asks for something here. The agent refuses that
+  by `Origin` and `Sec-Fetch-Site`, also in a frame. Following a link works.
+- It refuses the script of a service worker. The name stays the same, so a worker would answer for what is shared next,
+  also in place of the link.
+- The key is new each time, and it ends after 8 hours unless somebody says otherwise. What is shared next week is not for
+  whoever got a link today.
 - It is a key to a door and no login: it cannot tell who somebody is, and whoever passes the link on lets others in.
-- `--public` leaves it away, for visitors that are programs. It is not offered for permanent sites: they have a login
-  of their own, or are for everybody.
-
-`lab/page.sh` tries all of this.
+- `--public` leaves it away, for visitors that are programs.
 
 ### 13. Post-quantum cryptography
 

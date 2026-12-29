@@ -11,7 +11,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    link::LinkKey,
+    link::Shared,
     transport::{PeerKey, RelayUrl},
     wire::MAX_CONNECTIONS,
 };
@@ -291,9 +291,9 @@ pub struct SiteConfig {
     pub certificate: CertificateConfig,
     #[serde(rename = "ingress")]
     pub rules: Vec<IngressConfig>,
-    /// Lets in only visitors with the link. It is not for the file: `evapod share` makes a new one each time.
+    /// It is not for the file: `evapod share` makes a new link each time.
     #[serde(skip)]
-    pub link: Option<LinkKey>,
+    pub shared: Option<Shared>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

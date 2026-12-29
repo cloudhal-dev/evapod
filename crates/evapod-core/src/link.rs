@@ -1,5 +1,5 @@
-//! A site that only those can see who have the link to it. The host name cannot keep anybody out: it is in
-//! the certificate, and certificates are public.
+//! Who may come to a page that is shared for a while: with `evapod share`, only those who have the link to
+//! it. The host name cannot keep anybody out: it is in the certificate, and certificates are public.
 //!
 //! The link holds a key in its path. Whoever opens it gets the key as a cookie and is sent on to `/`. So the
 //! key is not in the address of any page, and the origin never sees it.
@@ -8,8 +8,8 @@ use std::fmt;
 
 use data_encoding::BASE32_NOPAD;
 use http::{
-    HeaderMap, HeaderValue, Response, StatusCode,
-    header::{CACHE_CONTROL, COOKIE, LOCATION, SET_COOKIE},
+    HeaderMap, HeaderValue, Method, Response, StatusCode, Uri,
+    header::{CACHE_CONTROL, COOKIE, LOCATION, ORIGIN, REFERER, REFERRER_POLICY, SET_COOKIE},
 };
 
 use crate::transport::crypto_provider;
@@ -18,6 +18,13 @@ const FOLDER: &str = "/.evapod/";
 /// With `__Host-` a browser takes it only from this host name itself. Without, somebody who shares under
 /// the same domain could replace it.
 const COOKIE_NAME: &str = "__Host-evapod";
+
+/// How a page is shared.
+#[derive(Debug, Clone)]
+pub enum Shared {
+    WithLink(LinkKey),
+    Public,
+}
 
 /// What a visitor has to know. It is new each time something is shared.
 #[derive(Clone)]
@@ -33,11 +40,77 @@ impl fmt::Debug for LinkKey {
 /// What to do with a request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Visit {
-    /// The visitor has the key, and the request no longer does.
+    /// For the origin. The key is no longer in the request.
     Allowed,
     /// This is the link: answer with [`LinkKey::welcome`].
     Link,
-    Refused,
+    /// With what to tell the visitor.
+    Refused(&'static str),
+}
+
+const NO_KEY: &str = "This page opens only with the whole link. Open it from the message in which you got it; \
+                      the address alone is not enough.\n";
+const OTHER_SITE: &str = "This request comes from a page of another site.\n";
+const NO_WORKERS: &str = "Service workers do not work on a page that is shared with evapod.\n";
+
+impl Shared {
+    /// `hostname` is the site's own.
+    pub fn check(
+        &self,
+        hostname: &str,
+        method: &Method,
+        path: &str,
+        headers: &mut HeaderMap,
+    ) -> Visit {
+        // It would stay in the browser and answer for whatever is shared under this name later, also in
+        // place of the link.
+        if headers.contains_key("service-worker") {
+            return Visit::Refused(NO_WORKERS);
+        }
+        match self {
+            Self::Public => Visit::Allowed,
+            Self::WithLink(key) => match key.check(path, headers) {
+                Visit::Allowed if is_from_elsewhere(hostname, method, headers) => {
+                    Visit::Refused(OTHER_SITE)
+                }
+                visit => visit,
+            },
+        }
+    }
+}
+
+/// The answer to a [`Visit::Refused`] is itself a page at the address that was asked for. That can be the link
+/// with a full stop too many, and a browser would tell it when it asks for the icon.
+pub fn tell_nobody<B>(mut response: Response<B>) -> Response<B> {
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+/// Whether the page of another host asks for this in the visitor's browser. For browsers, everything below
+/// the domain for sharing is one site, so the cookie goes along when somebody else's shared page does that.
+/// Following a link is fine.
+fn is_from_elsewhere(hostname: &str, method: &Method, headers: &HeaderMap) -> bool {
+    let is = |name: &str, value: &str| headers.get(name).is_some_and(|sent| sent == value);
+    // Not in a frame: there the other page could lead a visitor to click on something.
+    let in_a_window = is("sec-fetch-dest", "document");
+    let follows_a_link = method.is_safe() && is("sec-fetch-mode", "navigate") && in_a_window;
+    let says_elsewhere = is("sec-fetch-site", "same-site") || is("sec-fetch-site", "cross-site");
+    if says_elsewhere && !follows_a_link {
+        return true;
+    }
+    // Not every browser sends the above with a WebSocket, and old ones never do. `null` says nothing:
+    // pages that hide where a visitor comes from send it to themselves as well.
+    headers
+        .get_all(ORIGIN)
+        .iter()
+        .filter(|origin| *origin != "null")
+        .any(|origin| {
+            let origin = Uri::try_from(origin.as_bytes()).ok();
+            let host = origin.as_ref().and_then(Uri::host);
+            !host.is_some_and(|host| host.eq_ignore_ascii_case(hostname))
+        })
 }
 
 impl LinkKey {
@@ -55,13 +128,22 @@ impl LinkKey {
     }
 
     /// Looks at the path and the cookies, and takes the key out of the cookies.
-    pub fn check(&self, path: &str, headers: &mut HeaderMap) -> Visit {
+    fn check(&self, path: &str, headers: &mut HeaderMap) -> Visit {
         if let Some(key) = path.strip_prefix(FOLDER) {
             let key = key.strip_suffix('/').unwrap_or(key);
             return match self.is(key.as_bytes()) {
                 true => Visit::Link,
-                false => Visit::Refused,
+                false => Visit::Refused(NO_KEY),
             };
+        }
+        // A page can have the link as its address after all, for example when a service worker showed it.
+        let tells = |referer: &HeaderValue| {
+            let folder = FOLDER.as_bytes();
+            let mut parts = referer.as_bytes().windows(folder.len());
+            parts.any(|part| part == folder)
+        };
+        if headers.get_all(REFERER).iter().any(tells) {
+            headers.remove(REFERER);
         }
         let mut allowed = false;
         let mut others: Vec<Vec<u8>> = Vec::new();
@@ -76,7 +158,7 @@ impl LinkKey {
             }
         }
         if !allowed {
-            return Visit::Refused;
+            return Visit::Refused(NO_KEY);
         }
         headers.remove(COOKIE);
         if !others.is_empty()
@@ -88,7 +170,7 @@ impl LinkKey {
     }
 
     /// The answer to the link. The cookie ends with the browser's session. `Lax` lets it go along when
-    /// somebody follows a link to the site, but not when another site's page asks for something here.
+    /// somebody follows a link to the site, but not when a page of another domain asks for something here.
     pub fn welcome<B: Default>(&self) -> Response<B> {
         let cookie = format!(
             "{COOKIE_NAME}={}; Path=/; Secure; HttpOnly; SameSite=Lax",
@@ -100,8 +182,7 @@ impl LinkKey {
         let headers = response.headers_mut();
         headers.insert(LOCATION, HeaderValue::from_static("/"));
         headers.insert(SET_COOKIE, cookie);
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response
+        tell_nobody(response)
     }
 
     /// Takes the same time wherever the first difference is.
@@ -157,9 +238,13 @@ mod tests {
             path.to_ascii_uppercase(),
             LinkKey::generate().unwrap().path(),
         ] {
-            assert_eq!(key.check(&wrong, &mut headers(&[])), Visit::Refused);
+            assert_eq!(key.check(&wrong, &mut headers(&[])), Visit::Refused(NO_KEY));
             if wrong.starts_with(FOLDER) {
-                assert_eq!(key.check(&wrong, &mut cookie), Visit::Refused, "{wrong}");
+                assert_eq!(
+                    key.check(&wrong, &mut cookie),
+                    Visit::Refused(NO_KEY),
+                    "{wrong}"
+                );
             }
         }
     }
@@ -199,9 +284,94 @@ mod tests {
             key.0.clone(),
         ] {
             let mut headers = headers(&[&wrong]);
-            assert_eq!(key.check("/", &mut headers), Visit::Refused, "{wrong}");
+            assert_eq!(
+                key.check("/", &mut headers),
+                Visit::Refused(NO_KEY),
+                "{wrong}"
+            );
         }
-        assert_eq!(key.check("/", &mut headers(&[])), Visit::Refused);
+        assert_eq!(key.check("/", &mut headers(&[])), Visit::Refused(NO_KEY));
+    }
+
+    #[test]
+    fn other_pages_cannot_use_the_cookie_of_a_visitor() {
+        let key = LinkKey::generate().unwrap();
+        let shared = Shared::WithLink(key.clone());
+        let visit = |method: Method, origin: &str, site: &str, mode: &str, dest: &str| {
+            let mut headers = headers(&[&format!("{COOKIE_NAME}={}", key.0)]);
+            for (name, value) in [
+                ("origin", origin),
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", mode),
+                ("sec-fetch-dest", dest),
+            ] {
+                if !value.is_empty() {
+                    headers.insert(name, HeaderValue::from_str(value).unwrap());
+                }
+            }
+            shared.check("a.example", &method, "/", &mut headers)
+        };
+        for (method, origin, site, mode, dest) in [
+            (Method::GET, "", "", "", ""),
+            (Method::POST, "https://a.example", "", "", ""),
+            (Method::GET, "https://A.example:7443", "", "", ""),
+            (Method::POST, "null", "same-origin", "navigate", "document"),
+            (Method::POST, "null", "", "", ""),
+            (Method::GET, "", "cross-site", "navigate", "document"),
+            (Method::GET, "", "same-site", "navigate", "document"),
+            (Method::GET, "", "none", "navigate", "document"),
+            (Method::GET, "", "same-origin", "navigate", "iframe"),
+        ] {
+            let what = format!("{method} {origin} {site} {mode} {dest}");
+            assert_eq!(
+                visit(method, origin, site, mode, dest),
+                Visit::Allowed,
+                "{what}"
+            );
+        }
+        for (method, origin, site, mode, dest) in [
+            (Method::GET, "https://b.example", "", "", ""),
+            (Method::GET, "https://a.example.b.example", "", "", ""),
+            (Method::GET, "nonsense/", "", "", ""),
+            (Method::POST, "null", "same-site", "navigate", "document"),
+            (Method::GET, "", "same-site", "no-cors", "image"),
+            (Method::GET, "", "same-site", "navigate", "iframe"),
+        ] {
+            let what = format!("{method} {origin} {site} {mode} {dest}");
+            let refused = Visit::Refused(OTHER_SITE);
+            assert_eq!(visit(method, origin, site, mode, dest), refused, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_page_at_the_address_of_the_link_does_not_tell_it() {
+        let key = LinkKey::generate().unwrap();
+        for (referer, stays) in [
+            (format!("https://a.example{}.", key.path()), false),
+            (format!("https://a.example{}", key.path()), false),
+            ("https://a.example/page".into(), true),
+        ] {
+            let mut headers = headers(&[&format!("{COOKIE_NAME}={}", key.0)]);
+            headers.insert(REFERER, HeaderValue::from_str(&referer).unwrap());
+            assert_eq!(key.check("/favicon.ico", &mut headers), Visit::Allowed);
+            assert_eq!(headers.contains_key(REFERER), stays, "{referer}");
+        }
+        for answer in [key.welcome::<()>(), tell_nobody(Response::new(()))] {
+            assert_eq!(answer.headers()[REFERRER_POLICY], "no-referrer");
+        }
+    }
+
+    #[test]
+    fn nothing_that_is_shared_leaves_a_service_worker() {
+        let key = LinkKey::generate().unwrap();
+        for shared in [Shared::WithLink(key.clone()), Shared::Public] {
+            let mut headers = headers(&[&format!("{COOKIE_NAME}={}", key.0)]);
+            let visit = shared.check("a.example", &Method::GET, "/sw.js", &mut headers.clone());
+            assert_eq!(visit, Visit::Allowed);
+            headers.insert("service-worker", HeaderValue::from_static("script"));
+            let visit = shared.check("a.example", &Method::GET, "/sw.js", &mut headers);
+            assert_eq!(visit, Visit::Refused(NO_WORKERS));
+        }
     }
 
     #[test]

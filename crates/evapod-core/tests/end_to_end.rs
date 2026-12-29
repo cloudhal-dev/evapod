@@ -28,7 +28,7 @@ use evapod_core::{
     connector::Status,
     gateway::Gateway,
     join, keys,
-    link::LinkKey,
+    link::{LinkKey, Shared},
     state::State,
     status::{self, Report},
     transport::{self, Endpoint, PeerKey, RelayUrl, Way},
@@ -234,7 +234,7 @@ impl Lab {
                     path: "/public".into(),
                     origin: format!("http://{}", self.origin),
                 }],
-                link: None,
+                shared: None,
             }],
         }
     }
@@ -346,7 +346,7 @@ async fn only_visitors_with_the_link_reach_the_origin() {
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
     let mut config = lab.agent_config(&gateway);
     let link = LinkKey::generate().unwrap();
-    config.sites[0].link = Some(link.clone());
+    config.sites[0].shared = Some(Shared::WithLink(link.clone()));
     let mut agent = lab.run_agent(config);
     agent.until(Status::Connected).await;
     let address = gateway.visitor_address();
@@ -390,6 +390,10 @@ async fn only_visitors_with_the_link_reach_the_origin() {
     assert_eq!(status, StatusCode::OK);
     assert!(seen.contains("cookie: a=1; b=2\n"), "{seen}");
     assert!(!seen.contains(key), "{seen}");
+    let request = websocket(get("/public/stuck")).header("cookie", cookie);
+    let request = request.header("origin", "https://other.example.com");
+    let (status, _) = lab.visit(address, SITE, request).await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let request = websocket(get("/public/stuck")).header("cookie", cookie);
     let (status, _) = lab.visit(address, SITE, request).await.unwrap();
     assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);

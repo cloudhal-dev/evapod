@@ -183,16 +183,28 @@ With it you get an address. The next time, `evapod share 3000` is enough, and th
 evapod share 3000 --code <code>
 ```
 
-It prints a link, and the page is shown until you press Ctrl-C. **Only those who have the whole link can see it.**
-Whoever opens the link gets a cookie, so the page works as usual from then on. evapod answers everybody else
-itself, and your web server never hears of them. Everybody to whom the link is passed on can see the page, too. The next
-time the link is a new one, and the old one opens nothing.
+It prints a link and shows the page until you press Ctrl-C, but for 8 hours at most (`--hours` changes that). **The
+page opens only with the whole link.** Whoever opens it gets a cookie, and the page works from then on; the address that
+the browser shows afterwards is not enough. evapod answers everybody else itself, and your web server never hears of
+them. The next time the link is a new one, and the old one opens nothing.
+
+Three things to know:
+
+- **Whoever has the link can use everything your server offers,** not only look at one page. For a development server
+  that may include its source files and its tools for finding errors.
+- The link is in the chat or mail in which you send it, and programs there may open it to check it. It says nothing
+  about who somebody is.
+- Whoever shares under the same domain can throw your visitors out, but not come in. Give codes to people you trust.
 
 The address alone is no secret: every certificate is published together with the name in it. When we tried it without a
 link, a stranger's program came [one second after the address appeared](docs/internet-2026-12.md#showing-a-page-for-an-hour)
-and asked for `.env`, `.git`, SSH keys and database dumps. `evapod share 3000 --public` leaves the link away, for
-programs that cannot keep a cookie, such as another service that calls yours. Then share nothing that strangers must not see.
-With `curl`, the link works like this: `curl -L -b "" <link>`.
+and asked for `.env`, `.git`, SSH keys and database dumps.
+
+Some things need a visitor without a cookie: calls from other services (webhooks), a `POST` from another site after
+signing in there, the page in a frame of another site, a web app's manifest. For these, `evapod share 3000 --public` leaves
+the link away and lets everybody in. Then share nothing that strangers must not see. Service workers do not work in either
+case, because one would stay in the browser and answer for whatever you share later. With `curl`, the link works like this:
+`curl -L -b "" <link>`.
 
 Some development servers refuse a name they do not know; there it has to be added to their settings.
 

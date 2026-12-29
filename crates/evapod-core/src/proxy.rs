@@ -48,7 +48,7 @@ use crate::{
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
     limits::{ConnectionCap, Place, WaitingRoom},
-    link::{LinkKey, Visit},
+    link::{Shared, Visit, tell_nobody},
     splice::CHUNK,
     status::VisitorCounts,
     transport::POST_QUANTUM,
@@ -81,8 +81,8 @@ const GOODBYE: Duration = Duration::from_secs(5);
 pub struct Site {
     pub hostname: String,
     pub ingress: Ingress,
-    /// With it, only visitors who have the link reach the origin.
-    pub link: Option<LinkKey>,
+    /// Set when it is shown for a while only.
+    pub shared: Option<Shared>,
 }
 
 impl Site {
@@ -92,7 +92,7 @@ impl Site {
         Ok(Self {
             hostname,
             ingress,
-            link: None,
+            shared: None,
         })
     }
 }
@@ -107,7 +107,7 @@ pub struct TlsSite {
 impl TlsSite {
     pub fn new(config: &SiteConfig) -> anyhow::Result<Self> {
         let mut site = Site::new(&config.hostname, &config.rules)?;
-        site.link.clone_from(&config.link);
+        site.shared.clone_from(&config.shared);
         let certificate = HostCertificate::new(&site.hostname, &config.certificate, HTTP_ALPN)
             .with_context(|| format!("the site {}", site.hostname))?;
         Ok(Self {
@@ -355,15 +355,15 @@ impl Proxy {
         if request.method() == Method::CONNECT {
             return message(StatusCode::METHOD_NOT_ALLOWED);
         }
-        if let Some(link) = &site.link {
-            let path = request.uri().path().to_owned();
-            match link.check(&path, request.headers_mut()) {
-                Visit::Allowed => {}
-                Visit::Link => return link.welcome().map(|()| no_body()),
-                Visit::Refused => {
-                    let text = "This page opens only with the whole link. Ask for it whoever shares the page.\n";
-                    return answer_with(StatusCode::FORBIDDEN, text.into());
+        if let Some(shared) = &site.shared {
+            let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+            let visit = shared.check(&site.hostname, &method, &path, request.headers_mut());
+            match (visit, shared) {
+                (Visit::Refused(why), _) => {
+                    return tell_nobody(answer_with(StatusCode::FORBIDDEN, why.into()));
                 }
+                (Visit::Link, Shared::WithLink(key)) => return key.welcome().map(|()| no_body()),
+                _ => {}
             }
         }
         let Some(place) = self.underway.enter(visitor.address()) else {
@@ -554,7 +554,7 @@ mod tests {
             hostname: "a.example".into(),
             certificate: CertificateConfig::Files(files),
             rules: vec![],
-            link: None,
+            shared: None,
         });
 
         let (near, far) = duplex(1 << 20);

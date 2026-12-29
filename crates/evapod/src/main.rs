@@ -23,7 +23,7 @@ use evapod_core::{
     limits::raise_open_files,
     proxy::MAX_REQUESTS,
     state::State,
-    transport::PeerKey,
+    transport::{self, PeerKey},
 };
 use tokio::{signal, sync::watch};
 use tokio_util::sync::CancellationToken;
@@ -79,6 +79,9 @@ enum Command {
         /// certificate is published, with the name in it
         #[arg(long)]
         public: bool,
+        /// It ends by itself after this time
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=168))]
+        hours: u32,
     },
     /// On both: show how the running gateway or agent is doing
     ///
@@ -149,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     let Arguments { command } = Arguments::parse();
     let usual = match command {
         // It says itself how it is doing.
-        Command::Share { .. } => "error",
+        Command::Share { .. } => &format!("error,{}", transport::HARMLESS_ERRORS),
         _ => "warn,evapod=info,evapod_core=info,cloudflared=info",
     };
     tracing_subscriber::fmt()
@@ -178,9 +181,10 @@ fn main() -> anyhow::Result<()> {
             code,
             folder,
             public,
+            hours,
         } => {
             let code = code.map(typed).transpose()?;
-            runtime()?.block_on(share::share(&what, code.as_deref(), folder, public))?;
+            runtime()?.block_on(share::share(&what, code.as_deref(), folder, public, hours))?;
         }
         Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
@@ -359,6 +363,7 @@ fn ask_for_files(needed: usize) {
 }
 
 /// Runs the connector until a signal comes. `meanwhile` goes on next to it.
+/// Until a signal comes, `meanwhile` ends, or the connector gives up.
 async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow::Result<()> {
     // With `cloudflared`, each request also has a connection from there.
     ask_for_files(2 * MAX_REQUESTS);
@@ -374,7 +379,7 @@ async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow
     tokio::select! {
         result = &mut connector => return result,
         result = stop_signal() => result?,
-        () = async { meanwhile.await; std::future::pending().await } => {}
+        () = meanwhile => {}
     }
     stop.cancel();
     connector.await
