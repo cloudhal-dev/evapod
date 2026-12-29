@@ -130,8 +130,9 @@ sends you a message. It gets the text, and gets it again every five minutes unti
 What it does not notice:
 
 - A machine that is off tells nobody. So let another one open your site from time to time. That also finds most of the following.
-- A web server that takes a request and then never answers, closes the connection or answers with an error of its own. When a visitor
-  got no answer, there is a line in the log, at most one an hour.
+- A web server that takes connections and then closes them without an answer. There is a line in the log, at most one an hour.
+- A web server that never answers, or answers with an error of its own. The log says nothing about these.
+- A certificate from files that is not valid yet.
 - An old IPv6 address of your site in the DNS, if evapod knows the gateway only by its IPv4 address. The text shows both.
 - With Cloudflare, whether visitors arrive behind a login: evapod's own question does not get through it either.
 

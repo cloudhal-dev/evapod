@@ -180,9 +180,7 @@ impl Drop for Counted<'_> {
 
 impl Proxy {
     pub fn new(limit: RequestLimit) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(origin::CONNECT));
+        let mut connector = origin::connector();
         connector.set_recv_buffer_size(Some(ORIGIN_BUFFER as usize));
         connector.set_send_buffer_size(Some(ORIGIN_BUFFER as usize));
         Self {
@@ -451,8 +449,12 @@ impl Proxy {
         } else {
             let connected = origin.connect().await;
             let tcp = connected.inspect_err(|error| origin.failed(&site.hostname, error))?;
-            // After this it can also fail because the visitor left.
-            let (response, connection) = upload(request, tcp).await?;
+            let answered = upload(request, tcp).await.inspect_err(|error| {
+                if !is_from_visitor(error) {
+                    origin.failed(&site.hostname, error);
+                }
+            });
+            let (response, connection) = answered?;
             (response, Some(connection))
         };
         asked.answered();
@@ -512,6 +514,12 @@ async fn upload(
     let connection = AbortOnDropHandle::new(tokio::spawn(connection));
     let response = sender.send_request(request).await?;
     Ok((response, connection))
+}
+
+/// The rest of the body did not come, for example because the visitor left.
+fn is_from_visitor(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<hyper::Error>();
+    error.is_some_and(hyper::Error::is_user)
 }
 
 /// Marks an answer that does not come from the origin.
@@ -622,5 +630,33 @@ mod tests {
                 "{protocol} {bytes:?}: {stayed:?}"
             );
         }
+    }
+
+    /// Otherwise the log blames the web server for somebody who closed the browser.
+    #[tokio::test]
+    async fn an_upload_that_the_visitor_breaks_off_is_not_the_web_servers_fault() {
+        let fails = async |body: Body| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let request = Request::post(format!("http://{address}/")).header("content-length", "9");
+            let origin = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // Nothing arrives when the body fails before the head was sent.
+                let _ = stream.read(&mut [0; 1024]).await;
+            };
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let (answer, ()) = tokio::join!(upload(request.body(body).unwrap(), tcp), origin);
+            answer.err().unwrap()
+        };
+        let whole = Full::from("123456789").map_err(|never| match never {});
+        let closed = fails(whole.boxed()).await;
+        assert!(!is_from_visitor(&closed));
+        // A body from a visitor fails with the same kind of error.
+        let left = futures_util::stream::iter([
+            Ok(hyper::body::Frame::data(Bytes::from("1234"))),
+            Err(closed.downcast().unwrap()),
+        ]);
+        let left = http_body_util::StreamBody::new(left);
+        assert!(is_from_visitor(&fails(BodyExt::boxed(left)).await));
     }
 }

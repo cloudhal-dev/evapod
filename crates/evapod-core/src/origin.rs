@@ -6,7 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
-use http::{Uri, uri::Authority};
+use http::{
+    Uri,
+    uri::{Authority, Scheme},
+};
+use hyper::service::Service;
+use hyper_util::{client::legacy::connect::HttpConnector, service::TowerToHyperService};
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
@@ -16,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::state::now;
 
-pub const CONNECT: Duration = Duration::from_secs(5);
+const CONNECT: Duration = Duration::from_secs(5);
 /// Between two looks whether it takes connections.
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
 /// What stands in front of a web server, such as Docker, can take a connection and close it at once.
@@ -74,6 +79,15 @@ impl Drop for Asked<'_> {
     }
 }
 
+/// For all requests, so that a look finds what they find. When a name has several addresses, it does not wait
+/// long for the first before it tries the next.
+pub fn connector() -> HttpConnector {
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(CONNECT));
+    connector
+}
+
 impl Origin {
     pub fn parse(origin: &str) -> anyhow::Result<Self> {
         let uri: Uri = origin
@@ -105,13 +119,16 @@ impl Origin {
     }
 
     pub async fn connect(&self) -> anyhow::Result<TcpStream> {
-        let port = self.authority.port_u16().unwrap_or(80);
-        // An IPv6 address is in brackets, and only this form of the call takes them off.
-        let address = format!("{}:{port}", self.authority.host());
-        timeout(CONNECT, TcpStream::connect(address))
+        let address = Uri::builder()
+            .scheme(Scheme::HTTP)
+            .authority(self.authority.clone())
+            .path_and_query("/")
+            .build()?;
+        let stream = timeout(CONNECT, TowerToHyperService::new(connector()).call(address))
             .await
             .context("it did not accept a connection in time")?
-            .context("cannot connect")
+            .context("cannot connect")?;
+        Ok(stream.into_inner())
     }
 
     fn seen<T>(&self, change: impl FnOnce(&mut Seen) -> T) -> T {
@@ -271,6 +288,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failure_after_a_look_is_not_forgotten() {
+        let (listener, origin) = listening().await;
+        tokio::time::pause();
+        drop(origin.asked("app.example.com"));
+        let _first = listener.accept().await.unwrap();
+        drop(origin.asked("app.example.com"));
+        let _second = timeout(3 * LOOK_AGAIN, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        until(|| !origin.seen(|seen| seen.is_watched)).await;
+    }
+
+    #[tokio::test]
     async fn an_answer_is_no_reason_to_look() {
         let (_listener, origin) = listening().await;
         origin.asked("app.example.com").answered();
@@ -308,10 +339,13 @@ mod tests {
             ("http://127.0.0.1", "127.0.0.1:80"),
             ("http://[::1]", "[::1]:80"),
         ] {
-            // Nobody listens there on most machines. What counts is that the address was understood.
+            // Nobody listens there on most machines, but the error names the address.
             match Origin::parse(origin).unwrap().connect().await {
                 Ok(stream) => assert_eq!(stream.peer_addr().unwrap().to_string(), address),
-                Err(error) => assert!(!format!("{error:#}").contains("invalid"), "{error:#}"),
+                Err(error) => {
+                    let mut causes = error.chain().map(|cause| format!("{cause:?}"));
+                    assert!(causes.any(|cause| cause.contains(address)), "{error:?}");
+                }
             }
         }
     }

@@ -437,13 +437,13 @@ impl Engine {
                     (_, Next::Ask(when)) if when > Instant::now() => continue,
                     (leads, Next::Ask(_)) => {
                         let mut reach = self.check.ask(&site.hostname).await;
-                        if let (Reach::No(why), Some(Leads::Elsewhere(service))) =
-                            (&mut reach, leads)
+                        if let Some(Leads::Elsewhere(service)) = leads
+                            && reach != Reach::Here
                         {
-                            *why = format!(
+                            reach = Reach::No(format!(
                                 "the tunnel leads this name to {service}, not to http://{}",
                                 self.entrance
-                            );
+                            ));
                         }
                         next[number] = Next::Ask(
                             Instant::now()

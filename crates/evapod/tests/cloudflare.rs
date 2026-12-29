@@ -620,6 +620,22 @@ async fn it_finds_out_whether_visitors_arrive_here() {
     lead_to(format!("http://{entrance}"));
     until_not("something else answers there").await;
 
+    // A login in front of the site is no fault, but it does not hide one either.
+    let login = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    lead.send(login.local_addr().unwrap()).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = login.accept().await.unwrap();
+            read_head(&mut stream).await;
+            let answer = "HTTP/1.1 302 Found\r\nserver: cloudflare\r\nlocation: https://team.cloudflareaccess.com/\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    until(async || matches!(reach().await, Reach::Guarded(_))).await;
+    lead_to("http://127.0.0.1:9".into());
+    until_not("leads this name to http://127.0.0.1:9, not to").await;
+    lead_to(format!("http://{entrance}"));
+
     lead.send(entrance).unwrap();
     until(async || reach().await == Reach::Here).await;
     // The question is not a visitor.

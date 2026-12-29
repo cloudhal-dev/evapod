@@ -115,9 +115,9 @@ impl Check {
 
 /// What Cloudflare answers itself, when a login or a check for browsers stands in front of a site.
 fn guard(status: StatusCode, headers: &HeaderMap) -> Option<String> {
-    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let is_cloudflare = text(header::SERVER) == Some("cloudflare");
-    let target = text(header::LOCATION).and_then(|to| to.parse::<Uri>().ok());
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let is_cloudflare = text("server") == Some("cloudflare");
+    let target = text("location").and_then(|to| to.parse::<Uri>().ok());
     let is_login = target
         .as_ref()
         .and_then(Uri::host)
@@ -126,38 +126,50 @@ fn guard(status: StatusCode, headers: &HeaderMap) -> Option<String> {
         _ if is_cloudflare && status.is_redirection() && is_login => {
             Some("a login at Cloudflare stands in front of it".into())
         }
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if is_cloudflare => Some(format!(
-            "Cloudflare refuses evapod's own question with {status}"
-        )),
+        // Without this header a refusal can also come from an old web server behind Cloudflare.
+        _ if is_cloudflare && text("cf-mitigated") == Some("challenge") => {
+            Some("Cloudflare checks there whether a visitor has a browser".into())
+        }
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use http::{HeaderName, HeaderValue};
+
     use super::*;
 
     #[test]
     fn a_login_in_front_of_a_site_is_no_fault() {
-        let guard = |status: u16, server: &str, location: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::SERVER, server.parse().unwrap());
-            headers.insert(header::LOCATION, location.parse().unwrap());
-            guard(StatusCode::from_u16(status).unwrap(), &headers).is_some()
+        let is_guard = |status: u16, headers: &[(&'static str, &'static str)]| {
+            let headers = headers.iter().map(|(name, value)| {
+                let value = HeaderValue::from_static(value);
+                (HeaderName::from_static(name), value)
+            });
+            guard(StatusCode::from_u16(status).unwrap(), &headers.collect()).is_some()
         };
-        let login = "https://team.cloudflareaccess.com/cdn-cgi/access/login/app.example.com";
-        assert!(guard(302, "cloudflare", login));
-        assert!(guard(403, "cloudflare", ""));
-        assert!(!guard(302, "nginx", login));
-        assert!(!guard(302, "cloudflare", "https://elsewhere.example.com/"));
-        assert!(!guard(
-            302,
-            "cloudflare",
-            "https://notcloudflareaccess.com/"
-        ));
-        // The tunnel is not connected.
-        assert!(!guard(530, "cloudflare", ""));
-        assert!(!guard(404, "cloudflare", ""));
-        assert!(!guard(403, "nginx", ""));
+        let cloudflare = ("server", "cloudflare");
+        let nginx = ("server", "nginx");
+        let login = (
+            "location",
+            "https://team.cloudflareaccess.com/cdn-cgi/access/login/app.example.com",
+        );
+        let check = ("cf-mitigated", "challenge");
+        assert!(is_guard(302, &[cloudflare, login]));
+        assert!(is_guard(403, &[cloudflare, check]));
+        assert!(!is_guard(302, &[nginx, login]));
+        assert!(!is_guard(403, &[nginx, check]));
+        for elsewhere in [
+            "https://elsewhere.example.com/",
+            "https://notcloudflareaccess.com/",
+        ] {
+            assert!(!is_guard(302, &[cloudflare, ("location", elsewhere)]));
+        }
+        // An old web server behind Cloudflare, a record that leads to somebody else's tunnel, nothing
+        // there, and a tunnel that is not connected.
+        for status in [401, 403, 404, 530] {
+            assert!(!is_guard(status, &[cloudflare]));
+        }
     }
 }
