@@ -1,2 +1,3 @@
 # Who may sign a release of evapod, in the format that ssh-keygen calls "allowed signers". Every evapod has this
-# list built in. docs/releasing.md says how a key gets here. As long as there is none, there can be no release.
+# list built in. docs/releasing.md says how a key gets here.
+evapod namespaces="evapod-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK1cfgjUDTGu2rMHneYGaRZls3x+wG4Rr7g5L9PSVeNe
