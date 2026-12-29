@@ -914,7 +914,9 @@ async fn a_code_works_over_the_relay() {
     gateway.shutdown().await;
 }
 
-/// Two visitors, on whatever connections they get, share 5 MB/s.
+/// Two visitors, on whatever connections they get, share 5 MB/s. How long it takes at most says more
+/// about the machine than about the limit: a busy one needs seconds without any. That the limit does
+/// not slow visitors down too much is tested next to it, in `bandwidth.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn visitors_share_the_bandwidth_of_an_agent() {
     let lab = Lab::new().await;
@@ -933,9 +935,10 @@ async fn visitors_share_the_bandwidth_of_an_agent() {
         tls.read_exact(&mut vec![0; 3 << 20]).await.unwrap();
     };
     let start = std::time::Instant::now();
-    tokio::join!(load(), load());
+    let both = async { tokio::join!(load(), load()) };
+    timeout(PATIENCE, both).await.unwrap();
     let took = start.elapsed().as_secs_f64();
-    assert!((1.1..4.0).contains(&took), "6 MB took {took} s");
+    assert!(took > 1.1, "6 MB took {took} s");
     agent.stop().await;
     gateway.shutdown().await;
 }
