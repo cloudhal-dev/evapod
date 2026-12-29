@@ -4,6 +4,7 @@
 # SHELLS="dash bash" says which shells read the script; without it, `sh`. As root it tries what only matters there, and without
 # root what needs false programs in PATH, because root does not look there. So a whole trial is one of each.
 set -euo pipefail
+unset SUDO_USER # with it, the script says less
 cd "$(dirname "$0")/.."
 real=${1:+$(cd "$1" && pwd)}
 work=$(cd "$(mktemp -d)" && pwd -P)
