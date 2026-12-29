@@ -2,7 +2,7 @@
 //! (TLS-ALPN-01, RFC 8737), and renewing when the authority wants it (RFC 9773).
 //!
 //! An authority counts every check that fails, and after a few it lets nobody try that name for a
-//! while. So the agent first makes the connection that the authority is going to make, and orders
+//! while. So evapod first makes the connection that the authority is going to make, and orders
 //! when it meets itself there. That tests the DNS, the gateway and the port in one go.
 
 use std::{
@@ -36,6 +36,7 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
+    server::ClientHello,
     sign::CertifiedKey,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,11 @@ use crate::{
 /// The protocol name of an authority's check.
 pub const CHECK_ALPN: &[u8] = b"acme-tls/1";
 
+/// Whether a connection is an authority's check. Such a one ends after the handshake.
+pub fn is_check(hello: &ClientHello<'_>) -> bool {
+    hello.alpn().is_some_and(|names| names.eq([CHECK_ALPN]))
+}
+
 /// One question to the authority.
 const REQUEST: Duration = Duration::from_secs(30);
 /// How long it may take to check us, and then to sign.
@@ -63,7 +69,7 @@ const LOOKUP: Duration = Duration::from_secs(5);
 const KNOCK: Duration = Duration::from_secs(10);
 /// Between two looks whether we can be reached. It grows from the first to the second.
 const LOOK_AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(60)];
-/// Failed looks before it is called a problem. The first ones come before the agent is connected.
+/// Failed looks before it is called a problem. The first ones come before an agent is connected.
 const LOOKS_BEFORE_A_PROBLEM: u32 = 3;
 /// Some networks do not let a machine reach its own public address, and the authority still can. So
 /// after this time we order without having met ourselves.
@@ -84,7 +90,7 @@ const AFTER_FAILURE: [Duration; 6] = [
 /// How often the authority is asked when it wants us to renew: as often as it says, within these.
 const ASK_AGAIN: [Duration; 2] = [MINUTE, Duration::from_secs(24 * 60 * 60)];
 
-/// All sites of an agent share one account, so that one is made when several start at once.
+/// All names of one process share one account, so that one is made when several start at once.
 static ACCOUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What the TLS side needs and what `evapod status` shows.
@@ -124,7 +130,7 @@ impl Shown {
         })
     }
 
-    /// The DNS record that lets only this agent's account get certificates for the name.
+    /// The DNS record that lets only this evapod's account get certificates for the name.
     pub fn caa(&self) -> Option<String> {
         self.change(|state| state.caa.clone())
     }
@@ -503,7 +509,7 @@ impl Keeper {
         // Never replaced by itself: a CAA record may name this account.
         let account = serde_json::from_slice(&text).with_context(|| {
             format!(
-                "{} is damaged; without that file the agent makes a new account",
+                "{} is damaged; without that file evapod makes a new account",
                 file.display()
             )
         })?;
@@ -528,7 +534,7 @@ enum NotReached {
     NoRecord(String),
     #[error("{0}")]
     Nobody(String),
-    #[error("{0} answers for this name, but that is not this agent")]
+    #[error("{0} answers for this name, but that is not this evapod")]
     SomebodyElse(SocketAddr),
 }
 
@@ -820,7 +826,7 @@ mod tests {
     use tokio_rustls::LazyConfigAcceptor;
 
     use super::*;
-    use crate::{certs::SiteCertificate, config::CertificateConfig};
+    use crate::{certs::HostCertificate, config::CertificateConfig};
 
     const NAME: &str = "app.example.com";
 
@@ -953,9 +959,10 @@ mod tests {
         .unwrap();
 
         let mut config = config(folder.path(), None);
-        let site = SiteCertificate::new(NAME, &CertificateConfig::Acme(config.clone())).unwrap();
+        let site =
+            HostCertificate::new(NAME, &CertificateConfig::Acme(config.clone()), &[]).unwrap();
         config.directory_url = "https://127.0.0.1:1/other".into();
-        let other = SiteCertificate::new(NAME, &CertificateConfig::Acme(config)).unwrap();
+        let other = HostCertificate::new(NAME, &CertificateConfig::Acme(config), &[]).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let expected = crate::certs::CertificateState::Issued {
             until: now as u64 + 8000,

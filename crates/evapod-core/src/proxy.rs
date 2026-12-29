@@ -42,7 +42,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, warn};
 
 use crate::{
-    certs::SiteCertificate,
+    certs::{HTTP_ALPN, HostCertificate},
     config::{IngressConfig, RequestLimit, SiteConfig},
     headers,
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
@@ -94,13 +94,13 @@ impl Site {
 #[derive(Debug)]
 pub struct TlsSite {
     pub site: Arc<Site>,
-    pub certificate: SiteCertificate,
+    pub certificate: HostCertificate,
 }
 
 impl TlsSite {
     pub fn new(config: &SiteConfig) -> anyhow::Result<Self> {
         let site = Site::new(&config.hostname, &config.rules)?;
-        let certificate = SiteCertificate::new(&site.hostname, &config.certificate)
+        let certificate = HostCertificate::new(&site.hostname, &config.certificate, HTTP_ALPN)
             .with_context(|| format!("the site {}", site.hostname))?;
         Ok(Self {
             site: Arc::new(site),

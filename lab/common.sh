@@ -78,7 +78,7 @@ secret_key_file = "$RUN/gateway.key"
 
 [relay]
 url = "$RELAY_URL"
-certificate = { cert_file = "$RUN/certs/localhost.pem", key_file = "$RUN/certs/localhost.key" }
+certificate = { from = "files", cert_file = "$RUN/certs/localhost.pem", key_file = "$RUN/certs/localhost.key" }
 ca_file = "$CA"
 
 [limits]

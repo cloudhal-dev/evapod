@@ -31,8 +31,18 @@ pub struct GatewayReport {
     pub key: PeerKey,
     pub since: u64,
     pub visitors: usize,
+    pub relay: Option<RelayReport>,
     /// Everybody who may serve something, connected or not.
     pub agents: Vec<ServingAgent>,
+}
+
+/// The gateway's relay, for agents whose network blocks UDP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayReport {
+    pub hostname: String,
+    pub certificate: CertificateState,
+    /// As in [`SiteReport::caa`].
+    pub caa: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +102,7 @@ pub struct SiteReport {
     /// The gateway sends its visitors here.
     pub served: bool,
     pub certificate: CertificateState,
-    /// The DNS record that lets only this agent's account at the certificate authority get
+    /// The DNS record that lets only this evapod's account at the certificate authority get
     /// certificates for the name. Nobody has looked whether it is there.
     pub caa: Option<String>,
 }

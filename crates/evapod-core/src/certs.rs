@@ -59,7 +59,7 @@ pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig>
         .with_no_client_auth())
 }
 
-/// How a site's certificate is doing.
+/// How the certificate of a host name is doing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CertificateState {
@@ -73,14 +73,14 @@ pub enum CertificateState {
         /// Why the last try to renew it failed.
         problem: Option<String>,
     },
-    /// There is none, and the agent tries again later.
+    /// There is none, and evapod tries again later.
     Problem(String),
 }
 
-/// The TLS settings of one site.
+/// The TLS settings of one host name: a site of an agent, or the gateway's relay.
 #[derive(Debug)]
-pub struct SiteCertificate {
-    visitors: Arc<ServerConfig>,
+pub struct HostCertificate {
+    clients: Arc<ServerConfig>,
     acme: Option<Acme>,
 }
 
@@ -99,9 +99,9 @@ impl Drop for Acme {
 }
 
 #[derive(Debug)]
-struct ForVisitors(Arc<acme::Shown>);
+struct ForClients(Arc<acme::Shown>);
 
-impl ResolvesServerCert for ForVisitors {
+impl ResolvesServerCert for ForClients {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.0.certificate()
     }
@@ -116,24 +116,25 @@ impl ResolvesServerCert for ForChecks {
     }
 }
 
-/// How a site answers a certificate authority's check.
+/// How a host name answers a certificate authority's check.
 pub(crate) fn for_checks(shown: Arc<acme::Shown>) -> Arc<ServerConfig> {
     with_resolver(Arc::new(ForChecks(shown)), &[acme::CHECK_ALPN])
 }
 
-impl SiteCertificate {
-    /// Must run inside a Tokio runtime: the agent orders and renews in the background.
-    pub fn new(hostname: &str, config: &CertificateConfig) -> anyhow::Result<Self> {
+impl HostCertificate {
+    /// `alpn` is what clients are offered. Must run inside a Tokio runtime: orders and renewals happen in
+    /// the background.
+    pub fn new(hostname: &str, config: &CertificateConfig, alpn: &[&[u8]]) -> anyhow::Result<Self> {
         match config {
             CertificateConfig::Files(files) => Ok(Self {
-                visitors: from_files(files, HTTP_ALPN)?,
+                clients: from_files(files, alpn)?,
                 acme: None,
             }),
             CertificateConfig::Acme(config) => {
                 let shown = Arc::new(acme::Shown::default());
                 let keeper = acme::Keeper::new(hostname, config, shown.clone())?;
                 Ok(Self {
-                    visitors: with_resolver(Arc::new(ForVisitors(shown.clone())), HTTP_ALPN),
+                    clients: with_resolver(Arc::new(ForClients(shown.clone())), alpn),
                     acme: Some(Acme {
                         check: for_checks(shown.clone()),
                         shown,
@@ -156,7 +157,7 @@ impl SiteCertificate {
         }
     }
 
-    /// The DNS record that lets only this agent get certificates for the name.
+    /// The DNS record that lets only this evapod get certificates for the name.
     pub fn caa(&self) -> Option<String> {
         self.acme.as_ref()?.shown.caa()
     }
@@ -164,14 +165,25 @@ impl SiteCertificate {
     /// Picks the settings for one connection. The second value is true when the connection is a
     /// certificate authority's check, which ends after the handshake.
     pub fn choose(&self, accepted: &Accepted) -> (Arc<ServerConfig>, bool) {
-        let is_check = accepted
-            .client_hello()
-            .alpn()
-            .is_some_and(|names| names.eq([acme::CHECK_ALPN]));
-        match &self.acme {
-            Some(acme) if is_check => (acme.check.clone(), true),
-            _ => (self.visitors.clone(), false),
+        match self.for_checks() {
+            Some(check) if acme::is_check(&accepted.client_hello()) => (check, true),
+            _ => (self.for_clients(), false),
         }
+    }
+
+    /// Whether there is one to show. Until the first order is done there is none.
+    pub fn is_there(&self) -> bool {
+        let acme = self.acme.as_ref();
+        acme.is_none_or(|acme| acme.shown.certificate().is_some())
+    }
+
+    pub fn for_clients(&self) -> Arc<ServerConfig> {
+        self.clients.clone()
+    }
+
+    /// `None` if the certificate does not come from an authority.
+    pub fn for_checks(&self) -> Option<Arc<ServerConfig>> {
+        Some(self.acme.as_ref()?.check.clone())
     }
 }
 

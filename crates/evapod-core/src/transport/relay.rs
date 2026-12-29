@@ -14,9 +14,11 @@ use iroh_relay::server::{
     Access, AccessControl, ClientRequest, ConnectionId, Handlers, RelayService, RelayUrls,
     http_server::{BytesBody, TlsConfig},
 };
-use tokio::net::TcpStream;
+use tokio::{io::AsyncWriteExt, net::TcpStream};
+use tokio_rustls::TlsAcceptor;
 
 use super::{PeerKey, RelayUrl};
+use crate::certs::HostCertificate;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Connections of one key. An agent has one. After a restart or in another network, the old one stays until
@@ -27,6 +29,7 @@ pub struct RelayServer {
     hostname: String,
     clients: Arc<OnlyKnown>,
     service: RelayService,
+    certificate: HostCertificate,
     tls: TlsConfig,
 }
 
@@ -73,7 +76,7 @@ impl RelayServer {
     /// for the gateway itself and its agents.
     pub fn new(
         url: &RelayUrl,
-        tls: Arc<rustls::ServerConfig>,
+        certificate: HostCertificate,
         known: impl Fn(&PeerKey) -> bool + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         let mut handlers = Handlers::default();
@@ -104,13 +107,31 @@ impl RelayServer {
                 .to_ascii_lowercase(),
             clients,
             service,
-            tls: TlsConfig::new(tls),
+            // It asks for the certificate at every handshake, so a new one needs no restart.
+            tls: TlsConfig::new(certificate.for_clients()),
+            certificate,
         })
     }
 
     /// Connections that name this host are for the relay.
     pub fn hostname(&self) -> &str {
         &self.hostname
+    }
+
+    pub fn certificate(&self) -> &HostCertificate {
+        &self.certificate
+    }
+
+    /// Answers a certificate authority that checks who has this host name.
+    pub async fn answer_check(&self, stream: TcpStream) -> anyhow::Result<()> {
+        let answer = self.certificate.for_checks();
+        let answer = answer.context("the relay orders no certificates")?;
+        let handshake = async {
+            let mut stream = TlsAcceptor::from(answer).accept(stream).await?;
+            stream.shutdown().await
+        };
+        let handshake = tokio::time::timeout(HANDSHAKE, handshake).await;
+        Ok(handshake.context("the check took too long")??)
     }
 
     /// Whoever comes here is a visitor until the relay has let them in, and keeps a visitor's place.
@@ -158,7 +179,10 @@ mod tests {
     use tokio::{net::TcpListener, time::timeout};
 
     use super::*;
-    use crate::{certs, config::CertificateFiles};
+    use crate::{
+        certs,
+        config::{CertificateConfig, CertificateFiles},
+    };
 
     async fn until(done: impl Fn() -> bool) {
         let wait = async {
@@ -191,8 +215,9 @@ mod tests {
             let allowed = allowed.clone();
             move |_: &PeerKey| allowed.load(Ordering::Relaxed)
         };
-        let tls = certs::from_files(&files, &[]).unwrap();
-        let relay = Arc::new(RelayServer::new(&url, tls, known).unwrap());
+        let certificate = CertificateConfig::Files(files.clone());
+        let certificate = HostCertificate::new("localhost", &certificate, &[]).unwrap();
+        let relay = Arc::new(RelayServer::new(&url, certificate, known).unwrap());
         let serving = relay.clone();
         tokio::spawn(async move {
             loop {

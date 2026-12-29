@@ -62,6 +62,11 @@ fn gateway(text: &mut String, report: &GatewayReport, now: u64) -> std::fmt::Res
     writeln!(text, "The gateway has been running for {time}.")?;
     writeln!(text, "Its key: {}", report.key)?;
     writeln!(text, "Visitor connections now: {}", report.visitors)?;
+    if let Some(relay) = &report.relay {
+        writeln!(text, "\n{}", relay.hostname)?;
+        writeln!(text, "  the relay for agents whose network blocks UDP")?;
+        certificate(text, &relay.certificate, relay.caa.as_deref(), now)?;
+    }
     if report.agents.is_empty() {
         writeln!(text, "\nNobody may serve anything yet.")?;
     }
@@ -107,23 +112,29 @@ fn agent(text: &mut String, report: &AgentReport, now: u64) -> std::fmt::Result 
             false => "the gateway does not send its visitors here",
         };
         writeln!(text, "  {served}")?;
-        writeln!(
-            text,
-            "  certificate: {}",
-            certificate(&site.certificate, now)
-        )?;
-        if let Some(caa) = &site.caa {
-            writeln!(
-                text,
-                "  This DNS record lets only this agent get a certificate for the name, at every authority \
-                 that honours it:\n    {caa}"
-            )?;
-        }
+        certificate(text, &site.certificate, site.caa.as_deref(), now)?;
     }
     Ok(())
 }
 
-fn certificate(state: &CertificateState, now: u64) -> String {
+fn certificate(
+    text: &mut String,
+    state: &CertificateState,
+    caa: Option<&str>,
+    now: u64,
+) -> std::fmt::Result {
+    writeln!(text, "  certificate: {}", certificate_state(state, now))?;
+    if let Some(caa) = caa {
+        writeln!(
+            text,
+            "  This DNS record lets only this evapod get a certificate for the name, at every authority \
+             that honours it:\n    {caa}"
+        )?;
+    }
+    Ok(())
+}
+
+fn certificate_state(state: &CertificateState, now: u64) -> String {
     match state {
         CertificateState::Files => "from files".into(),
         CertificateState::Ordered => "not there yet".into(),
@@ -135,7 +146,7 @@ fn certificate(state: &CertificateState, now: u64) -> String {
             }
         }
         CertificateState::Problem(problem) => {
-            format!("none yet; the agent tries again by itself: {problem}")
+            format!("none yet; evapod tries again by itself: {problem}")
         }
     }
 }
@@ -282,7 +293,7 @@ async fn addresses(name: &str) -> BTreeSet<IpAddr> {
 mod tests {
     use evapod_core::{
         config::BandwidthConfig,
-        status::{CloudflareSite, ServingAgent, SiteReport, VisitorCounts},
+        status::{CloudflareSite, RelayReport, ServingAgent, SiteReport, VisitorCounts},
     };
 
     use super::*;
@@ -376,7 +387,7 @@ mod tests {
             until: 7200,
             problem,
         };
-        let text = certificate(&state, 0);
+        let text = certificate_state(&state, 0);
         assert_eq!(
             text,
             "valid for another 2 h 0 min, but the last try to renew it failed: the authority took \
@@ -394,6 +405,11 @@ mod tests {
             key: KEY.parse().unwrap(),
             since: 0,
             visitors: 7,
+            relay: Some(RelayReport {
+                hostname: "gateway.example.com".into(),
+                certificate: CertificateState::Problem("it points nowhere".into()),
+                caa: Some("gateway.example.com. CAA 0 issue \"ca.example\"".into()),
+            }),
             agents: vec![ServingAgent {
                 key: KEY.parse().unwrap(),
                 hostnames: vec!["a.example".into(), "b.example".into()],
@@ -404,6 +420,9 @@ mod tests {
         let text = in_words(&report, 59);
         for part in [
             "for 59 s.\n",
+            "\ngateway.example.com\n  the relay for agents whose network blocks UDP\n",
+            "  certificate: none yet; evapod tries again by itself: it points nowhere\n",
+            "\n    gateway.example.com. CAA 0 issue \"ca.example\"\n",
             "\na.example, b.example\n",
             "  2 connections, direct, 192.0.2.1:443; post-quantum key exchange (X25519MLKEM768)\n",
             "  1 connection, over the relay",

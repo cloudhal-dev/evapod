@@ -8,6 +8,8 @@ use std::{io::Cursor, time::Duration};
 use rustls::server::Acceptor;
 use tokio::net::TcpStream;
 
+use crate::acme;
+
 /// The most a ClientHello may take. Post-quantum key shares bring a normal one to about 1.8 KB.
 pub const MAX_HELLO: usize = 16 * 1024;
 
@@ -19,6 +21,8 @@ const LONGEST_PAUSE: Duration = Duration::from_millis(50);
 pub struct Hello {
     /// The requested host name, in lower case.
     pub server_name: String,
+    /// It comes from a certificate authority that checks who answers for this name.
+    pub is_check: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +52,7 @@ pub fn parse_hello(bytes: &[u8]) -> Result<Option<Hello>, HelloError> {
                 let name = hello.server_name().ok_or(HelloError::NoServerName)?;
                 return Ok(Some(Hello {
                     server_name: name.to_ascii_lowercase(),
+                    is_check: acme::is_check(&hello),
                 }));
             }
             Err((error, _alert)) => return Err(HelloError::Malformed(error)),
@@ -102,12 +107,17 @@ mod tests {
     use super::*;
 
     fn client_hello(name: &'static str) -> Vec<u8> {
+        client_hello_for(name, &[])
+    }
+
+    fn client_hello_for(name: &'static str, protocols: &[&[u8]]) -> Vec<u8> {
         let provider = crate::transport::crypto_provider();
-        let config = ClientConfig::builder_with_provider(provider)
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
+        config.alpn_protocols = protocols.iter().map(|name| name.to_vec()).collect();
         let name = ServerName::try_from(name).unwrap();
         let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
         let mut bytes = Vec::new();
@@ -119,6 +129,19 @@ mod tests {
     fn reads_the_name_in_lower_case() {
         let hello = parse_hello(&client_hello("App.Example.COM")).unwrap();
         assert_eq!(hello.unwrap().server_name, "app.example.com");
+    }
+
+    #[test]
+    fn an_authority_that_checks_is_recognised() {
+        let is_check = |protocols: &[&[u8]]| {
+            let hello = parse_hello(&client_hello_for("app.example.com", protocols));
+            hello.unwrap().unwrap().is_check
+        };
+        assert!(is_check(&[acme::CHECK_ALPN]));
+        assert!(!is_check(&[]));
+        assert!(!is_check(crate::certs::HTTP_ALPN));
+        // RFC 8737, section 4: the check offers this protocol and no other.
+        assert!(!is_check(&[acme::CHECK_ALPN, b"h2"]));
     }
 
     #[test]

@@ -23,14 +23,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    certs,
+    certs::HostCertificate,
     config::{AllowedAgent, GatewayConfig, LimitsConfig},
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
     redirect,
     splice::{Room, splice},
     state::{State, now},
-    status::{self, GatewayReport, Report, ServingAgent},
+    status::{self, GatewayReport, RelayReport, Report, ServingAgent},
     transport::{Connection, Endpoint, Incoming, PeerKey, Relay, RelayServer, SecretKey},
     wire::{self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close},
 };
@@ -193,6 +193,11 @@ impl Shared {
             key,
             since,
             visitors: self.visitors.open(),
+            relay: self.relay.as_ref().map(|relay| RelayReport {
+                hostname: relay.hostname().into(),
+                certificate: relay.certificate().state(),
+                caa: relay.certificate().caa(),
+            }),
             agents: told,
         }
     }
@@ -259,7 +264,9 @@ impl Gateway {
         }));
         let relay = match &config.relay {
             Some(relay) => {
-                let tls = certs::from_files(&relay.certificate, &[])?;
+                let host = relay.url.host().context("the relay URL has no host")?;
+                let certificate = HostCertificate::new(host, &relay.certificate, &[])
+                    .context("the relay's certificate")?;
                 let (gateway, agents, state) = (key.public(), agents.clone(), state.clone());
                 let known = move |key: &PeerKey| {
                     let is_agent = |key| {
@@ -269,7 +276,7 @@ impl Gateway {
                     let is_invited = |key| state.as_ref()?.invitation(key);
                     *key == gateway || is_agent(key) || is_invited(key).is_some()
                 };
-                Some(RelayServer::new(&relay.url, tls, known)?)
+                Some(RelayServer::new(&relay.url, certificate, known)?)
             }
             None => None,
         };
@@ -515,6 +522,13 @@ async fn forward_visitor(
     if let Some(relay) = &shared.relay
         && relay.hostname() == hello.server_name
     {
+        if hello.is_check {
+            return relay.answer_check(stream).await;
+        }
+        if !relay.certificate().is_there() {
+            refuse(stream, hello::ALERT_INTERNAL_ERROR).await;
+            anyhow::bail!("the relay has no certificate yet");
+        }
         relay.serve(stream).await;
         return Ok(());
     }
