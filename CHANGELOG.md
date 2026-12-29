@@ -5,6 +5,7 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 
 ## Unreleased
 
+- `evapod status`, `evapod gateway agents` and `evapod completions` no longer panic when a pipe closes early.
 - `evapod gateway` and `evapod run`: your own way out, on any server with a public address. The gateway forwards encrypted
   connections and cannot read what passes through it. [What it can see, and what somebody who controls it could
   do](https://github.com/cloudhal-dev/evapod/blob/main/README.md#what-the-gateway-can-see).

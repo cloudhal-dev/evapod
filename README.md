@@ -245,6 +245,9 @@ and change everything that passes.
 `evapod help` shows all commands, and every one of them has its own `--help`. `evapod completions zsh` prints a
 script with which your shell completes them; bash, fish and others work too.
 
+You can pipe `evapod status`, `evapod gateway agents` and `evapod completions` to a command that stops reading
+early, such as `head -1`. Closing the pipe causes no error.
+
 ## Build and test
 
 You need Rust 1.91 or newer.
