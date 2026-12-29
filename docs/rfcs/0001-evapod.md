@@ -97,7 +97,8 @@ round trip they got 0.3 MB/s together. Four connections gave four visitors three
 That does not help a single visitor. BBR congestion control does, and it was faster in nearly every transfer,
 but it varied by a factor of ten and dropped after a pause for reasons we do not know. **Cubic stays the
 default until step 2 has compared both on a real network**, including what BBR does to other traffic on a home line.
-The setting exists from the start.
+The setting exists from the start. Step 2 has compared them on one home line since: BBR was about twice as fast there, but
+what it does to other uploads stayed unclear, so [Cubic stays the default](../internet-2026-12.md).
 
 The gateway gives each new visitor to the next connection of the agent's **newest run**. An older run is used
 only when the newest one takes nobody, because an agent that was killed looks alive until its timeout. The run
