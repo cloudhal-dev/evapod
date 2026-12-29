@@ -10,9 +10,57 @@ use std::{
     time::Instant,
 };
 
+#[cfg(unix)]
+use rustix::process::{Resource, getrlimit, setrlimit};
 use tokio_util::sync::CancellationToken;
 
-/// Counts open connections, in total and per address.
+use crate::transport::PeerKey;
+
+/// Who counts as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// An IPv4 address, or an IPv6 /64: one visitor usually has a whole one to pick addresses from.
+    Address(IpAddr),
+    /// An IPv6 /48. A home often gets a /56 and a company a /48, which is many /64.
+    Network(Ipv6Addr),
+    /// An agent that comes over the relay, which has checked its key.
+    Agent(PeerKey),
+}
+
+/// What an IPv6 network may have, compared with one address.
+const NETWORK_SHARE: usize = 4;
+
+impl From<IpAddr> for Source {
+    fn from(address: IpAddr) -> Self {
+        Self::Address(match address.to_canonical() {
+            IpAddr::V6(ip) => IpAddr::V6(first_bits(ip, 64)),
+            v4 => v4,
+        })
+    }
+}
+
+impl Source {
+    fn network(self) -> Option<Self> {
+        match self {
+            Self::Address(IpAddr::V6(ip)) => Some(Self::Network(first_bits(ip, 48))),
+            _ => None,
+        }
+    }
+
+    /// How many times as much as one address it may have.
+    fn share(self) -> usize {
+        match self {
+            Self::Network(_) => NETWORK_SHARE,
+            _ => 1,
+        }
+    }
+}
+
+fn first_bits(address: Ipv6Addr, count: u32) -> Ipv6Addr {
+    Ipv6Addr::from_bits(address.to_bits() & (u128::MAX << (128 - count)))
+}
+
+/// Counts what is open, in total, per address and per network.
 #[derive(Debug)]
 pub struct ConnectionCap {
     max_total: usize,
@@ -23,22 +71,14 @@ pub struct ConnectionCap {
 #[derive(Debug, Default)]
 struct Open {
     total: usize,
-    per_address: HashMap<IpAddr, usize>,
+    per_source: HashMap<Source, usize>,
 }
 
 /// Holds one place under the cap until it is dropped.
 #[derive(Debug)]
 pub struct Place {
     cap: Arc<ConnectionCap>,
-    address: IpAddr,
-}
-
-/// One IPv6 visitor usually has a whole /64 to pick addresses from.
-fn counted_as(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & !(u64::MAX as u128))),
-        v4 => v4,
-    }
+    source: Source,
 }
 
 impl ConnectionCap {
@@ -56,21 +96,24 @@ impl ConnectionCap {
     }
 
     /// Takes a place, or `None` when the cap is reached.
-    pub fn enter(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
-        let address = counted_as(address);
+    pub fn enter(self: &Arc<Self>, source: impl Into<Source>) -> Option<Place> {
+        let source = source.into();
+        let counted = || [Some(source), source.network()].into_iter().flatten();
         let mut open = self.open.lock().expect("no panic while counting");
-        if open.total >= self.max_total {
+        let is_full = |one: Source| {
+            let count = open.per_source.get(&one).copied().unwrap_or(0);
+            count >= self.max_per_address.saturating_mul(one.share())
+        };
+        if open.total >= self.max_total || counted().any(is_full) {
             return None;
         }
-        let count = open.per_address.entry(address).or_default();
-        if *count >= self.max_per_address {
-            return None;
+        for one in counted() {
+            *open.per_source.entry(one).or_default() += 1;
         }
-        *count += 1;
         open.total += 1;
         Some(Place {
             cap: self.clone(),
-            address,
+            source,
         })
     }
 }
@@ -79,17 +122,22 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut open = self.cap.open.lock().expect("no panic while counting");
         open.total -= 1;
-        if let Some(count) = open.per_address.get_mut(&self.address) {
-            *count -= 1;
-            if *count == 0 {
-                open.per_address.remove(&self.address);
+        for one in [Some(self.source), self.source.network()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(count) = open.per_source.get_mut(&one) {
+                *count -= 1;
+                if *count == 0 {
+                    open.per_source.remove(&one);
+                }
             }
         }
     }
 }
 
 /// Limits how fast one address may open connections. Each address has `burst` in stock and gets
-/// `per_second` back.
+/// `per_second` back. A network has a stock of its own, which is larger.
 #[derive(Debug)]
 pub struct ArrivalRate {
     per_second: f64,
@@ -99,7 +147,7 @@ pub struct ArrivalRate {
 
 #[derive(Debug, Default)]
 struct Addresses {
-    stock: HashMap<IpAddr, (f64, Instant)>,
+    stock: HashMap<Source, (f64, Instant)>,
     /// The table is cleaned when it has grown to this size.
     clean_at: usize,
 }
@@ -114,26 +162,35 @@ impl ArrivalRate {
     }
 
     pub fn admit(&self, address: IpAddr, now: Instant) -> bool {
-        let refilled = |(stock, since): (f64, Instant)| {
-            let back = now.saturating_duration_since(since).as_secs_f64() * self.per_second;
-            (stock + back).min(self.burst)
+        let most = |source: &Source| self.burst * source.share() as f64;
+        let refilled = |source: &Source, (stock, since): (f64, Instant)| {
+            let per_second = self.per_second * source.share() as f64;
+            let back = now.saturating_duration_since(since).as_secs_f64() * per_second;
+            (stock + back).min(most(source))
         };
+        let source = Source::from(address);
         let mut addresses = self.addresses.lock().expect("no panic while counting");
         if addresses.stock.len() >= addresses.clean_at {
             // A full stock says no more than no entry. Cleaning only after the table has doubled
             // keeps the cost of it small for each visitor.
             addresses
                 .stock
-                .retain(|_, entry| refilled(*entry) < self.burst);
+                .retain(|source, entry| refilled(source, *entry) < most(source));
             addresses.clean_at = (addresses.stock.len() * 2).max(1024);
         }
-        let entry = addresses
-            .stock
-            .entry(counted_as(address))
-            .or_insert((self.burst, now));
-        let stock = refilled(*entry);
-        let admitted = stock >= 1.0;
-        *entry = (if admitted { stock - 1.0 } else { stock }, now);
+        let stocks = [Some(source), source.network()].map(|one| {
+            let one = one?;
+            let stock = addresses.stock.get(&one);
+            Some((
+                one,
+                stock.map_or(most(&one), |stock| refilled(&one, *stock)),
+            ))
+        });
+        let admitted = stocks.iter().flatten().all(|(_, stock)| *stock >= 1.0);
+        for (one, stock) in stocks.into_iter().flatten() {
+            let taken = if admitted { 1.0 } else { 0.0 };
+            addresses.stock.insert(one, (stock - taken, now));
+        }
         admitted
     }
 }
@@ -158,7 +215,9 @@ struct Waiting {
 
 #[derive(Debug)]
 struct Entry {
-    address: IpAddr,
+    /// For IPv6 the whole network. It has far more addresses than anybody else, and could push all others
+    /// out with a little for each.
+    source: Source,
     bytes: u64,
     out: CancellationToken,
 }
@@ -169,12 +228,12 @@ impl Waiting {
     /// in `share`s, so that among addresses with little the time decides and not a slightly larger
     /// buffer.
     fn next_to_go(&self, share: u64) -> Option<CancellationToken> {
-        let mut addresses = HashMap::<_, (u64, u64)>::new();
+        let mut sources = HashMap::<_, (u64, u64)>::new();
         for (ticket, entry) in &self.since {
             // The first ticket of an address is its oldest one.
-            addresses.entry(entry.address).or_insert((0, *ticket)).0 += entry.bytes;
+            sources.entry(entry.source).or_insert((0, *ticket)).0 += entry.bytes;
         }
-        let most = addresses
+        let most = sources
             .into_values()
             .max_by_key(|(bytes, oldest)| (bytes / share, Reverse(*oldest)));
         Some(self.since[&most?.1].out.clone())
@@ -212,9 +271,9 @@ impl WaitingRoom {
         // One that has to go already is not counted a second time.
         if !out.is_cancelled() {
             waiting.bytes += bytes;
-            let address = counted_as(address);
+            let source = Source::from(address);
             let entry = Entry {
-                address,
+                source: source.network().unwrap_or(source),
                 bytes,
                 out,
             };
@@ -241,6 +300,32 @@ impl Drop for Waiter {
         let mut waiting = self.room.waiting.lock().expect("no panic while counting");
         waiting.remove(self.ticket);
     }
+}
+
+/// What a gateway with all its visitors needs, and some more.
+const OPEN_FILES: u64 = 16_384;
+
+/// Every connection is an open file, and many systems let a program have only 1,024 or 256 unless it asks
+/// for more. Fewer than our own limits would mean that a few addresses can shut everybody else out. It
+/// returns how many there may be now, if that is fewer than `needed`.
+#[cfg(unix)]
+pub fn raise_open_files(needed: usize) -> Option<u64> {
+    let wanted = OPEN_FILES.max(needed as u64 + 256);
+    let is_enough = |files: Option<u64>| files.is_none_or(|files| files >= wanted);
+    let now = getrlimit(Resource::Nofile);
+    if !is_enough(now.current) {
+        let mut more = now;
+        more.current = Some(now.maximum.map_or(wanted, |most| most.min(wanted)));
+        // An error leaves it as it is, and that is told below.
+        let _ = setrlimit(Resource::Nofile, more);
+    }
+    let current = getrlimit(Resource::Nofile).current;
+    current.filter(|files| *files < needed as u64 + 256)
+}
+
+#[cfg(not(unix))]
+pub fn raise_open_files(_needed: usize) -> Option<u64> {
+    None
 }
 
 const LEAST_WAITING_BYTES: u64 = 128 << 20;
@@ -306,16 +391,73 @@ mod tests {
     #[test]
     fn an_ipv6_network_counts_as_one() {
         let cap = ConnectionCap::new(9, 1);
-        let _place = cap.enter("2001:db8::1".parse().unwrap()).unwrap();
-        assert!(cap.enter("2001:db8::ffff:1".parse().unwrap()).is_none());
-        assert!(cap.enter("2001:db8:0:1::1".parse().unwrap()).is_some());
+        let enter = |address: &str| cap.enter(address.parse::<IpAddr>().unwrap());
+        let _place = enter("2001:db8::1").unwrap();
+        assert!(enter("2001:db8::ffff:1").is_none());
+        assert!(enter("2001:db8:0:1::1").is_some());
+    }
+
+    /// Somebody at home can have 256 times a /64, and in a data center 65,536 times.
+    #[test]
+    fn a_network_with_many_addresses_cannot_take_every_place() {
+        let cap = ConnectionCap::new(100, 2);
+        let enter = |address: String| cap.enter(address.parse::<IpAddr>().unwrap());
+        let places: Vec<_> = (0..50)
+            .filter_map(|number| enter(format!("2001:db8:7:{number:x}::1")))
+            .collect();
+        assert_eq!(places.len(), 2 * NETWORK_SHARE);
+        assert!(enter("2001:db8:8::1".into()).is_some());
+        assert!(enter("192.0.2.1".into()).is_some());
+        drop(places);
+        assert!(enter("2001:db8:7:9::1".into()).is_some());
+    }
+
+    #[test]
+    fn a_network_with_many_addresses_cannot_come_without_end() {
+        let rate = rate();
+        let start = Instant::now();
+        let admitted = |network: u16| {
+            (0..2000)
+                .filter(|number| {
+                    let address = Ipv6Addr::new(0x2001, 0xdb8, network, *number, 0, 0, 0, 1);
+                    rate.admit(address.into(), start)
+                })
+                .count()
+        };
+        assert_eq!(admitted(1), 200 * NETWORK_SHARE);
+        assert_eq!(admitted(2), 200 * NETWORK_SHARE);
+    }
+
+    #[test]
+    fn a_network_with_many_addresses_cannot_push_the_others_out() {
+        let room = WaitingRoom::new(80);
+        let enter = |address: String, out: &CancellationToken| {
+            room.enter(address.parse().unwrap(), 10, out.clone())
+        };
+        let paused = CancellationToken::new();
+        let _paused = enter("192.0.2.1".into(), &paused);
+        let out = CancellationToken::new;
+        let _others: Vec<_> = (0..50)
+            .map(|number| enter(format!("2001:db8:7:{number:x}::1"), &out()))
+            .collect();
+        assert!(!paused.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn there_can_be_as_many_open_files_as_visitors() {
+        let before = getrlimit(Resource::Nofile);
+        assert_eq!(raise_open_files(4096), None, "{before:?}");
+        assert!(raise_open_files(usize::MAX >> 1).is_some());
     }
 
     #[test]
     fn nothing_is_kept_after_the_last_connection() {
         let cap = ConnectionCap::new(9, 9);
-        drop(cap.enter("192.0.2.1".parse().unwrap()));
-        assert!(cap.open.lock().unwrap().per_address.is_empty());
+        for address in ["192.0.2.1", "2001:db8::1"] {
+            drop(cap.enter(address.parse::<IpAddr>().unwrap()));
+        }
+        assert!(cap.open.lock().unwrap().per_source.is_empty());
     }
 
     fn rate() -> ArrivalRate {

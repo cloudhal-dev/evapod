@@ -35,6 +35,8 @@ iroh-relay = { version = "=1.7.0", default-features = false, features = ["server
 noq-proto = { version = "=1.7.0", default-features = false, features = ["rustls"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+# tempfile brings it along anyway. It asks the system for more open files, without unsafe code here.
+rustix = { version = "1.1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

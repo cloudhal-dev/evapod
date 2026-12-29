@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -37,9 +38,15 @@ use crate::{
 const AGENT_HANDSHAKE: Duration = Duration::from_secs(10);
 const OPEN_STREAM: Duration = Duration::from_secs(5);
 const REFUSE: Duration = Duration::from_secs(1);
+/// A visitor that answers none of these is gone after two minutes.
+const KEEP_ALIVE: TcpKeepalive = TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(15))
+    .with_retries(4);
 const WATCH_STATE: Duration = Duration::from_secs(1);
 /// Agent handshakes under way at once. More are refused, so a flood cannot pile them up, and one
-/// address cannot keep all agents out. An agent begins up to [`MAX_CONNECTIONS`] at once.
+/// address cannot keep all agents out. Over the relay the key counts as the address. An agent begins up to
+/// [`MAX_CONNECTIONS`] at once.
 const MAX_HANDSHAKES: usize = 256;
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 32;
 
@@ -211,9 +218,6 @@ impl Shared {
                 served.connection.close(code, reason);
                 agents.remove(&served.connection);
             }
-            if !known {
-                tokio::spawn(leave_relay(self.clone(), key));
-            }
         }
         Ok(problems)
     }
@@ -327,6 +331,7 @@ impl Gateway {
         }
         tasks.spawn(accept_agents(endpoint.clone(), shared.clone()));
         tasks.spawn(watch_state(shared.clone()));
+        tasks.spawn(watch_relay(shared.clone()));
         let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
         let (told, key, since) = (shared.clone(), endpoint.key(), now());
         tasks.spawn(status::serve(socket, move || {
@@ -404,16 +409,14 @@ impl Gateway {
     }
 }
 
-/// Ends a revoked key's connection to the relay, after a moment in which the agent can still hear
-/// over it why it was cut off.
-async fn leave_relay(shared: Arc<Shared>, key: PeerKey) {
-    tokio::time::sleep(REFUSE).await;
-    // Under the lock, so that a key that has just been allowed again stays.
-    let agents = shared.agents.read().expect("no panic while held");
-    if let Some(relay) = &shared.relay
-        && !agents.allowed.knows(&key)
-    {
-        relay.disconnect(&key);
+/// Ends the relay connections of keys that have no rights any more: revoked agents, and invitations that
+/// were used, revoked, or never used.
+async fn watch_relay(shared: Arc<Shared>) {
+    let Some(relay) = &shared.relay else { return };
+    let mut strangers = HashSet::new();
+    loop {
+        tokio::time::sleep(WATCH_STATE).await;
+        strangers = relay.end_strangers(&strangers);
     }
 }
 
@@ -501,6 +504,9 @@ async fn forward_visitor(
     shared: &Shared,
 ) -> anyhow::Result<()> {
     stream.set_nodelay(true)?;
+    // Someone who vanishes, like a phone without a network, says no goodbye. When nothing is on its way to
+    // them, only this notices it.
+    SockRef::from(&stream).set_tcp_keepalive(&KEEP_ALIVE)?;
     let deadline = Duration::from_millis(shared.limits.hello_timeout_ms);
     let hello = timeout(deadline, hello::peek_hello(&stream))
         .await
@@ -582,10 +588,7 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
             Some(_) = agents.join_next() => continue,
         };
         let Some(incoming) = incoming else { return };
-        // Those that come over the relay count as one address. The relay lets in only known keys.
-        let address = incoming.address();
-        let address = address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let Some(place) = handshakes.enter(address) else {
+        let Some(place) = handshakes.enter(incoming.source()) else {
             incoming.refuse();
             continue;
         };
@@ -627,9 +630,12 @@ async fn admit_agent(
     let (mut send, mut recv) = connection.accept().await?;
     let request: Register = wire::read_message(&mut recv).await?;
     // Before the answer, so an agent that hears it is already reachable.
-    let Some((registration, answer)) = Registration::new(shared, &connection, request) else {
-        connection.close(close::TOO_MANY, "this key has too many connections");
-        anyhow::bail!("the key {key} has {MAX_CONNECTIONS} connections already");
+    let (registration, answer) = match Registration::new(shared, &connection, request) {
+        Ok(registered) => registered,
+        Err((code, reason)) => {
+            connection.close(code, reason);
+            anyhow::bail!("{reason}: {key}");
+        }
     };
     wire::write_message(&mut send, &answer).await?;
     send.finish()?;
@@ -654,7 +660,6 @@ async fn let_join(
     info!(agent = %key, "an agent joined");
     wire::write_message(&mut send, &Joined {}).await?;
     send.finish()?;
-    tokio::spawn(leave_relay(shared.clone(), invited));
     // The other side closes once it has the answer.
     connection.closed().await;
     Ok(())
@@ -693,23 +698,29 @@ struct Registration {
 }
 
 impl Registration {
-    /// `None` when the key has as many connections as it may have.
+    /// The error is what to close the connection with.
     fn new(
         shared: Arc<Shared>,
         connection: &Connection,
         request: Register,
-    ) -> Option<(Self, Registered)> {
+    ) -> Result<(Self, Registered), (u32, &'static str)> {
         let run = request.run;
         let served = Served {
             run,
             connection: connection.clone(),
         };
         let mut agents = shared.agents.write().expect("no panic while held");
+        // It had rights when it came, and may have waited until they were gone.
+        if !agents.allowed.knows(&connection.peer()) {
+            return Err((close::UNKNOWN_KEY, "this key is not allowed here any more"));
+        }
         let answer = agents.allowed.check(&connection.peer(), request.hostnames);
         let same_key = agents.by_key.entry(connection.peer()).or_default();
         if same_key.len() >= MAX_CONNECTIONS.into() {
             let runs: Vec<_> = same_key.iter().map(|served| served.run).collect();
-            let old = same_key[to_push_aside(&runs, run)?].connection.clone();
+            let too_many = (close::TOO_MANY, "this key has too many connections");
+            let old = to_push_aside(&runs, run).ok_or(too_many)?;
+            let old = same_key[old].connection.clone();
             warn!(agent = %old.peer().short(), "a newer run of an agent pushed an older one aside");
             old.close(
                 close::PUSHED_ASIDE,
@@ -734,7 +745,7 @@ impl Registration {
             shared,
             connection: connection.clone(),
         };
-        Some((registration, answer))
+        Ok((registration, answer))
     }
 }
 

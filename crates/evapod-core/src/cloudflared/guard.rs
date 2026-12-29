@@ -37,6 +37,21 @@ pub async fn guard(program: OsString, args: Vec<OsString>, grace: Duration) -> a
     Ok(0)
 }
 
+/// Ends whatever is left of the guard with this process number, which began a group of its own.
+pub(super) async fn end_group(guard: u32) {
+    #[cfg(unix)]
+    {
+        // An error means that nobody is left.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{guard}")])
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = guard;
+}
+
 fn code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {

@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,7 +14,7 @@ use std::{
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use http::{
-    Request, Response, StatusCode, Version,
+    Method, Request, Response, StatusCode, Version,
     header::CONTENT_TYPE,
     uri::{Authority, Scheme},
 };
@@ -33,6 +34,7 @@ use socket2::SockRef;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
+    sync::watch,
     time::timeout,
 };
 use tokio_rustls::LazyConfigAcceptor;
@@ -41,11 +43,12 @@ use tracing::{debug, warn};
 
 use crate::{
     certs::SiteCertificate,
-    config::{IngressConfig, SiteConfig},
+    config::{IngressConfig, RequestLimit, SiteConfig},
     headers,
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
-    limits::WaitingRoom,
+    limits::{ConnectionCap, Place, WaitingRoom},
+    splice::CHUNK,
     status::VisitorCounts,
     transport::POST_QUANTUM,
 };
@@ -61,6 +64,16 @@ const MAX_H2_STREAMS: u32 = 256;
 /// What waits in one HTTP/2 answer when its visitor stops reading. All streams of a visitor can do
 /// that at once, and the default of 400 KB would make it 100 MB.
 const H2_ANSWER_BUFFER: usize = 32 * 1024;
+/// The first line and all headers of an HTTP/1.1 request, and what is read at once. The default would let
+/// each connection hold 400 KB that nobody counts. The library stops reading at this size, but the last read
+/// can bring as much again.
+const LONGEST_HEAD: usize = CHUNK;
+/// Requests of all visitors under way at once. Each has a connection to its origin.
+pub const MAX_REQUESTS: usize = 4_096;
+/// How long a visitor may stay without a request. Browsers connect again when they need to.
+const IDLE: Duration = Duration::from_secs(120);
+/// After that, how long the connection may take to end by itself.
+const GOODBYE: Duration = Duration::from_secs(5);
 
 /// One host name with its rules.
 #[derive(Debug)]
@@ -101,6 +114,41 @@ impl TlsSite {
 pub struct Proxy {
     origins: Client<HttpConnector, Body>,
     counts: Arc<Counts>,
+    underway: Arc<ConnectionCap>,
+}
+
+/// One request under way, until its answer has ended. `_busy` is the connection it came on.
+struct Underway {
+    _place: Place,
+    _busy: Option<Busy>,
+}
+
+/// Counts the requests under way on one connection.
+struct Busy(watch::Sender<usize>);
+
+impl Busy {
+    fn new(requests: &watch::Sender<usize>) -> Self {
+        requests.send_modify(|requests| *requests += 1);
+        Self(requests.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.send_modify(|requests| *requests -= 1);
+    }
+}
+
+/// Returns when there has been no request for a while.
+async fn idle(mut requests: watch::Receiver<usize>) {
+    loop {
+        // The sender lives as long as the connection.
+        let _ = requests.wait_for(|requests| *requests == 0).await;
+        let next = requests.wait_for(|requests| *requests > 0);
+        if timeout(IDLE, next).await.is_err() {
+            return;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -126,8 +174,8 @@ impl Drop for Counted<'_> {
     }
 }
 
-impl Default for Proxy {
-    fn default() -> Self {
+impl Proxy {
+    pub fn new(limit: RequestLimit) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(ORIGIN_CONNECT));
@@ -140,11 +188,10 @@ impl Default for Proxy {
                 .http1_max_buf_size(ORIGIN_CHUNK)
                 .build(connector),
             counts: Arc::default(),
+            underway: ConnectionCap::new(MAX_REQUESTS, limit.0.get()),
         }
     }
-}
 
-impl Proxy {
     pub fn visitors(&self) -> VisitorCounts {
         let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
         VisitorCounts {
@@ -198,8 +245,17 @@ impl Proxy {
             self.counts.post_quantum.fetch_add(1, Ordering::Relaxed);
         }
 
-        let mut server = auto::Builder::new(TokioExecutor::new());
-        server.http1().timer(TokioTimer::new());
+        // Not by looking at the first bytes: nothing would end the wait for them.
+        let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+        let server = auto::Builder::new(TokioExecutor::new());
+        let mut server = match is_h2 {
+            true => server.http2_only(),
+            false => server.http1_only(),
+        };
+        server
+            .http1()
+            .timer(TokioTimer::new())
+            .max_buf_size(LONGEST_HEAD);
         server
             .http2()
             .timer(TokioTimer::new())
@@ -208,14 +264,22 @@ impl Proxy {
             .initial_stream_window_size(H2_WINDOW)
             .max_send_buf_size(H2_ANSWER_BUFFER)
             .keep_alive_interval(Duration::from_secs(30));
+        let requests = watch::Sender::new(0);
         let service = service_fn(|request| {
             let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.site.clone());
-            async move { Ok::<_, Infallible>(proxy.answer(request, &visitor, &site).await) }
+            let busy = Some(Busy::new(&requests));
+            async move { Ok::<_, Infallible>(proxy.answer(request, &visitor, &site, busy).await) }
         });
-        server
-            .serve_connection_with_upgrades(TokioIo::new(tls), service)
-            .await
-            .map_err(|error| anyhow::anyhow!(error))
+        let connection = server.serve_connection_with_upgrades(TokioIo::new(tls), service);
+        let mut connection = pin!(connection);
+        tokio::select! {
+            served = connection.as_mut() => return served.map_err(|error| anyhow::anyhow!(error)),
+            () = idle(requests.subscribe()) => {}
+        }
+        connection.as_mut().graceful_shutdown();
+        // A visitor who answers nothing any more would otherwise stay.
+        let _ = timeout(GOODBYE, connection).await;
+        Ok(())
     }
 
     /// Serves a connection of `cloudflared`. TLS has ended at Cloudflare, and the requests of many
@@ -251,7 +315,7 @@ impl Proxy {
                             return Ok(message(StatusCode::FORBIDDEN));
                         };
                         let visitor = Visitor::of_request(address, scheme, room, out);
-                        proxy.answer(request, &visitor, &site).await
+                        proxy.answer(request, &visitor, &site, None).await
                     }
                 })
             }
@@ -272,13 +336,26 @@ impl Proxy {
         request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
+        busy: Option<Busy>,
     ) -> Response<Body> {
         // A browser may reuse an HTTP/2 connection for another name on the same certificate. That
         // name can have another agent, so 421 sends it to a connection of its own.
         if request_host(request.uri(), request.headers()).as_ref() != Some(&site.hostname) {
             return message(StatusCode::MISDIRECTED_REQUEST);
         }
-        match self.forward(request, visitor, site).await {
+        // It asks a proxy for a way to somewhere else, and the origin would not see the path.
+        if request.method() == Method::CONNECT {
+            return message(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let Some(place) = self.underway.enter(visitor.address()) else {
+            debug!(address = %visitor.address(), "refused a request: too many are under way");
+            return message(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let underway = Underway {
+            _place: place,
+            _busy: busy,
+        };
+        match self.forward(request, visitor, site, underway).await {
             Ok(Some(response)) => response,
             Ok(None) => message(StatusCode::NOT_FOUND),
             Err(error) => {
@@ -297,6 +374,7 @@ impl Proxy {
         mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
+        underway: Underway,
     ) -> anyhow::Result<Option<Response<Body>>> {
         let path = request
             .uri()
@@ -313,6 +391,9 @@ impl Proxy {
 
         let websocket = headers::wants_websocket(request.headers());
         let visitor_side = websocket.then(|| hyper::upgrade::on(&mut request));
+        if !visitor.is_request() {
+            headers::remove_cloudflares(request.headers_mut());
+        }
         headers::rewrite_request(
             request.headers_mut(),
             visitor.address(),
@@ -320,6 +401,8 @@ impl Proxy {
             &site.hostname,
             websocket,
         );
+        let length = request.body().size_hint().exact();
+        headers::set_length(request.headers_mut(), length);
         let is_h2 = request.version() == Version::HTTP_2;
         *request.version_mut() = Version::HTTP_11;
         let request = request.map(|body| {
@@ -343,6 +426,7 @@ impl Proxy {
             let visitor = visitor.clone();
             // `serve` ends with the switch, so this has to look after the cut itself.
             tokio::spawn(async move {
+                let _underway = underway;
                 let copy = async {
                     let (Ok(visitor), Ok(origin)) = tokio::join!(visitor_side, origin_side) else {
                         return;
@@ -355,14 +439,17 @@ impl Proxy {
                     reason = visitor.cut() => debug!(reason, "cut a WebSocket"),
                 }
             });
+            headers::rewrite_response(response.headers_mut(), true);
+            *response.version_mut() = Version::default();
+            return Ok(Some(response.map(BodyExt::boxed)));
         }
-        headers::rewrite_response(response.headers_mut(), switched);
+        headers::rewrite_response(response.headers_mut(), false);
         *response.version_mut() = Version::default();
         Ok(Some(response.map(|body| {
             if body.is_end_stream() {
                 body.boxed()
             } else {
-                Passing::answer(visitor.clone(), body, connection).boxed()
+                Passing::answer(visitor.clone(), body, (connection, underway)).boxed()
             }
         })))
     }
@@ -404,4 +491,92 @@ fn answer_with(status: StatusCode, text: String) -> Response<Body> {
     let text = http::HeaderValue::from_static("text/plain; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, text);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{CertificateParams, KeyPair};
+    use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
+        time::Instant,
+    };
+
+    use super::*;
+    use crate::{
+        config::{CertificateConfig, CertificateFiles},
+        transport::{self, crypto_provider},
+    };
+
+    /// How long a visitor may stay who sends `bytes` and then nothing. The time is not real.
+    async fn stays(protocol: &str, bytes: &[u8]) -> Duration {
+        let dir = tempfile::tempdir().unwrap();
+        let files = CertificateFiles {
+            cert_file: dir.path().join("a.pem"),
+            key_file: dir.path().join("a.key"),
+        };
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(["a.example".to_owned()]).unwrap();
+        std::fs::write(&files.cert_file, params.self_signed(&key).unwrap().pem()).unwrap();
+        std::fs::write(&files.key_file, key.serialize_pem()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&files.key_file, private).unwrap();
+        }
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(transport::read_certificates(&files.cert_file).unwrap());
+        let site = TlsSite::new(&SiteConfig {
+            hostname: "a.example".into(),
+            certificate: CertificateConfig::Files(files),
+            rules: vec![],
+        });
+
+        let (near, far) = duplex(1 << 20);
+        let visitor = Visitor::new([192, 0, 2, 1].into(), WaitingRoom::new(1 << 30), 1 << 20);
+        let proxy = Proxy::new(RequestLimit::default());
+        let served =
+            tokio::spawn(async move { proxy.serve(far, visitor, site.unwrap().into()).await });
+        let mut client = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![protocol.into()];
+        let name = ServerName::try_from("a.example").unwrap();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let mut tls = client.connect(name, near).await.unwrap();
+        tls.write_all(bytes).await.unwrap();
+        let start = Instant::now();
+        let mut answer = Vec::new();
+        let read = tls.read_to_end(&mut answer);
+        timeout(Duration::from_secs(3600), read).await.ok();
+        served.abort();
+        start.elapsed()
+    }
+
+    /// Everybody has a limited number of places, but nobody may keep them for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_asks_nothing_has_to_go() {
+        let request = b"GET / HTTP/1.1\r\nhost: a.example\r\n\r\n";
+        for (protocol, bytes) in [
+            ("http/1.1", &b""[..]),
+            ("http/1.1", b"GET / HT"),
+            ("http/1.1", request),
+            ("h2", b""),
+            ("h2", b"PRI * HTTP"),
+            // The start of a connection, with empty settings, and then no request.
+            (
+                "h2",
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0",
+            ),
+        ] {
+            let stayed = stays(protocol, bytes).await;
+            assert!(
+                stayed <= IDLE + GOODBYE + Duration::from_secs(1),
+                "{protocol} {bytes:?}: {stayed:?}"
+            );
+        }
+    }
 }

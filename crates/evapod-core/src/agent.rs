@@ -23,7 +23,7 @@ use crate::{
     limits::{self, WaitingRoom},
     proxy::{Proxy, TlsSite},
     state::now,
-    status::{self, AgentReport, Health, Report, SiteReport},
+    status::{self, AgentReport, Health, Report, SiteReport, plain},
     transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream},
     wire::{self, Register, Registered, VisitorHeader, close},
 };
@@ -64,7 +64,7 @@ pub async fn run(
         endpoint: endpoint.clone(),
         gateway: config.gateway,
         sites: Arc::new(sites),
-        proxy: Proxy::default(),
+        proxy: Proxy::new(config.max_requests_per_address),
         limits: config.bandwidth,
         bandwidth: Bandwidth::new(&config.bandwidth),
         // A later start has a higher number, as far as the clock is right.
@@ -201,7 +201,9 @@ impl Agent {
                     "cannot reach the gateway in time".into()
                 }
             };
-            self.report(Status::Waiting, |state| state.problem = Some(problem));
+            self.report(Status::Waiting, |state| {
+                state.problem = Some(plain(&problem))
+            });
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(LONGEST_RETRY);
         }

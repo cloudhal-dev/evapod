@@ -37,6 +37,7 @@ cat > "$RUN/agent.toml" <<END
 kind = "evapod"
 secret_key_file = "/run/lab/agent.key"
 gateway = { id = "$gateway_id", addresses = ["$NET.2:7443"] }
+max_requests_per_address = 4096
 [[connector.site]]
 hostname = "app.test"
 certificate = { from = "files", cert_file = "/run/lab/certs/app.test.pem", key_file = "/run/lab/certs/app.test.key" }
