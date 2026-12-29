@@ -293,12 +293,12 @@ impl Connection {
 
     pub async fn open(&self) -> Result<(SendStream, RecvStream), Closed> {
         let (send, recv) = self.0.open_bi().await?;
-        Ok((SendStream(send), RecvStream(recv)))
+        Ok((SendStream(send), RecvStream::new(recv)))
     }
 
     pub async fn accept(&self) -> Result<(SendStream, RecvStream), Closed> {
         let (send, recv) = self.0.accept_bi().await?;
-        Ok((SendStream(send), RecvStream(recv)))
+        Ok((SendStream(send), RecvStream::new(recv)))
     }
 
     /// `code` is one of [`wire::close`].
@@ -465,7 +465,8 @@ pub fn read_certificates(path: &Path) -> anyhow::Result<Vec<CertificateDer<'stat
 mod tests {
     use super::*;
 
-    async fn connect(agent: Builder) -> anyhow::Result<(Connection, Connection)> {
+    /// The connection as both see it. It ends with the endpoints.
+    async fn connect(agent: Builder) -> anyhow::Result<([Connection; 2], [Endpoint; 2])> {
         let settings = TransportSettings::default();
         let address = "127.0.0.1:0".parse()?;
         let gateway = SecretKey::generate();
@@ -473,14 +474,15 @@ mod tests {
         let agent = Endpoint(agent.bind().await?);
         let accept = async { gateway.accept().await.context("closed")?.accept().await };
         let dial = agent.connect(gateway.key(), gateway.bound_addresses(), None);
-        tokio::try_join!(dial, accept)
+        let (dialed, accepted) = tokio::try_join!(dial, accept)?;
+        Ok(([dialed, accepted], [agent, gateway]))
     }
 
     #[tokio::test]
     async fn agents_connect_with_a_post_quantum_key_exchange() {
         let settings = TransportSettings::default();
         let agent = builder(SecretKey::generate(), None, &settings, 1).unwrap();
-        let (agent, gateway) = connect(agent).await.unwrap();
+        let ([agent, gateway], _endpoints) = connect(agent).await.unwrap();
         assert_eq!(agent.key_exchange(), Some(POST_QUANTUM));
         assert_eq!(gateway.key_exchange(), Some(POST_QUANTUM));
     }
@@ -495,5 +497,24 @@ mod tests {
         let agent = builder(SecretKey::generate(), None, &settings, 1).unwrap();
         let agent = agent.crypto_provider(Arc::new(classical));
         assert!(connect(agent).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_has_arrived_is_read_at_once() {
+        let settings = TransportSettings::default();
+        let agent = builder(SecretKey::generate(), None, &settings, 1).unwrap();
+        let ([agent, gateway], _endpoints) = connect(agent).await.unwrap();
+        let data: Vec<_> = (0..100_000u32).map(|n| n as u8).collect();
+        let (mut send, _recv) = agent.open().await.unwrap();
+        send.write_chunk(data.clone().into()).await.unwrap();
+        send.finish().unwrap();
+        // The peer confirms the end once it has all of it.
+        send.0.stopped().await.unwrap();
+        let (_send, mut recv) = gateway.accept().await.unwrap();
+        let first = recv.read_chunk(60_000).await.unwrap().unwrap();
+        let second = recv.read_chunk(60_000).await.unwrap().unwrap();
+        assert_eq!((first.len(), second.len()), (60_000, 40_000));
+        assert!([first, second].concat() == data, "the data has changed");
+        assert!(recv.read_chunk(60_000).await.unwrap().is_none());
     }
 }

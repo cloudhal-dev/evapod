@@ -4,7 +4,7 @@
 #   visitor -> direct  127.0.0.1:7444 (the agent's proxy without the tunnel) -> the same origin
 #
 # The spike report was measured with CONNECTIONS=1; the default is now the program's own.
-# Needs macOS for the network shims. Changes nothing outside $RUN.
+# Works on macOS and Linux; the network shims need macOS. Changes nothing outside $RUN.
 
 # Other shells leave BASH_SOURCE empty, and then every path below would point somewhere else.
 [ -n "${BASH_VERSION:-}" ] || { echo "the lab scripts need bash" >&2; exit 1; }
@@ -38,8 +38,9 @@ take_machine() {
 
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 # What macOS charges the process, in KB. The resident size would shrink when the system compresses
-# memory, which it does all the time on a small machine.
+# memory, which it does all the time on a small machine. On Linux it is the resident size.
 memory_kb() {
+  if [ -r "/proc/$1/status" ]; then awk '/^VmRSS:/ { print $2 }' "/proc/$1/status"; return; fi
   footprint -f bytes -p "$1" 2>/dev/null |
     awk '/Footprint:/ { for (i = 1; i <= NF; i++) if ($i == "Footprint:") { print int($(i+1) / 1024); exit } }'
 }
