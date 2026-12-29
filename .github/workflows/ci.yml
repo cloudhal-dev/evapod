@@ -62,6 +62,9 @@ jobs:
             ~/.cargo/registry
             target
           key: test-${{ matrix.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      # A Mac has another shell, and access lists that the mode of a folder does not show.
+      - run: release/try-install.sh && sudo release/try-install.sh
+        if: runner.os == 'macOS'
       - run: cargo test --workspace --locked --no-fail-fast
 
   dependencies:
