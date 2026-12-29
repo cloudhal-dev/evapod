@@ -23,8 +23,10 @@ gh release download "$tag" -R $repo -D "$work/files"
 cd "$work/files"
 rm -f SHA256SUMS.sig
 expected=(SHA256SUMS)
-for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-apple-darwin x86_64-unknown-linux-gnu; do
-  expected+=("evapod-${tag#v}-$target.tar.gz")
+# In the order of `ls`, which is also the order in SHA256SUMS.
+for part in aarch64-apple-darwin.tar.gz aarch64-unknown-linux-gnu.tar.gz container.tar \
+  x86_64-apple-darwin.tar.gz x86_64-unknown-linux-gnu.tar.gz; do
+  expected+=("evapod-${tag#v}-$part")
 done
 [ "$(LC_ALL=C ls -A)" = "$(printf '%s\n' "${expected[@]}")" ] || die "the draft has other files than expected: $(ls -A)"
 [ "$(awk '{print $2}' SHA256SUMS)" = "$(printf '%s\n' "${expected[@]:1}")" ] || die "SHA256SUMS names other files"

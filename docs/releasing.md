@@ -47,6 +47,9 @@ gh attestation verify evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz -R cloudhal-d
 [`release.yml`](../.github/workflows/release.yml) names, with `release/build.sh x86_64-unknown-linux-gnu`. So
 nobody has to believe GitHub about them. For macOS we do not promise that.
 
+**The container image** is a file of the release too, `evapod-0.1.0-container.tar`, and it is checked in the same way. What has its digest on
+`ghcr.io` is the same image; [container.md](container.md#checking-the-image) says how to compare.
+
 ## Versions
 
 `MAJOR.MINOR.PATCH`. Before 1.0:
@@ -88,6 +91,8 @@ version becomes the text of its release, where only whole addresses work as link
    ```
 
 5. Read the draft, and publish it with the command that the script printed.
+6. That starts [`image.yml`](../.github/workflows/image.yml), which copies the container image from the release to `ghcr.io`. If it fails, run it
+   again; it builds nothing. The first time, the package is private: make it public in its settings on GitHub.
 
 ## The key
 
@@ -115,8 +120,10 @@ The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0
 
 ## Before the first release
 
+- The workflow for the container image has not run either. A pull request tries everything in it but `ghcr.io` itself: a registry of its
+  own takes the image there.
 - A second key in `release/signers`, for the day on which the first one is lost.
 - "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
 - The drafting part of the workflow has not run yet, because only a tag starts it. Look at the first draft closely.
 - The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
-  start it. [RFC 0002](rfcs/0002-installing.md) proposes ways to install that do not go through a browser.
+  start it. [RFC 0002](rfcs/0002-installing.md) has ways to install that do not go through a browser.
