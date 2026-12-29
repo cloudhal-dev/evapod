@@ -210,7 +210,7 @@ pub async fn run(
                 .collect(),
             requests: 0,
         }),
-        proxy: Proxy::default(),
+        proxy: Proxy::new(config.max_requests_per_address),
         sites,
         room: WaitingRoom::new(waiting_bytes.max(inflow::least_room(0))),
         bandwidth: Bandwidth::new(&config.bandwidth),
@@ -272,6 +272,7 @@ impl Engine {
             let mut child = start(&self.config, &self.guard, metrics, self.timing.grace)?;
             // As long as this is open, the guard knows that we are here. `wait` would close it.
             let here = child.stdin.take();
+            let group = child.id();
             *self.page.lock().expect("no panic while held") = Some(metrics);
             let started = Instant::now();
             info!("started cloudflared");
@@ -295,6 +296,10 @@ impl Engine {
                 let _ = timeout(Duration::from_secs(1), log).await;
             }
             warn!(status = %ended, "cloudflared ended");
+            if let (Some(group), None) = (group, ended.code()) {
+                // Somebody has killed the guard, and that says nothing about `cloudflared`.
+                guard::end_group(group).await;
+            }
 
             if started.elapsed() >= self.timing.stable {
                 retry = self.timing.first_retry;

@@ -18,6 +18,7 @@ use crate::{config::AllowedAgent, transport::PeerKey};
 pub struct State {
     agents: PathBuf,
     invitations: PathBuf,
+    lock: PathBuf,
 }
 
 /// A right to join once, with the key the file is named after.
@@ -47,27 +48,54 @@ impl State {
         let state = Self {
             agents: dir.join("agents"),
             invitations: dir.join("invitations"),
+            lock: dir.join("lock"),
         };
-        for dir in [&state.agents, &state.invitations] {
+        for folder in [&state.agents, &state.invitations] {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             builder
-                .create(dir)
-                .with_context(|| format!("cannot create {}", dir.display()))?;
+                .create(folder)
+                .with_context(|| format!("cannot create {}", folder.display()))?;
+        }
+        for folder in [dir, &state.agents, &state.invitations] {
+            require_only_ours(folder)?;
         }
         Ok(state)
     }
 
+    /// Between two processes, or two parts of one: an agent that joins while it is revoked must not slip
+    /// through. It holds as long as the file is open.
+    fn lock(&self) -> anyhow::Result<fs::File> {
+        let context = || format!("cannot lock {}", self.lock.display());
+        let file = fs::File::create(&self.lock).with_context(context)?;
+        file.lock().with_context(context)?;
+        Ok(file)
+    }
+
+    /// An error means that nobody knows who has rights now, for example because this process has too many
+    /// open files. That must not look as if somebody had lost them.
     pub fn load(&self) -> anyhow::Result<Loaded> {
         let mut loaded = Loaded::default();
         for (key, file) in files(&self.agents)? {
-            match read::<Joined>(&file) {
-                Ok(Joined { hostnames }) => loaded.agents.push(AllowedAgent { key, hostnames }),
+            let text = match fs::read_to_string(&file) {
+                Ok(text) => text,
                 // Revoked since the folder was listed.
-                Err(_) if !file.exists() => {}
-                Err(error) => loaded.problems.push(format!("{error:#}")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                // Not text: damaged like a file that says something else.
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => String::from("?"),
+                Err(error) => {
+                    let context = format!("cannot read {}", file.display());
+                    return Err(anyhow::Error::from(error).context(context));
+                }
+            };
+            match toml::from_str(&text) {
+                Ok(Joined { hostnames }) => loaded.agents.push(AllowedAgent { key, hostnames }),
+                Err(error) => {
+                    let problem = format!("{} is not valid: {error}", file.display());
+                    loaded.problems.push(problem);
+                }
             }
         }
         Ok(loaded)
@@ -97,6 +125,7 @@ impl State {
 
     /// Uses up an invitation and gives its host names to `key`.
     pub fn join(&self, invited: &PeerKey, key: PeerKey) -> anyhow::Result<()> {
+        let _alone = self.lock()?;
         let invitation = self.invitation(invited).context("no such invitation")?;
         // Only one can remove it. If the gateway stops right after this, the invitation is lost, and
         // nobody has got a right twice.
@@ -109,6 +138,7 @@ impl State {
     /// Takes away the rights of the agent with this key or host name, and invitations for that name.
     /// Returns the keys that lost something.
     pub fn revoke(&self, name_or_key: &str) -> anyhow::Result<Vec<PeerKey>> {
+        let _alone = self.lock()?;
         let mut revoked = Vec::new();
         let is_meant = |key: &PeerKey, hostnames: &[String]| {
             key.to_string() == name_or_key || hostnames.iter().any(|name| name == name_or_key)
@@ -127,6 +157,25 @@ impl State {
         }
         Ok(revoked)
     }
+}
+
+/// Refuses a folder that was there before and in which others can write: they could give themselves any
+/// name.
+fn require_only_ours(folder: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let metadata = fs::metadata(folder);
+        let metadata = metadata.with_context(|| format!("cannot read {}", folder.display()))?;
+        let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
+        ensure!(
+            mode & 0o022 == 0,
+            "others can write in {}, and could give themselves any host name; run: chmod go-w {0}",
+            folder.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+    Ok(())
 }
 
 pub fn now() -> u64 {
@@ -233,6 +282,50 @@ mod tests {
         assert_eq!(state.revoke("app.example.com").unwrap(), [agent, second]);
         assert_eq!(state.load().unwrap(), Loaded::default());
         assert!(state.invitation(&second).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_others_can_change_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        State::open(dir.path()).unwrap();
+        for folder in [dir.path().into(), dir.path().join("agents")] {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(State::open(dir.path()).is_err());
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            State::open(dir.path()).unwrap();
+        }
+    }
+
+    /// The one who revokes has seen everybody, or the one who joins finds no invitation.
+    #[test]
+    fn nobody_joins_past_somebody_who_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        for _ in 0..200 {
+            let (invited, agent) = (key(), key());
+            state.invite(invited, &invitation(now() + 60)).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = state.join(&invited, agent);
+                });
+                scope.spawn(|| state.revoke("app.example.com").unwrap());
+            });
+            assert_eq!(state.load().unwrap(), Loaded::default());
+            assert!(state.invitation(&invited).is_none());
+        }
+    }
+
+    /// An agent whose key is told to be unknown stops for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_now_takes_no_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        // The system refuses to read a folder, whoever asks. Too many open files would look the same.
+        fs::create_dir(file(&state.agents, &key())).unwrap();
+        assert!(state.load().is_err());
     }
 
     #[test]

@@ -109,6 +109,7 @@ kind = "evapod"
 secret_key_file = "$RUN/agent.key"
 gateway = { id = "$GATEWAY_ID", addresses = [$addresses]$relay }
 connections = ${CONNECTIONS:-4}
+max_requests_per_address = 4096
 ${AGENT_LIMITS:-}
 
 [[connector.site]]

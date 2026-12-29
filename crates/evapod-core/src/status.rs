@@ -132,6 +132,12 @@ pub fn socket(configured: Option<&Path>, secret_file: &Path) -> PathBuf {
     configured.map_or_else(|| secret_file.with_extension("sock"), Into::into)
 }
 
+/// Text without characters that a terminal obeys. Some of what we show comes from the other side of a
+/// connection, which could otherwise change what is seen on the screen.
+pub fn plain(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// How long one question may take, so that somebody who does not read cannot block the others.
 const ANSWER: Duration = Duration::from_secs(2);
 

@@ -11,7 +11,7 @@ mod stream;
 
 use std::{
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     str::FromStr,
     sync::Arc,
@@ -43,6 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{Congestion, TransportSettings},
+    limits::Source,
+    status::plain,
     wire,
 };
 
@@ -268,11 +270,13 @@ impl Incoming {
         self.0.refuse();
     }
 
-    /// `None` when it comes over the relay.
-    pub fn address(&self) -> Option<IpAddr> {
+    /// Who takes the place while it is let in.
+    pub fn source(&self) -> Source {
         match self.0.remote_addr() {
-            IncomingAddr::Ip(address) => Some(address.ip()),
-            _ => None,
+            IncomingAddr::Ip(address) => address.ip().into(),
+            IncomingAddr::Relay { endpoint_id, .. } => Source::Agent(PeerKey(endpoint_id)),
+            // There are no others here, and together they would count as one.
+            _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED).into(),
         }
     }
 }
@@ -373,12 +377,13 @@ pub enum Closed {
 
 impl From<ConnectionError> for Closed {
     fn from(error: ConnectionError) -> Self {
+        // Both can have words of the other side in them, whoever that is.
         match error {
             ConnectionError::ApplicationClosed(closed) => Self::ByPeer {
                 code: closed.error_code.into_inner(),
-                reason: String::from_utf8_lossy(&closed.reason).into_owned(),
+                reason: plain(&String::from_utf8_lossy(&closed.reason)),
             },
-            other => Self::Lost(other.to_string()),
+            other => Self::Lost(plain(&other.to_string())),
         }
     }
 }

@@ -215,6 +215,7 @@ impl Lab {
             },
             connections: Connections::default(),
             waiting_bytes: None,
+            max_requests_per_address: Default::default(),
             bandwidth: BandwidthConfig::default(),
             transport: TransportSettings::default(),
             sites: vec![SiteConfig {
@@ -648,7 +649,7 @@ async fn a_revoked_key_loses_the_relay_too() {
     assert!(connect().await.is_some());
 
     gateway.allow(&[]).unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     // While it was connected it may have learnt the gateway's own address. There it is let in just far
     // enough to be told that its key is unknown, and that says nothing about the relay.
     if let Some(connection) = connect().await {
@@ -1224,5 +1225,152 @@ async fn a_newer_run_takes_the_places_of_an_older_one_and_keeps_them() {
     newer.stop().await;
     older.until(Status::Connected).await;
     older.stop().await;
+    gateway.shutdown().await;
+}
+
+/// An agent whose network blocks UDP has only the relay, and everybody there comes from no address.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_agent_cannot_keep_the_others_from_the_relay() {
+    let lab = Lab::new().await;
+    let (gateway, config) = relay_only(&lab).await;
+    keys::create(&lab.path("hostile.key")).unwrap();
+    let key = keys::load(&lab.path("hostile.key")).unwrap();
+    let mut agents = lab.gateway_config().agents;
+    agents.push(AllowedAgent {
+        key: key.public(),
+        hostnames: vec!["hostile.example.com".into()],
+    });
+    gateway.allow(&agents).unwrap();
+
+    let url = config.gateway.relay_url.clone().unwrap();
+    let ca = config.gateway.relay_ca_file.clone().unwrap();
+    let relay = transport::Relay {
+        url: &url,
+        ca_file: Some(&ca),
+    };
+    let settings = TransportSettings::default();
+    let endpoint = Endpoint::dialing(key, Some(relay), &settings)
+        .await
+        .unwrap();
+    // It never says what it wants to serve. Each of these takes a place for ten seconds.
+    let connections = (0..64).map(|_| {
+        let (endpoint, url, gateway) = (endpoint.clone(), url.clone(), lab.gateway_id);
+        tokio::spawn(async move { endpoint.connect(gateway, [], Some(&url)).await })
+    });
+    let connections: Vec<_> = connections.collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let mut agent = lab.run_agent(config);
+    let connected = agent.status.wait_for(|status| *status == Status::Connected);
+    let connected = timeout(Duration::from_secs(4), connected).await.is_ok();
+    assert!(connected, "there was no place left for the other agent");
+    drop(connections);
+    agent.stop().await;
+    endpoint.close().await;
+    gateway.shutdown().await;
+}
+
+/// Each request under way has a connection to the origin, and those are files for the agent. Without a
+/// limit, one visitor could use up all that it may open.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_cannot_have_requests_under_way_without_end() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+
+    let tls = lab.handshake_for(address, SITE, "h2").await.unwrap();
+    // On a runtime of its own, so that it can vanish without a word.
+    let visitor = tokio::runtime::Runtime::new().unwrap();
+    visitor.spawn(async {
+        let handshake =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls));
+        let (sender, connection) = handshake.await.unwrap();
+        for _ in 0..256 {
+            let mut sender = sender.clone();
+            tokio::spawn(async move {
+                // Again if somebody else had the place just then. One that has it gets no answer.
+                loop {
+                    let request = Request::get(format!("https://{SITE}/public/stuck"));
+                    let request = request.body(Full::<Bytes>::default()).unwrap();
+                    sender.send_request(request).await.unwrap();
+                }
+            });
+        }
+        connection.await
+    });
+    let refused = async {
+        let no_place = StatusCode::SERVICE_UNAVAILABLE;
+        while lab.visit(address, SITE, get("/public")).await.unwrap().0 != no_place {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let refused = timeout(PATIENCE, refused).await;
+    refused.expect("there is no end to the places");
+
+    visitor.shutdown_background();
+    let again = async {
+        while lab.visit(address, SITE, get("/public")).await.unwrap().0 != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(PATIENCE, again).await.expect("the places are free");
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// Sends these bytes and returns everything that comes back within a second.
+async fn raw(lab: &Lab, gateway: SocketAddr, request: &str) -> String {
+    let mut tls = lab.handshake(gateway, SITE).await.unwrap();
+    // It may be refused before all of it has been sent.
+    let _ = tls.write_all(request.as_bytes()).await;
+    let mut answer = Vec::new();
+    let _ = timeout(Duration::from_secs(1), tls.read_to_end(&mut answer)).await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strange_requests_do_not_confuse_the_origin() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+    let host = format!("host: {SITE}\r\n");
+
+    // The rules look at the path, and an origin does not see it in this one.
+    let request = format!("CONNECT /public HTTP/1.1\r\n{host}\r\n");
+    let answer = raw(&lab, address, &request).await;
+    assert!(answer.starts_with("HTTP/1.1 405"), "{answer}");
+
+    let request = format!(
+        "GET /public HTTP/1.1\r\n{host}x: {}\r\n\r\n",
+        "x".repeat(200_000)
+    );
+    let answer = raw(&lab, address, &request).await;
+    assert!(!answer.contains("path: /public"), "it reached the origin");
+
+    // Where a body ends is told once, and it is true.
+    for (headers, body, wanted) in [
+        (
+            "content-length: 5\r\ntransfer-encoding: chunked\r\n",
+            "3\r\nabc\r\n0\r\n\r\n",
+            "transfer-encoding: chunked\n",
+        ),
+        (
+            "content-length: 3\r\nconnection: content-length\r\n",
+            "abc",
+            "content-length: 3\n",
+        ),
+        ("content-length: 0\r\n", "", "content-length: 0\n"),
+    ] {
+        let request = format!("POST /public HTTP/1.1\r\n{host}{headers}\r\n{body}");
+        let answer = raw(&lab, address, &request).await;
+        let (_, seen) = answer.split_once("path: /public\n").expect("an answer");
+        let told = seen.matches("content-length").count() + seen.matches("transfer-enc").count();
+        assert!(told == 1 && seen.contains(wanted), "{headers}: {seen}");
+    }
+    agent.stop().await;
     gateway.shutdown().await;
 }

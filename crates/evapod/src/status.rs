@@ -9,7 +9,7 @@ use evapod_core::{
     config::{self, Config, ConnectorConfig, EvapodConfig},
     connector::{AWAY, MOVING, Status},
     state::now,
-    status::{self, AgentReport, CloudflareReport, GatewayReport, Health, Link, Report},
+    status::{self, AgentReport, CloudflareReport, GatewayReport, Health, Link, Report, plain},
 };
 use tokio::{net::lookup_host, time::timeout};
 
@@ -53,7 +53,8 @@ fn in_words(report: &Report, now: u64) -> String {
         Report::Agent(report) => agent(&mut text, report, now),
         Report::Cloudflare(report) => cloudflare(&mut text, report, now),
     };
-    text
+    // Reasons for a problem can be in the words of somebody else.
+    text.lines().map(|line| plain(line) + "\n").collect()
 }
 
 fn gateway(text: &mut String, report: &GatewayReport, now: u64) -> std::fmt::Result {

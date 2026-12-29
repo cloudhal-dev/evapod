@@ -5,6 +5,7 @@ mod status;
 
 use std::{
     ffi::OsString,
+    io::IsTerminal,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -18,12 +19,14 @@ use evapod_core::{
     connector::{Connector, Status},
     gateway::Gateway,
     join, keys,
+    limits::raise_open_files,
+    proxy::MAX_REQUESTS,
     state::State,
     transport::PeerKey,
 };
 use tokio::{signal, sync::watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// A tunnel with your own gateway (early development, not for use).
@@ -48,7 +51,8 @@ enum Command {
     Gateway(GatewayArguments),
     /// On your machine: set up an agent in a new folder
     Join {
-        /// What `evapod gateway invite` printed
+        /// What `evapod gateway invite` printed, or - to be asked for it. Other users of this machine can see
+        /// a command and its arguments
         code: String,
         /// Your web server, for example http://127.0.0.1:3000
         origin: String,
@@ -64,7 +68,7 @@ enum Command {
     Share {
         /// A port on this machine, or a web server such as http://127.0.0.1:3000
         what: String,
-        /// Needed the first time only: what `evapod gateway invite --share` printed
+        /// Needed the first time only: what `evapod gateway invite --share` printed, or - to be asked for it
         #[arg(long)]
         code: Option<String>,
         /// Where the address and its certificate are kept [default: .evapod/share in your home]
@@ -152,11 +156,12 @@ fn main() -> anyhow::Result<()> {
             code,
             origin,
             folder,
-        } => runtime()?.block_on(join(&code, &origin, &folder))?,
+        } => runtime()?.block_on(join(&typed(code)?, &origin, &folder))?,
         Command::Run { config } => {
             runtime()?.block_on(run(config::load(&config)?, std::future::pending()))?;
         }
         Command::Share { what, code, folder } => {
+            let code = code.map(typed).transpose()?;
             runtime()?.block_on(share::share(&what, code.as_deref(), folder))?;
         }
         Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
@@ -207,7 +212,7 @@ fn change_gateway(command: GatewayCommand) -> anyhow::Result<()> {
         GatewayCommand::Revoke {
             config,
             name_or_key,
-        } => revoke(&config::load(&config)?, &name_or_key)?,
+        } => revoke(&config::load(&config)?, &name_or_key.to_ascii_lowercase())?,
     }
     Ok(())
 }
@@ -257,6 +262,20 @@ fn revoke(config: &GatewayConfig, name_or_key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The code itself, or for `-` what somebody types or pipes in.
+fn typed(code: String) -> anyhow::Result<String> {
+    if code != "-" {
+        return Ok(code);
+    }
+    let input = std::io::stdin();
+    if input.is_terminal() {
+        eprint!("The code: ");
+    }
+    let mut code = String::new();
+    input.read_line(&mut code).context("cannot read the code")?;
+    Ok(code.trim().into())
+}
+
 async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
     let hostnames = join::set_up(code, origin, folder, None).await?;
     let file = folder.join("agent.toml");
@@ -277,6 +296,7 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 
 async fn gateway(file: &Path) -> anyhow::Result<()> {
     let config: GatewayConfig = config::load(file)?;
+    ask_for_files(config.limits.max_visitors);
     let gateway = Gateway::start(config).await?;
     tokio::select! {
         result = stop_signal() => result?,
@@ -307,8 +327,22 @@ async fn reload_on_signal(file: &Path, gateway: &Gateway) -> anyhow::Result<()> 
     std::future::pending().await
 }
 
+/// `needed` is how many connections there can be at once.
+fn ask_for_files(needed: usize) {
+    if let Some(files) = raise_open_files(needed) {
+        warn!(
+            files,
+            needed,
+            "the system lets this program open too few files for all its connections, so visitors can be \
+             refused earlier; raise the limit (ulimit -n, or LimitNOFILE in systemd)"
+        );
+    }
+}
+
 /// Runs the connector until a signal comes. `meanwhile` goes on next to it.
 async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow::Result<()> {
+    // With `cloudflared`, each request also has a connection from there.
+    ask_for_files(2 * MAX_REQUESTS);
     let (status, mut changes) = watch::channel(Status::Connecting);
     let stop = CancellationToken::new();
     let connector = Connector::from(config.connector).run(status, stop.clone());

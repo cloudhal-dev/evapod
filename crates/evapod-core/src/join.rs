@@ -9,6 +9,7 @@ use std::{fmt, fs, path::Path, str::FromStr, time::Duration};
 
 use anyhow::{Context, bail, ensure};
 use data_encoding::BASE64URL_NOPAD;
+use rustls::pki_types::DnsName;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -69,10 +70,14 @@ impl FromStr for Code {
             let bytes = BASE64URL_NOPAD.decode(bytes.as_bytes()).ok()?;
             let (key, bytes) = bytes.split_first_chunk()?;
             let (gateway, details) = bytes.split_first_chunk()?;
+            let details: Details = serde_json::from_slice(details).ok()?;
+            // The names go into a file and onto the screen, and the code is from somebody else.
+            let is_name = |name: &String| DnsName::try_from(name.as_str()).is_ok();
+            details.hostnames.iter().all(is_name).then_some(())?;
             Some(Self {
                 key: SecretKey::from_bytes(key),
                 gateway: PeerKey::from_bytes(gateway)?,
-                details: serde_json::from_slice(details).ok()?,
+                details,
             })
         };
         // Without repeating it: it is a secret.
@@ -98,9 +103,9 @@ pub fn invite_to_share(config: &GatewayConfig) -> anyhow::Result<Code> {
     let random = &key.public().to_string()[..15];
     let hostname = format!("{random}.{domain}");
     ensure!(
-        [domain, &hostname].iter().all(|name| {
-            !name.ends_with('.') && rustls::pki_types::DnsName::try_from(name.as_str()).is_ok()
-        }),
+        [domain, &hostname]
+            .iter()
+            .all(|name| { !name.ends_with('.') && DnsName::try_from(name.as_str()).is_ok() }),
         "the share_domain {domain:?} is not a host name"
     );
     invite_with(config, key, vec![hostname])
@@ -311,6 +316,13 @@ mod tests {
             };
             assert!(damaged.len() < 9 || !format!("{error:#}").contains(&damaged[8..]));
         }
+    }
+
+    #[test]
+    fn a_code_cannot_write_on_the_screen() {
+        let mut code = code();
+        code.details.hostnames = vec!["a.example\u{1b}[2J".into()];
+        assert!(code.to_string().parse::<Code>().is_err());
     }
 
     #[test]

@@ -1,6 +1,11 @@
 //! The two configuration files. Unknown fields are errors, so a typo never passes silently.
 
-use std::{net::SocketAddr, num::NonZeroU32, path::Path, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    path::Path,
+    path::PathBuf,
+};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -140,7 +145,7 @@ pub struct LimitsConfig {
     /// How long a visitor may take to send its ClientHello.
     pub hello_timeout_ms: u64,
     pub max_visitors: usize,
-    /// Per IPv4 address or IPv6 /64.
+    /// Per IPv4 address or IPv6 /64. An IPv6 /48 may have four times as many, and come four times as often.
     pub max_visitors_per_address: usize,
     /// New visitor connections per second and address, after a first burst.
     pub new_visitors_per_second: NonZeroU32,
@@ -200,11 +205,25 @@ pub struct EvapodConfig {
     /// quarter of the machine's memory, and at least 128 MB.
     pub waiting_bytes: Option<u64>,
     #[serde(default)]
+    pub max_requests_per_address: RequestLimit,
+    #[serde(default)]
     pub bandwidth: BandwidthConfig,
     #[serde(default)]
     pub transport: TransportSettings,
     #[serde(rename = "site")]
     pub sites: Vec<SiteConfig>,
+}
+
+/// How many requests of one visitor address may be under way at once, WebSockets included. Each has a
+/// connection to the origin. IPv6 counts as in [`LimitsConfig::max_visitors_per_address`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct RequestLimit(pub NonZeroUsize);
+
+impl Default for RequestLimit {
+    fn default() -> Self {
+        Self(NonZeroUsize::new(256).expect("not zero"))
+    }
 }
 
 /// How much of the agent's internet connection all visitors together may use, in megabits per second.
@@ -333,6 +352,9 @@ pub struct CloudflareConfig {
     pub listen: SocketAddr,
     /// As for the `evapod` connector.
     pub waiting_bytes: Option<u64>,
+    /// As for the `evapod` connector.
+    #[serde(default)]
+    pub max_requests_per_address: RequestLimit,
     #[serde(default)]
     pub bandwidth: BandwidthConfig,
     /// evapod asks for each site over the internet and looks whether the question arrives at itself.

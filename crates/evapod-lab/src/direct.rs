@@ -28,7 +28,7 @@ pub async fn run(
             origin: origin.into(),
         }],
     })?);
-    let proxy = Proxy::default();
+    let proxy = Proxy::new(Default::default());
     let room = WaitingRoom::new(limits::default_waiting_bytes());
     let listener = TcpListener::bind(addr).await?;
     loop {

@@ -66,6 +66,7 @@ fn config(dir: &Path, script: &str) -> CloudflareConfig {
         status_socket: None,
         listen: "127.0.0.1:0".parse().unwrap(),
         waiting_bytes: None,
+        max_requests_per_address: Default::default(),
         bandwidth: BandwidthConfig::default(),
         // Nothing listens there, so that no test asks the internet.
         check_address: Some("127.0.0.1:1".parse().unwrap()),
@@ -304,6 +305,28 @@ async fn a_child_that_ignores_the_request_is_killed() {
     let (took, _) = run.stop().await;
     assert!(took >= Duration::from_millis(1400), "{took:?}");
     assert!(!is_alive(&pid));
+}
+
+/// Whoever is short of memory may kill only the guard. Without it, `cloudflared` would run on beside the next.
+#[tokio::test]
+async fn no_child_outlives_a_killed_guard() {
+    let run = start(WAIT);
+    run.until_file("pids").await;
+    let pids = || std::fs::read_to_string(run.dir.path().join("pids")).unwrap();
+    let first = pids();
+    let first = first.lines().next().unwrap();
+    let parent = std::process::Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", first])
+        .output()
+        .unwrap();
+    let parent = String::from_utf8(parent.stdout).unwrap();
+    let killed = std::process::Command::new("/bin/kill")
+        .args(["-KILL", parent.trim()])
+        .status();
+    assert!(killed.unwrap().success());
+    until(async || pids().lines().count() > 1).await;
+    assert!(!is_alive(first));
+    run.stop().await;
 }
 
 /// The whole program, killed in a way that it cannot notice.

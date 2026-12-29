@@ -46,7 +46,9 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
-use crate::{certs, config::AcmeConfig, keys, state::now, transport::crypto_provider};
+use crate::{
+    certs, config::AcmeConfig, keys, state::now, status::plain, transport::crypto_provider,
+};
 
 /// The protocol name of an authority's check.
 pub const CHECK_ALPN: &[u8] = b"acme-tls/1";
@@ -128,7 +130,7 @@ impl Shown {
     }
 
     fn problem(&self, problem: impl Into<Option<String>>) {
-        let problem = problem.into();
+        let problem = problem.into().map(|problem| plain(&problem));
         self.change(|state| state.problem = problem);
     }
 
