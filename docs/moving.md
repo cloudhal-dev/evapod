@@ -38,14 +38,17 @@ start the new one and look at it before you touch the DNS.
    certificate = { from = "acme", cache_dir = "acme" }
    ```
 
-3. Start it with `evapod run`. The certificate is ordered as soon as the name leads to the gateway.
+3. Start it with `evapod run`. It may stand by like this for as long as you want. It looks every minute where the
+   name leads, and orders the certificate when it leads to the gateway. Until then `evapod status` says that somebody
+   else answers for the name. Once a day it asks for a certificate anyway, for networks that cannot reach themselves,
+   and the authority refuses.
 4. Change the DNS record: instead of the `CNAME` to `….cfargotunnel.com`, an `A` record (and `AAAA`, if it has
    one) with the address of your gateway. If your DNS stays at Cloudflare, switch the proxy off for it ("DNS
    only"), otherwise visitors still go through Cloudflare.
 5. `evapod status` shows where the name points now. When it is right and the certificate is there, stop the old
    connector.
 
-Between steps 4 and 5 visitors see an error for a moment, because an authority gives a certificate only for a
+Between steps 4 and 5 visitors see an error for a minute or two, because an authority gives a certificate only for a
 name that already leads to you. If you own a certificate for the name already, use it
 (`certificate = { from = "files", cert_file = "...", key_file = "..." }`) and there is no gap.
 
