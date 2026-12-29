@@ -85,6 +85,8 @@ The public half goes into `release/signers` with a pull request, as one line, wi
 evapod namespaces="evapod-release" ssh-ed25519 AAAA...
 ```
 
+The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0lJ3et00n5L13NmsYNU`.
+
 - **Make two,** and keep the second one somewhere else, such as on a USB stick in a drawer. An evapod trusts only the
   keys that were on the list when it was built. If the only key is lost, no installed evapod can check a new
   release any more.
@@ -95,7 +97,7 @@ evapod namespaces="evapod-release" ssh-ed25519 AAAA...
 
 ## Before the first release
 
-- A key in `release/signers`; without one the workflow makes no draft.
+- A second key in `release/signers`, for the day on which the first one is lost.
 - "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
 - The drafting part of the workflow has not run yet, because only a tag starts it. Look at the first draft closely.
 - The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
