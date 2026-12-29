@@ -28,15 +28,16 @@ folder=$(brew --repository)/Library/Taps/evapod-trial/homebrew-tap/Formula
 mkdir -p "$folder"
 release/formula.sh "$work/release" "$work/signers" "file://$work/release" > "$folder/evapod.rb"
 brew style $tap
-brew trust --formula $tap/evapod 2>/dev/null || true
-brew install --formula $tap/evapod
+# As people type it. The full name is also what makes Homebrew trust this one formula.
+brew install $tap/evapod
 [ -z "$(xattr "$(brew --prefix)/bin/evapod" | grep quarantine)" ] || die "macOS would ask before it starts"
 evapod --version
 brew test $tap/evapod
 echo "ok      Homebrew installs it, and it starts"
 
-brew uninstall --formula $tap/evapod >/dev/null
 rm -rf "$(brew --cache $tap/evapod)"
-echo x >> "$work/release/$(ls "$work/release" | grep "$(uname -m | sed s/arm64/aarch64/)")"
-if brew install --formula $tap/evapod >/dev/null 2>&1; then die "it installs an archive that was changed"; fi
+brew uninstall $tap/evapod >/dev/null
+for archive in "$work"/release/*.tar.gz; do echo x >> "$archive"; done
+if brew install $tap/evapod >"$work/refused" 2>&1; then die "it installs an archive that was changed"; fi
+grep -iE "sha-?256|checksum" "$work/refused" || { cat "$work/refused"; die "it refused for another reason"; }
 echo "ok      it refuses an archive that was changed"
