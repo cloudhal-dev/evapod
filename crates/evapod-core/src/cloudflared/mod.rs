@@ -6,6 +6,7 @@
 
 pub mod guard;
 pub mod reach;
+mod told;
 mod version;
 
 use std::{
@@ -19,9 +20,8 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
     sync::watch,
@@ -31,7 +31,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use self::reach::{Check, Reach};
+use self::{
+    reach::{Check, Reach},
+    told::Leads,
+};
 use crate::{
     bandwidth::Bandwidth,
     config::CloudflareConfig,
@@ -57,7 +60,11 @@ pub struct Timing {
     pub grace: Duration,
     /// Between two looks at whether it is connected.
     pub look: Duration,
-    /// Until the next check of the sites, when all of them are reached and when not.
+    /// Between two looks at the tunnel's list of names.
+    pub look_at_names: Duration,
+    /// How long after a name was added to the tunnel nobody asks for it.
+    pub settle: Duration,
+    /// Until the next question for a site, when visitors arrive and when not.
     pub check_again: Duration,
     pub check_soon: Duration,
 }
@@ -71,6 +78,8 @@ impl Default for Timing {
             // cloudflared itself waits up to 30 seconds for requests under way.
             grace: Duration::from_secs(35),
             look: Duration::from_secs(1),
+            look_at_names: Duration::from_secs(5),
+            settle: Duration::from_secs(30),
             check_again: Duration::from_secs(10 * 60),
             check_soon: Duration::from_secs(60),
         }
@@ -140,6 +149,10 @@ struct Engine {
     room: Arc<WaitingRoom>,
     bandwidth: Bandwidth,
     check: Check,
+    /// Where `cloudflared` brings the visitors.
+    entrance: SocketAddr,
+    /// The status page of the child that runs now.
+    page: Mutex<Option<SocketAddr>>,
 }
 
 /// Runs the child until `stop` and starts it again when it ends. `guard` is a program that knows
@@ -167,7 +180,8 @@ pub async fn run(
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {} for cloudflared", config.listen))?;
-    let service = format!("http://{}", listener.local_addr()?);
+    let entrance = listener.local_addr()?;
+    let service = format!("http://{entrance}");
     let mut names: Vec<_> = sites.keys().cloned().collect();
     names.sort();
     info!(
@@ -201,6 +215,8 @@ pub async fn run(
         room: WaitingRoom::new(waiting_bytes.max(inflow::least_room(0))),
         bandwidth: Bandwidth::new(&config.bandwidth),
         check: Check::new(&config)?,
+        entrance,
+        page: Mutex::default(),
         config,
         guard,
         timing,
@@ -256,6 +272,7 @@ impl Engine {
             let mut child = start(&self.config, &self.guard, metrics, self.timing.grace)?;
             // As long as this is open, the guard knows that we are here. `wait` would close it.
             let here = child.stdin.take();
+            *self.page.lock().expect("no panic while held") = Some(metrics);
             let started = Instant::now();
             info!("started cloudflared");
             self.set(Status::Connecting, |report| report.starts += 1);
@@ -312,7 +329,7 @@ impl Engine {
     async fn look(&self, metrics: SocketAddr, last_error: &Mutex<Option<String>>) {
         let mut before = 0;
         loop {
-            let connections = ready(metrics).await.unwrap_or(0);
+            let connections = told::connections(metrics).await.unwrap_or(0);
             if connections > 0 {
                 *last_error.lock().expect("no panic while held") = None;
             }
@@ -375,65 +392,95 @@ impl Engine {
     }
 
     /// Looks whether visitors arrive, as long as `cloudflared` is connected.
+    ///
+    /// It asks for no name that the tunnel does not have yet. The DNS would say that there is no such
+    /// name, the resolver at home would remember that, for half an hour at Cloudflare, and the person
+    /// could not open the site that they have just set up.
     async fn check_sites(&self) {
         let mut status = self.status.subscribe();
+        let mut next: Vec<Next> = Vec::new();
         loop {
-            if status
-                .wait_for(|status| *status == Status::Connected)
-                .await
-                .is_err()
-            {
-                // The sender is ours, so this does not happen.
-                return std::future::pending().await;
-            }
-            let mut all_good = true;
-            for (number, site) in self.tell().sites.into_iter().enumerate() {
-                let reach = self.check.ask(&site.hostname).await;
-                all_good &= reach == Reach::Here;
-                if reach != site.reach {
-                    match &reach {
-                        Reach::No(why) => {
-                            warn!(site = site.hostname, why, "visitors do not arrive here");
-                        }
-                        _ => info!(site = site.hostname, "visitors arrive here"),
+            // The sender is ours, so this does not fail.
+            let _ = status.wait_for(|status| *status == Status::Connected).await;
+            // Its list comes from Cloudflare a moment after the first connection.
+            sleep(self.timing.look_at_names).await;
+            let page = *self.page.lock().expect("no panic while held");
+            let entries = match page {
+                Some(page) => told::entries(page).await,
+                None => None,
+            };
+            let sites = self.tell().sites;
+            next.resize(sites.len(), Next::Ask(Instant::now()));
+            for (number, site) in sites.into_iter().enumerate() {
+                let entries = entries.as_ref();
+                let leads = entries.map(|entries| entries.leads(&site.hostname, self.entrance));
+                let reach = match (leads, next[number]) {
+                    (Some(Leads::Nowhere), _) => {
+                        next[number] = Next::Entry;
+                        Reach::No("the tunnel at Cloudflare has no entry for this name".into())
                     }
-                }
-                let mut report = self.report.lock().expect("no panic while held");
-                report.sites[number].reach = reach;
+                    (None, Next::Entry) => continue,
+                    (Some(_), Next::Entry) => {
+                        next[number] = Next::Ask(Instant::now() + self.timing.settle);
+                        Reach::Unknown
+                    }
+                    (_, Next::Ask(when)) if when > Instant::now() => continue,
+                    (leads, Next::Ask(_)) => {
+                        let mut reach = self.check.ask(&site.hostname).await;
+                        if let (Reach::No(why), Some(Leads::Elsewhere(service))) =
+                            (&mut reach, leads)
+                        {
+                            *why = format!(
+                                "the tunnel leads this name to {service}, not to http://{}",
+                                self.entrance
+                            );
+                        }
+                        next[number] = Next::Ask(
+                            Instant::now()
+                                + match reach {
+                                    Reach::Here => self.timing.check_again,
+                                    _ => self.timing.check_soon,
+                                },
+                        );
+                        reach
+                    }
+                };
+                self.reached(number, reach);
             }
-            sleep(match all_good {
-                true => self.timing.check_again,
-                false => self.timing.check_soon,
-            })
-            .await;
         }
     }
+
+    fn reached(&self, number: usize, reach: Reach) {
+        let mut report = self.report.lock().expect("no panic while held");
+        let CloudflareSite {
+            hostname,
+            reach: before,
+        } = &mut report.sites[number];
+        if *before == reach {
+            return;
+        }
+        match &reach {
+            Reach::No(why) => warn!(site = hostname, why, "visitors do not arrive here"),
+            Reach::Here => info!(site = hostname, "visitors arrive here"),
+            Reach::Unknown => info!(site = hostname, "the tunnel has an entry for this name now"),
+        }
+        *before = reach;
+    }
+}
+
+/// What happens next for a site.
+#[derive(Debug, Clone, Copy)]
+enum Next {
+    /// The tunnel gets an entry for it.
+    Entry,
+    /// It is time to ask for it.
+    Ask(Instant),
 }
 
 /// A port for the child's own status page. Should somebody take it first, the child ends and gets another.
 fn free_port() -> anyhow::Result<SocketAddr> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?)
-}
-
-/// How many connections to Cloudflare the child has. `None` when it does not answer.
-async fn ready(metrics: SocketAddr) -> Option<u32> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Ready {
-        ready_connections: u32,
-    }
-    let ask = async {
-        let mut stream = TcpStream::connect(metrics).await.ok()?;
-        let request = format!("GET /ready HTTP/1.0\r\nHost: {metrics}\r\n\r\n");
-        stream.write_all(request.as_bytes()).await.ok()?;
-        let mut answer = String::new();
-        stream.take(4096).read_to_string(&mut answer).await.ok()?;
-        let (_, body) = answer.split_once("\r\n\r\n")?;
-        let ready: Ready = serde_json::from_str(body).ok()?;
-        Some(ready.ready_connections)
-    };
-    timeout(Duration::from_secs(2), ask).await.ok()?
 }
 
 /// Passes the child's log on and keeps what it said about the last error.
