@@ -18,7 +18,7 @@ use http::{
     header::CONTENT_TYPE,
     uri::{Authority, Scheme},
 };
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
     body::{Body as _, Incoming},
     client::conn::http1,
@@ -48,6 +48,7 @@ use crate::{
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
     limits::{ConnectionCap, Place, WaitingRoom},
+    link::{LinkKey, Visit},
     splice::CHUNK,
     status::VisitorCounts,
     transport::POST_QUANTUM,
@@ -80,13 +81,19 @@ const GOODBYE: Duration = Duration::from_secs(5);
 pub struct Site {
     pub hostname: String,
     pub ingress: Ingress,
+    /// With it, only visitors who have the link reach the origin.
+    pub link: Option<LinkKey>,
 }
 
 impl Site {
     pub fn new(hostname: &str, rules: &[IngressConfig]) -> anyhow::Result<Self> {
         let hostname = hostname.to_ascii_lowercase();
         let ingress = Ingress::new(rules).with_context(|| format!("the site {hostname}"))?;
-        Ok(Self { hostname, ingress })
+        Ok(Self {
+            hostname,
+            ingress,
+            link: None,
+        })
     }
 }
 
@@ -99,7 +106,8 @@ pub struct TlsSite {
 
 impl TlsSite {
     pub fn new(config: &SiteConfig) -> anyhow::Result<Self> {
-        let site = Site::new(&config.hostname, &config.rules)?;
+        let mut site = Site::new(&config.hostname, &config.rules)?;
+        site.link.clone_from(&config.link);
         let certificate = HostCertificate::new(&site.hostname, &config.certificate, HTTP_ALPN)
             .with_context(|| format!("the site {}", site.hostname))?;
         Ok(Self {
@@ -333,7 +341,7 @@ impl Proxy {
 
     async fn answer(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
         busy: Option<Busy>,
@@ -346,6 +354,17 @@ impl Proxy {
         // It asks a proxy for a way to somewhere else, and the origin would not see the path.
         if request.method() == Method::CONNECT {
             return message(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if let Some(link) = &site.link {
+            let path = request.uri().path().to_owned();
+            match link.check(&path, request.headers_mut()) {
+                Visit::Allowed => {}
+                Visit::Link => return link.welcome().map(|()| no_body()),
+                Visit::Refused => {
+                    let text = "This page opens only with the whole link. Ask for it whoever shares the page.\n";
+                    return answer_with(StatusCode::FORBIDDEN, text.into());
+                }
+            }
         }
         let Some(place) = self.underway.enter(visitor.address()) else {
             debug!(address = %visitor.address(), "refused a request: too many are under way");
@@ -480,6 +499,10 @@ async fn upload(
     Ok((response, connection))
 }
 
+fn no_body() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed()
+}
+
 fn message(status: StatusCode) -> Response<Body> {
     answer_with(status, format!("{status}\n"))
 }
@@ -531,6 +554,7 @@ mod tests {
             hostname: "a.example".into(),
             certificate: CertificateConfig::Files(files),
             rules: vec![],
+            link: None,
         });
 
         let (near, far) = duplex(1 << 20);

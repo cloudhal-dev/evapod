@@ -37,11 +37,19 @@ sed 's/^/  | /' "$RUN/share.err"
 lab certs "$RUN/more" "$name"
 own="certificate = { from = \"files\", cert_file = \"$RUN/more/$name.pem\", key_file = \"$RUN/more/$name.key\" }"
 sed -i '' "s|^certificate = .*|$own|" "$file"
-visit() { curl -s -o /dev/null -w '%{http_code}' --cacert "$RUN/more/ca.pem" --resolve "$name:7443:127.0.0.1" "https://$name:7443/hello"; }
+browser() { curl -s --cacert "$RUN/more/ca.pem" --resolve "$name:7443:127.0.0.1" "$@"; }
+visit() { browser -o /dev/null -w '%{http_code}' "$@" "https://$name:7443/hello"; }
+with_cookie() { visit -b "$RUN/cookies"; }
+# Opens the link that `share` has printed, and keeps the cookie.
+open_link() { local path; path=$(sed "s|^https://$name||" "$RUN/share.out"); browser -L -c "$RUN/cookies" -b "" -o /dev/null -w '%{num_redirects} %{url_effective}' "https://$name:7443$path"; }
 share $port
 wait_for "$RUN/share.err" "Ctrl-C"
-expect "it prints the address and nothing else" "https://$name/" "$(cat "$RUN/share.out")"
-expect "a visitor" 200 "$(visit)"
+first=$(cat "$RUN/share.out")
+expect "it prints the link and nothing else" "https://$name/.evapod/ and 26 letters" \
+  "$(sed -E 's/[a-z2-7]{26}$/ and 26 letters/' "$RUN/share.out")"
+expect "a visitor without the link" 403 "$(visit)"
+expect "the link leads to the start page" "1 https://$name:7443/" "$(open_link)"
+expect "a visitor who has opened the link" 200 "$(with_cookie)"
 HOME=$home evapod share $port 2>/dev/null; expect "a second one at the same time" 1 $?
 HOME=$home evapod share $port --code "$code" 2>/dev/null; expect "a code for a folder with an address" 1 $?
 expect "port 80 sends browsers to https" "308 https://$name/x?y=1" \
@@ -49,9 +57,19 @@ expect "port 80 sends browsers to https" "308 https://$name/x?y=1" \
 expect "port 80 knows no other name" 404 "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7081/)"
 
 kill $GATEWAY_PID; wait $GATEWAY_PID; start_gateway
-wait_for "$RUN/share.err" "Shared again"; expect "a visitor after the gateway restarted" 200 "$(visit)"
+wait_for "$RUN/share.err" "Shared again"; expect "a visitor after the gateway restarted" 200 "$(with_cookie)"
+kill -INT $SHARE_PID; wait $SHARE_PID; share $port
+wait_for "$RUN/share.err" "Ctrl-C"
+expect "the next time the link is another one" different "$([ "$first" = "$(cat "$RUN/share.out")" ] && echo the same || echo different)"
+expect "a visitor with the old cookie" 403 "$(with_cookie)"
+expect "the new link leads to the start page" "1 https://$name:7443/" "$(open_link)"
+expect "a visitor with the new cookie" 200 "$(with_cookie)"
+kill -INT $SHARE_PID; wait $SHARE_PID; share $port --public
+wait_for "$RUN/share.err" "Ctrl-C"
+expect "with --public it prints the address" "https://$name/" "$(cat "$RUN/share.out")"
+expect "and everybody can come" 200 "$(visit)"
 evapod gateway revoke "$RUN/gateway.toml" "$name" >/dev/null
 wait $SHARE_PID; expect "taking the address back ends it" 1 $?
-expect "a visitor after that" 000 "$(visit)"
+expect "a visitor after that" 000 "$(with_cookie)"
 sed 's/^/  | /' "$RUN/share.err"
 exit $failed

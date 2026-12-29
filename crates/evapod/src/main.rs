@@ -64,8 +64,8 @@ enum Command {
     Run { config: PathBuf },
     /// On your machine: show a local port to others until you press Ctrl-C
     ///
-    /// The address stays the same the next time. It is random but NOT a secret: every certificate is
-    /// published, with the name in it. Whoever finds the address can see what you share.
+    /// It prints a link, and only those who have it can see the page. The next time the address is the same and
+    /// the link is new, so an old one opens nothing.
     Share {
         /// A port on this machine, or a web server such as http://127.0.0.1:3000
         what: String,
@@ -75,6 +75,10 @@ enum Command {
         /// Where the address and its certificate are kept [default: .evapod/share in your home]
         #[arg(long)]
         folder: Option<PathBuf>,
+        /// Let in everybody who has the address, without a link. Strangers find it within a second: every
+        /// certificate is published, with the name in it
+        #[arg(long)]
+        public: bool,
     },
     /// On both: show how the running gateway or agent is doing
     ///
@@ -169,9 +173,14 @@ fn main() -> anyhow::Result<()> {
         Command::Run { config } => {
             runtime()?.block_on(run(config::load(&config)?, std::future::pending()))?;
         }
-        Command::Share { what, code, folder } => {
+        Command::Share {
+            what,
+            code,
+            folder,
+            public,
+        } => {
             let code = code.map(typed).transpose()?;
-            runtime()?.block_on(share::share(&what, code.as_deref(), folder))?;
+            runtime()?.block_on(share::share(&what, code.as_deref(), folder, public))?;
         }
         Command::Status { json, config } => runtime()?.block_on(status::show(&config, json))?,
         Command::Keygen { file } => println!("{}", keys::create(&file)?),

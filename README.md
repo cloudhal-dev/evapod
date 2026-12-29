@@ -183,11 +183,18 @@ With it you get an address. The next time, `evapod share 3000` is enough, and th
 evapod share 3000 --code <code>
 ```
 
-It is shown until you press Ctrl-C. **The address is random, but it is not a secret:** every certificate is
-published together with the name in it. When we tried it, a stranger's program came
-[one second after the address appeared](docs/internet-2026-12.md#showing-a-page-for-an-hour) and asked for `.env`,
-`.git`, SSH keys and database dumps. So share nothing that strangers must not see, and never a folder with your
-project's files in it. Some development servers refuse a name they do not know; there it has to be added to their settings.
+It prints a link, and the page is shown until you press Ctrl-C. **Only those who have the whole link can see it.**
+Whoever opens the link gets a cookie, so the page works as usual from then on. evapod answers everybody else
+itself, and your web server never hears of them. Everybody to whom the link is passed on can see the page, too. The next
+time the link is a new one, and the old one opens nothing.
+
+The address alone is no secret: every certificate is published together with the name in it. When we tried it without a
+link, a stranger's program came [one second after the address appeared](docs/internet-2026-12.md#showing-a-page-for-an-hour)
+and asked for `.env`, `.git`, SSH keys and database dumps. `evapod share 3000 --public` leaves the link away, for
+programs that cannot keep a cookie, such as another service that calls yours. Then share nothing that strangers must not see.
+With `curl`, the link works like this: `curl -L -b "" <link>`.
+
+Some development servers refuse a name they do not know; there it has to be added to their settings.
 
 ## What the gateway can see
 

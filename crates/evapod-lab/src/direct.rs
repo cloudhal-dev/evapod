@@ -27,6 +27,7 @@ pub async fn run(
             path: "/".into(),
             origin: origin.into(),
         }],
+        link: None,
     })?);
     let proxy = Proxy::new(Default::default());
     let room = WaitingRoom::new(limits::default_waiting_bytes());

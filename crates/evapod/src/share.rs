@@ -14,6 +14,7 @@ use evapod_core::{
     connector::Status,
     ingress::Ingress,
     join,
+    link::LinkKey,
     status::{self, AgentReport, Report},
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -22,7 +23,13 @@ use tokio::{net::TcpStream, time::timeout};
 const LOOK: Duration = Duration::from_millis(250);
 const ORIGIN_CONNECT: Duration = Duration::from_secs(1);
 
-pub async fn share(what: &str, code: Option<&str>, folder: Option<PathBuf>) -> anyhow::Result<()> {
+/// Without `public`, a visitor needs the link, and it is a new one each time.
+pub async fn share(
+    what: &str,
+    code: Option<&str>,
+    folder: Option<PathBuf>,
+    public: bool,
+) -> anyhow::Result<()> {
     let origin = origin(what)?;
     let folder = folder.map_or_else(default_folder, Ok)?;
     match (code, folder.exists()) {
@@ -54,6 +61,10 @@ pub async fn share(what: &str, code: Option<&str>, folder: Option<PathBuf>) -> a
             path: "/".into(),
             origin: origin.clone(),
         }];
+        site.link = match public {
+            true => None,
+            false => Some(LinkKey::generate()?),
+        };
     }
     // Two at once would take turns with the visitors.
     let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
@@ -156,7 +167,7 @@ fn stage(report: &AgentReport) -> Stage {
     Stage::Ready
 }
 
-/// Says every change once. Only the address goes to standard output.
+/// Says every change once. Only the link goes to standard output.
 async fn tell(socket: PathBuf, config: EvapodConfig, origin: String) {
     let mut last = None;
     let mut was_ready = false;
@@ -182,11 +193,14 @@ async fn tell(socket: PathBuf, config: EvapodConfig, origin: String) {
             Stage::Ready if was_ready => eprintln!("Shared again."),
             Stage::Ready => {
                 for site in &config.sites {
-                    println!("https://{}/", site.hostname);
+                    let path = site.link.as_ref().map_or("/".into(), LinkKey::path);
+                    println!("https://{}{path}", site.hostname);
                 }
-                eprintln!(
-                    "shows {origin} to everybody who has the address, until you press Ctrl-C."
-                );
+                let who = match config.sites.iter().all(|site| site.link.is_some()) {
+                    true => "everybody who has this link",
+                    false => "everybody, also strangers who find the address",
+                };
+                eprintln!("shows {origin} to {who}, until you press Ctrl-C.");
                 if config
                     .sites
                     .iter()

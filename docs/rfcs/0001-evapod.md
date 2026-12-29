@@ -261,6 +261,19 @@ keeps it.
 The name comes with a code, like any other (section 4): `evapod gateway invite --share` makes one of 60 random
 bits. So the owner of the gateway decides who can share, sees it in `evapod gateway agents` and can take it back.
 Only one `evapod share` runs at a time for a name, because two would take turns with the visitors.
+
+*Added on 2026-12-29.* Visitors need more than the name. The command prints a link with a key of 128 random bits in its
+path (`/.evapod/<key>`). The agent answers it with a cookie and sends the browser on to `/`. It answers every other
+request without that cookie with 403, before the origin hears of it, WebSockets included.
+
+- The key is in no address of a page, so it cannot get out in a `Referer`, and the agent takes it out of the cookies, so
+  the origin and its logs do not see it. The gateway sees neither, because the visitor's TLS ends at the agent.
+- The cookie's name begins with `__Host-`. Others share under the same domain, and a browser lets none of them set it.
+- The key is new each time. The name stays, and what is shared next week is not for whoever got a link today.
+- It is a key to a door and no login: it cannot tell who somebody is, and whoever passes the link on lets others in.
+- `--public` leaves it away, for visitors that are programs. It is not offered for permanent sites: they have a login
+  of their own, or are for everybody.
+
 `lab/page.sh` tries all of this.
 
 ### 13. Post-quantum cryptography
