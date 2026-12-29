@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -88,6 +88,8 @@ fn timing() -> Timing {
         stable: Duration::from_secs(60),
         grace: Duration::from_millis(1500),
         look: Duration::from_millis(20),
+        look_at_names: Duration::from_millis(50),
+        settle: Duration::from_millis(500),
         check_again: Duration::from_millis(100),
         check_soon: Duration::from_millis(100),
     }
@@ -129,23 +131,45 @@ fn is_alive(pid: &str) -> bool {
     probe.unwrap().status.success()
 }
 
-/// Answers for the stand-in how many connections it has.
-async fn answer_ready(environment: &str, connections: Arc<AtomicU32>) {
+/// What the stand-in says on its status page.
+#[derive(Default)]
+struct Page {
+    connections: AtomicU32,
+    /// Name and service.
+    entry: Mutex<Option<(String, String)>>,
+}
+
+async fn show(environment: &str, page: Arc<Page>) {
     let mut variables = environment.lines();
     let address = variables.find_map(|line| line.strip_prefix("TUNNEL_METRICS="));
-    let listener = TcpListener::bind(address.unwrap()).await.unwrap();
+    let bind = async {
+        loop {
+            // Another connection of these tests may have the port for a moment.
+            match TcpListener::bind(address.unwrap()).await {
+                Ok(listener) => return listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    };
+    let listener = timeout(PATIENCE, bind).await.unwrap();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let _ = stream.read(&mut [0; 1024]).await;
-            let number = connections.load(Ordering::Relaxed);
-            let status = if number > 0 {
-                "200 OK"
+            let head = read_head(&mut stream).await;
+            let body = if head.starts_with("get /ready ") {
+                let number = page.connections.load(Ordering::Relaxed);
+                format!(r#"{{"status":1,"readyConnections":{number},"connectorId":"x"}}"#)
             } else {
-                "503 Unavailable"
+                assert!(head.starts_with("get /config "), "{head}");
+                let entry = page.entry.lock().unwrap().clone();
+                let entry = entry.map(|(name, service)| {
+                    format!(r#"{{"hostname":"{name}","path":null,"service":"{service}"}},"#)
+                });
+                let entry = entry.unwrap_or_default();
+                format!(
+                    r#"{{"version":1,"config":{{"ingress":[{entry}{{"hostname":"","service":"http_status:404"}}]}}}}"#
+                )
             };
-            let answer = format!(
-                "HTTP/1.0 {status}\r\n\r\n{{\"status\":1,\"readyConnections\":{number},\"connectorId\":\"x\"}}\n"
-            );
+            let answer = format!("HTTP/1.0 200 OK\r\n\r\n{body}\n");
             let _ = stream.write_all(answer.as_bytes()).await;
         }
     });
@@ -184,12 +208,13 @@ impl Run {
         service.strip_prefix("http://").unwrap().parse().unwrap()
     }
 
-    async fn connected(&mut self) -> Arc<AtomicU32> {
+    async fn connected(&mut self) -> Arc<Page> {
         self.until_file("pids").await;
-        let connections = Arc::new(AtomicU32::new(4));
-        answer_ready(&self.read("environment"), connections.clone()).await;
+        let page = Arc::new(Page::default());
+        page.connections.store(4, Ordering::Relaxed);
+        show(&self.read("environment"), page.clone()).await;
         self.until_status(Status::Connected).await;
-        connections
+        page
     }
 
     async fn stop(self) -> (Duration, bool) {
@@ -236,14 +261,14 @@ async fn connected_means_connected_to_cloudflare() {
     let problem = report.health.problem.unwrap();
     assert_eq!(problem, "Unauthorized: Invalid tunnel secret");
 
-    let connections = run.connected().await;
+    let page = run.connected().await;
     let report = run.report().await;
     assert_eq!((report.connections, report.health.problem), (4, None));
     assert_eq!(report.version, "2026.5.0");
 
-    connections.store(0, Ordering::Relaxed);
+    page.connections.store(0, Ordering::Relaxed);
     run.until_status(Status::Waiting).await;
-    connections.store(1, Ordering::Relaxed);
+    page.connections.store(1, Ordering::Relaxed);
     run.until_status(Status::Connected).await;
     assert_eq!(run.starts(), 1);
     run.stop().await;
@@ -503,7 +528,11 @@ async fn a_websocket_passes() {
 }
 
 /// Ends TLS as Cloudflare does and brings the visitors to `entrance`.
-async fn edge(dir: &Path, entrance: watch::Receiver<SocketAddr>) -> SocketAddr {
+async fn edge(
+    dir: &Path,
+    entrance: watch::Receiver<SocketAddr>,
+    visits: Arc<AtomicU32>,
+) -> SocketAddr {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new([]).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -523,6 +552,7 @@ async fn edge(dir: &Path, entrance: watch::Receiver<SocketAddr>) -> SocketAddr {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            visits.fetch_add(1, Ordering::Relaxed);
             let accept = TlsAcceptor::from(Arc::new(tls.clone())).accept(stream);
             let entrance = *entrance.borrow();
             tokio::spawn(async move {
@@ -540,22 +570,32 @@ async fn it_finds_out_whether_visitors_arrive_here() {
     let outside = tempfile::tempdir().unwrap();
     let elsewhere = origin().await;
     let (lead, entrance) = watch::channel(elsewhere);
-    let edge = edge(outside.path(), entrance).await;
+    let visits = Arc::new(AtomicU32::new(0));
+    let edge = edge(outside.path(), entrance, visits.clone()).await;
     let mut run = start_with(WAIT, |config| {
         config.check_address = Some(edge);
         config.check_ca_file = Some(outside.path().join("ca.pem"));
     });
     let entrance = run.entrance().await;
     assert_eq!(run.report().await.sites[0].reach, Reach::Unknown);
-
-    // Another server answers for the name.
-    run.connected().await;
+    let page = run.connected().await;
     let reach = async || run.report().await.sites[0].reach.clone();
-    until(async || reach().await != Reach::Unknown).await;
-    assert_eq!(
-        reach().await,
-        Reach::No("something else answers there".into())
-    );
+    let until_not = async |part: &str| {
+        until(async || matches!(reach().await, Reach::No(why) if why.contains(part))).await;
+    };
+
+    // The DNS would remember a question that comes too early.
+    until_not("has no entry for this name").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(visits.load(Ordering::Relaxed), 0);
+
+    let lead_to = |service: String| {
+        *page.entry.lock().unwrap() = Some((SITE.into(), service));
+    };
+    lead_to("http://127.0.0.1:9".into());
+    until_not("leads this name to http://127.0.0.1:9, not to").await;
+    lead_to(format!("http://{entrance}"));
+    until_not("something else answers there").await;
 
     lead.send(entrance).unwrap();
     until(async || reach().await == Reach::Here).await;
