@@ -109,7 +109,8 @@ number is part of the registration.
 - **Joining.** `evapod gateway invite app.example.com` prints a code that works once and for ten minutes.
   `evapod join <code>` makes a key on the agent's machine and sends only the public half. The code carries
   the gateway's key, so the agent knows whom it talks to from the first packet on. It also carries a secret key
-  made for this one purpose, with which the new agent dials. So joining works over the relay too, and the gateway
+  made for this one purpose, with which the new agent dials. With `-` instead of the code the command asks for
+  it, because other users of a machine can see arguments. So joining works over the relay too, and the gateway
   keeps nothing secret about an invitation.
 - **Where that is kept.** Invitations and agents that joined are small files in a folder of the gateway. The
   commands change the files, and the gateway looks every second. Agents can still be named in the
@@ -161,7 +162,12 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 - Rules are fixed at the start: a path prefix and an origin on `http://`. What no rule names is a 404.
 - **A path with a dot segment has no origin**, encoded or not. The rule would look at one path and
   the origin might open another. The review of the spike found this.
-- Headers that claim who the visitor is are removed and set again from what the gateway saw.
+- Headers that claim who the visitor is are removed and set again from what the gateway saw. With the `evapod`
+  connector, all that begin with `Cf-` go too: an origin that has moved may still believe them.
+- **The origin believes the gateway about the visitor's address.** Whoever controls the gateway can claim any,
+  also 127.0.0.1. So an origin must not open anything because of an address alone.
+- `CONNECT` gets 405. It names no path, so no rule could be applied to it.
+- The length of a body is told to the origin once, by us, and only when it is true.
 - A request for another name on the same connection gets 421.
 - On port 80 the gateway answers with a redirect to HTTPS and nothing else, and only for names that somebody
   may serve. It listens there only when the configuration says so.
@@ -171,13 +177,19 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | What | First version |
 |---|---|
 | Time and size of the ClientHello | 5 s, 16 KB |
-| Visitors | 4,096 in total, 256 per IPv4 address or IPv6 /64 |
-| New visitors per address | 50 per second, with a burst of 200 |
+| Visitors | 4,096 in total, 256 per IPv4 address or IPv6 /64, 1,024 per IPv6 /48 |
+| New visitors per address | 50 per second, with a burst of 200; four times that for an IPv6 /48 |
+| Requests under way at the agent | 4,096 in total, 256 per IPv4 address or IPv6 /64, 1,024 per IPv6 /48; more get 503 |
+| First line and headers of an HTTP/1.1 request | 64 KB, or up to 128 KB if they come at once |
+| A connection without a request | ended by the agent after 120 s |
+| A visitor that vanished without a word | noticed after about two minutes |
 | Connections per key | 16 |
 | Window per visitor | 2 MiB |
 | **Memory for waiting data, in total** | a quarter of the machine's memory, at least 128 MB |
 | A visitor that stops reading | kept for 30 minutes; when the memory limit is reached, visitors go until there is room: of the address that has the most waiting, the one that has waited longest |
-| Agent handshakes under way | 256 in total, 32 per address |
+| Agent handshakes under way | 256 in total, 32 per address, or per key over the relay |
+| Connections to the relay per key | 4 |
+| Open files | raised at the start as far as the system lets us, and a warning when that is too few |
 | Time until a silent peer counts as gone | 10 s |
 
 The total is new. In the spike memory is bounded only per visitor, and 4,096 stalled ones could take about
@@ -185,7 +197,8 @@ The total is new. In the spike memory is bounded only per visitor, and 4,096 sta
 much waits for one visitor, so each one that waits counts with the most it can be: a full window, and the buffer
 that the kernel allows its socket at that moment. That buffer is not in the memory of the program, but a container
 or a small server has to pay for it all the same, and Linux lets it grow to 6 MB. The address with the most
-loses a visitor first, because otherwise a single address could push out everybody who is only paused.
+loses a visitor first, because otherwise a single address could push out everybody who is only paused. For IPv6
+a whole /48 counts as one there.
 
 An upload that nobody takes counts in the gateway too. It costs the program almost nothing there, and the kernel
 about 5 MB.

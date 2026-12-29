@@ -49,6 +49,11 @@ Between steps 4 and 5 visitors see an error for a moment, because an authority g
 name that already leads to you. If you own a certificate for the name already, use it
 (`certificate = { from = "files", cert_file = "...", key_file = "..." }`) and there is no gap.
 
+**What does not come along:** whatever Cloudflare did besides the tunnel. A login page there (Access), its firewall
+and its bot check protect nothing any more once visitors come another way. If your web server relied on a header
+such as `Cf-Access-Authenticated-User-Email` to know who somebody is, it needs a login of its own before you move.
+evapod removes every header that begins with `Cf-`, because now anybody could send it.
+
 **If your DNS is at Cloudflare and you cannot get in there any more,** you have to move the DNS first: name other
 name servers at the company where you registered the domain. That can take a day or two. Keep a copy of your
 records somewhere else before you need it.

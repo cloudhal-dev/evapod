@@ -70,6 +70,9 @@ evapod join <code> http://127.0.0.1:3000 my-agent
 evapod run my-agent/agent.toml
 ```
 
+Does somebody else have an account on that machine? Write `-` instead of the code, and evapod asks for it.
+Others can see the commands that you run.
+
 The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and renews it by itself. It makes an
 account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
 for you. It orders only when the name leads to it, because failed orders count against limits.
@@ -124,6 +127,10 @@ token at its end. And switch on "Always Use HTTPS" there: otherwise visitors who
 
 Anybody who can run a program on your machine can also ask at that address and claim to be any visitor. evapod
 opens it to nobody else.
+
+evapod has at most 256 requests of one visitor address under way at once, WebSockets included, and answers 503 to
+more. If many people reach you from one address, such as an office, raise it with `max_requests_per_address`
+under `[connector]`.
 
 If systemd runs evapod, set `KillMode=mixed`. Otherwise it sends its signal to `cloudflared` as well, which then
 drops the requests under way.
@@ -197,6 +204,7 @@ need macOS.
 | `crates/evapod-lab`, `lab/` | test server, load client and measurements; never shipped |
 | [`docs/rfcs`](docs/rfcs/0001-evapod.md) | the design |
 | [`docs/spike-2026-12.md`](docs/spike-2026-12.md) | what was measured, and what failed |
+| [`docs/security-review-2026-12.md`](docs/security-review-2026-12.md) | what we found when we attacked it ourselves |
 
 ## Taking part
 
