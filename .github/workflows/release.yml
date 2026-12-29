@@ -81,7 +81,7 @@ jobs:
       - name: A registry gets the same image
         run: |
           docker run -d --name registry -p 127.0.0.1:5000:5000 registry@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
-          curl -s --retry 10 --retry-connrefused http://127.0.0.1:5000/v2/
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/
           release/push-image.sh dist/*-container.tar 127.0.0.1:5000/evapod --dest-tls-verify=false
       - name: A gateway and an agent from it
         run: |
