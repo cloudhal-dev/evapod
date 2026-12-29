@@ -9,7 +9,6 @@ use std::{
     fs,
     future::Future,
     hash::{BuildHasher, Hasher, RandomState},
-    io::{self, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -48,7 +47,13 @@ use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
 use crate::{
-    certs, config::AcmeConfig, keys, state::now, status::plain, transport::crypto_provider,
+    certs,
+    config::AcmeConfig,
+    files::{create_private_folders, write_private},
+    keys,
+    state::now,
+    status::plain,
+    transport::crypto_provider,
 };
 
 /// The protocol name of an authority's check.
@@ -168,7 +173,7 @@ impl Keeper {
             "{hostname:?} is not a host name"
         );
         let folder = config.cache_dir.join(folder_name(&config.directory_url));
-        create_private_folder(&folder)?;
+        create_private_folders(&folder)?;
         write_private(&folder.join(format!("{hostname}.test")), b"")
             .and_then(|()| Ok(fs::remove_file(folder.join(format!("{hostname}.test")))?))
             .with_context(|| format!("no certificate can be kept in {}", folder.display()))?;
@@ -778,37 +783,6 @@ fn folder_name(directory_url: &str) -> String {
         .collect::<String>()
         .trim_matches(['.', '-'])
         .into()
-}
-
-fn create_private_folder(folder: &Path) -> anyhow::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(folder)
-        .with_context(|| format!("cannot create {}", folder.display()))
-}
-
-/// Nobody ever sees half a file, and nobody else can read it.
-fn write_private(file: &Path, content: &[u8]) -> anyhow::Result<()> {
-    let mut new = file.as_os_str().to_owned();
-    new.push(".new");
-    let write = || {
-        match fs::remove_file(&new) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut opened = options.open(&new)?;
-        opened.write_all(content)?;
-        opened.sync_all()?;
-        fs::rename(&new, file)
-    };
-    write().with_context(|| format!("cannot write {}", file.display()))
 }
 
 fn read_private(file: &Path) -> anyhow::Result<Option<Vec<u8>>> {

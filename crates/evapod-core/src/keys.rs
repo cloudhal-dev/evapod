@@ -1,22 +1,19 @@
 //! The secret key that identifies a gateway or an agent.
 
-use std::{fs, io::Write, path::Path};
+use std::{fs, path::Path};
 
 use anyhow::{Context, ensure};
 
-use crate::transport::{PeerKey, SecretKey};
+use crate::{
+    files,
+    transport::{PeerKey, SecretKey},
+};
 
 /// Creates a key file that only its owner can read. Never overwrites one.
 pub fn create(path: &Path) -> anyhow::Result<PeerKey> {
     let key = SecretKey::generate();
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
+    files::create_private(path, format!("{}\n", key.to_hex()).as_bytes())
         .with_context(|| format!("cannot create {}", path.display()))?;
-    writeln!(file, "{}", key.to_hex())?;
     Ok(key.public())
 }
 

@@ -16,10 +16,79 @@ use crate::{
     wire::MAX_CONNECTIONS,
 };
 
-pub fn load<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+/// Reads a configuration. Paths in it start at the folder of the file, wherever evapod was started, so
+/// that a service finds them and the whole folder can move to another machine.
+pub fn load<T: DeserializeOwned + Paths>(path: &Path) -> anyhow::Result<T> {
+    let mut config: T = read(path)?;
+    let folder = path.parent().unwrap_or(Path::new(""));
+    config.each_path(&mut |path| *path = folder.join(&*path));
+    Ok(config)
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))
+}
+
+/// A configuration that names files and folders.
+pub trait Paths {
+    fn each_path(&mut self, change: &mut dyn FnMut(&mut PathBuf));
+}
+
+impl Paths for GatewayConfig {
+    fn each_path(&mut self, change: &mut dyn FnMut(&mut PathBuf)) {
+        change(&mut self.secret_key_file);
+        self.status_socket.iter_mut().for_each(&mut *change);
+        if let Some(relay) = &mut self.relay {
+            relay.certificate.each_path(change);
+            relay.ca_file.iter_mut().for_each(&mut *change);
+        }
+        if let Some(join) = &mut self.join {
+            change(&mut join.state_dir);
+        }
+    }
+}
+
+impl Paths for AgentConfig {
+    fn each_path(&mut self, change: &mut dyn FnMut(&mut PathBuf)) {
+        match &mut self.connector {
+            ConnectorConfig::Evapod(config) => {
+                change(&mut config.secret_key_file);
+                config.status_socket.iter_mut().for_each(&mut *change);
+                let ca_file = &mut config.gateway.relay_ca_file;
+                ca_file.iter_mut().for_each(&mut *change);
+                for site in &mut config.sites {
+                    site.certificate.each_path(change);
+                }
+            }
+            // It does not use the certificates of its sites.
+            ConnectorConfig::Cloudflare(config) => {
+                // A name alone is looked for in the PATH.
+                if config.binary.components().count() > 1 {
+                    change(&mut config.binary);
+                }
+                change(&mut config.token_file);
+                config.status_socket.iter_mut().for_each(&mut *change);
+                config.check_ca_file.iter_mut().for_each(&mut *change);
+            }
+        }
+    }
+}
+
+impl Paths for CertificateConfig {
+    fn each_path(&mut self, change: &mut dyn FnMut(&mut PathBuf)) {
+        match self {
+            Self::Files(files) => {
+                change(&mut files.cert_file);
+                change(&mut files.key_file);
+            }
+            Self::Acme(acme) => {
+                change(&mut acme.cache_dir);
+                acme.ca_file.iter_mut().for_each(change);
+            }
+        }
+    }
 }
 
 /// Either of the two files.
@@ -32,7 +101,7 @@ pub enum Config {
 
 /// For commands that work on both sides. Only an agent has a connector.
 pub fn load_either(path: &Path) -> anyhow::Result<Config> {
-    let table: toml::Table = load(path)?;
+    let table: toml::Table = read(path)?;
     if table.contains_key("connector") {
         load(path).map(Config::Agent)
     } else {
@@ -395,6 +464,66 @@ mod tests {
     use super::*;
 
     const KEY: &str = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+    /// Every path is here, so that none is forgotten.
+    #[test]
+    fn paths_start_at_the_folder_of_the_file() {
+        const GATEWAY: &str = r#"
+            listen = "127.0.0.1:1"
+            quic_listen = "127.0.0.1:1"
+            secret_key_file = "a"
+            status_socket = "b"
+            join = { state_dir = "c", addresses = [] }
+            [relay]
+            url = "https://r.example"
+            ca_file = "d"
+            certificate = { from = "files", cert_file = "e", key_file = "/f" }
+            "#;
+        const CLOUDFLARE: &str = r#"
+            [connector]
+            kind = "cloudflare"
+            binary = "cloudflared"
+            token_file = "a"
+            status_socket = "b"
+            check_ca_file = "/f"
+            site = []
+            "#;
+        let evapod = format!(
+            r#"
+            [connector]
+            kind = "evapod"
+            secret_key_file = "a"
+            status_socket = "b"
+            gateway = {{ id = "{KEY}", relay_ca_file = "c" }}
+            [[connector.site]]
+            hostname = "app.example.com"
+            certificate = {{ from = "acme", cache_dir = "d", ca_file = "/f" }}
+            ingress = []
+            "#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths = |text: &str| {
+            let file = dir.path().join("config.toml");
+            std::fs::write(&file, text).unwrap();
+            let mut paths = Vec::new();
+            let mut note = |path: &mut PathBuf| {
+                let inside = path.strip_prefix(dir.path()).unwrap_or(path);
+                paths.push(inside.to_str().unwrap().to_owned());
+            };
+            match load_either(&file).unwrap() {
+                Config::Gateway(mut config) => config.each_path(&mut note),
+                Config::Agent(mut config) => config.each_path(&mut note),
+            }
+            paths.sort();
+            paths.join(" ")
+        };
+        assert_eq!(paths(GATEWAY), "/f a b c d e");
+        assert_eq!(paths(&evapod), "/f a b c d");
+        // `cloudflared` comes from the PATH.
+        assert_eq!(paths(CLOUDFLARE), "/f a b");
+        let own = CLOUDFLARE.replace("cloudflared", "bin/cloudflared");
+        assert_eq!(paths(&own), "/f a b bin/cloudflared");
+    }
 
     #[test]
     fn an_agent_file_is_read() {

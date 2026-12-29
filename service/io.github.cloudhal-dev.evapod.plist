@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Runs `evapod run` on a Mac from the start on, and again whenever it ends. docs/service.md says how to set it up. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.cloudhal-dev.evapod</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/evapod</string>
+    <string>run</string>
+    <string>/usr/local/var/evapod/my-agent/agent.toml</string>
+  </array>
+  <!-- Your name here. Without it, evapod runs as root. -->
+  <key>UserName</key>
+  <string>YOUR-NAME</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ExitTimeOut</key>
+  <integer>45</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NO_COLOR</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/evapod/my-agent/agent.log</string>
+</dict>
+</plist>

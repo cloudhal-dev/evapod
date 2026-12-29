@@ -15,6 +15,7 @@ use tokio::time::timeout;
 
 use crate::{
     config::{AllowedAgent, GatewayConfig, IngressConfig, LETS_ENCRYPT_STAGING, TransportSettings},
+    files,
     gateway::AllowList,
     ingress::Ingress,
     keys,
@@ -201,20 +202,13 @@ pub async fn set_up(
         path: "/".into(),
         origin: origin.into(),
     }])?;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(folder)
+    files::create_private_folder(folder)
         .with_context(|| format!("cannot create the folder {}", folder.display()))?;
     let result = async {
-        let folder = folder.canonicalize()?;
         let key_file = folder.join("agent.key");
         let key = keys::create(&key_file)?;
-        fs::write(
-            folder.join("agent.toml"),
-            agent_file(&code, origin, &folder, relay_ca_file)?,
-        )?;
+        let text = agent_file(&code, origin, relay_ca_file)?;
+        files::create_private(&folder.join("agent.toml"), text.as_bytes())?;
         join(&code, key, relay_ca_file).await
     };
     if let Err(error) = result.await {
@@ -228,23 +222,11 @@ pub async fn set_up(
     Ok(code.details.hostnames)
 }
 
-fn agent_file(
-    code: &Code,
-    origin: &str,
-    folder: &Path,
-    relay_ca_file: Option<&Path>,
-) -> anyhow::Result<String> {
+fn agent_file(code: &Code, origin: &str, relay_ca_file: Option<&Path>) -> anyhow::Result<String> {
     let text = |text: &str| toml::Value::String(text.into()).to_string();
-    let path = |path: &Path| {
-        let path = path
-            .to_str()
-            .context("the folder's name is not valid text")?;
-        anyhow::Ok(text(path))
-    };
     let addresses: Vec<_> = code.details.addresses.iter().map(|a| text(a)).collect();
     let mut file = format!(
-        "[connector]\nkind = \"evapod\"\nsecret_key_file = {}\n\n[connector.gateway]\nid = \"{}\"\naddresses = [{}]\n",
-        path(&folder.join("agent.key"))?,
+        "[connector]\nkind = \"evapod\"\nsecret_key_file = \"agent.key\"\n\n[connector.gateway]\nid = \"{}\"\naddresses = [{}]\n",
         code.gateway,
         addresses.join(", "),
     );
@@ -252,7 +234,11 @@ fn agent_file(
         file += &format!("relay_url = {}\n", text(&url.to_string()));
     }
     if let Some(ca_file) = relay_ca_file {
-        file += &format!("relay_ca_file = {}\n", path(&ca_file.canonicalize()?)?);
+        let ca_file = ca_file.canonicalize()?;
+        let ca_file = ca_file
+            .to_str()
+            .context("the name of the file is not text")?;
+        file += &format!("relay_ca_file = {}\n", text(ca_file));
     }
     file += "\n# So that visitors cannot fill your internet connection, in megabits per second:\n\
              # [connector.bandwidth]\n# to_visitors_mbit = 20\n# from_visitors_mbit = 50\n";
@@ -264,10 +250,9 @@ fn agent_file(
     for hostname in &code.details.hostnames {
         file += &format!(
             "\n[[connector.site]]\nhostname = {}\ningress = [{{ origin = {} }}]\n\
-             certificate = {{ from = \"acme\", cache_dir = {} }}\n",
+             certificate = {{ from = \"acme\", cache_dir = \"acme\" }}\n",
             text(hostname),
             text(origin),
-            path(&folder.join("acme"))?,
         );
     }
     Ok(file)
@@ -327,13 +312,13 @@ mod tests {
 
     #[test]
     fn the_written_file_can_be_read() {
-        let (code, folder) = (code(), Path::new("/tmp/a \"strange\" folder"));
-        let text = agent_file(&code, "http://127.0.0.1:3000", folder, None).unwrap();
+        let code = code();
+        let text = agent_file(&code, "http://127.0.0.1:3000", None).unwrap();
         let config: AgentConfig = toml::from_str(&text).unwrap();
         let ConnectorConfig::Evapod(config) = config.connector else {
             panic!("the wrong connector");
         };
-        assert_eq!(config.secret_key_file, folder.join("agent.key"));
+        assert_eq!(config.secret_key_file, Path::new("agent.key"));
         assert_eq!(config.gateway.id, code.gateway);
         assert_eq!(config.sites[1].hostname, "b.example.com");
         let CertificateConfig::Acme(acme) = &config.sites[0].certificate else {

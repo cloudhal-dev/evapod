@@ -1,0 +1,53 @@
+# Runs `evapod run` for the folder /var/lib/evapod/<name>, from the start of the machine on, and again whenever it ends.
+# The name comes after the @: evapod-agent@my-agent. docs/service.md says how to set it up.
+
+[Unit]
+Description=evapod agent %i
+Documentation=https://github.com/cloudhal-dev/evapod
+Wants=network-online.target
+After=network-online.target
+# Never give up, also when it fails many times in a row.
+StartLimitIntervalSec=0
+
+[Service]
+User=evapod
+Environment=NO_COLOR=1
+WorkingDirectory=/var/lib/evapod/%i
+ExecStart=/usr/local/bin/evapod run /var/lib/evapod/%i/agent.toml
+Restart=always
+# It reconnects by itself, so it ends only for an error, or when the gateway has revoked it.
+RestartSec=10
+# evapod itself tells `cloudflared` to stop, which then lets requests finish for up to 30 seconds.
+KillMode=mixed
+TimeoutStopSec=45
+
+CapabilityBoundingSet=
+
+# It sees and changes only its own folder: not those of other agents, with their keys, and no homes.
+TemporaryFileSystem=/var/lib/evapod:ro
+BindPaths=/var/lib/evapod/%i
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

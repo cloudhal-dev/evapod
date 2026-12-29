@@ -30,6 +30,8 @@ expect "the key is private" "-rw-------" "$(ls -l "$RUN/my-agent/agent.key" | cu
 
 own="certificate = { from = \"files\", cert_file = \"$RUN/certs/$SITE.pem\", key_file = \"$RUN/certs/$SITE.key\" }"
 sed "s|^certificate = .*|$own|" "$RUN/my-agent/agent.toml" > "$RUN/agent.toml"
+# Paths start at the folder of the file, so the key comes along.
+mv "$RUN/my-agent/agent.key" "$RUN/agent.key"
 start_agent
 expect "a visitor" 200 "$(visit)"
 evapod status "$RUN/agent.toml"; expect "the agent's status" 0 $?
