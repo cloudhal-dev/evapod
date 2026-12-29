@@ -276,7 +276,20 @@ impl Proxy {
         let service = service_fn(|request| {
             let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.site.clone());
             let busy = Some(Busy::new(&requests));
-            async move { Ok::<_, Infallible>(proxy.answer(request, &visitor, &site, busy).await) }
+            async move {
+                let mut response = proxy.answer(request, &visitor, &site, busy).await;
+                if response.extensions_mut().remove::<Own>().is_some() {
+                    let refusal = visitor.refused();
+                    response = response.map(|body| {
+                        let body = body.map_frame(move |frame| {
+                            let _until_it_is_sent = &refusal;
+                            frame
+                        });
+                        body.boxed()
+                    });
+                }
+                Ok::<_, Infallible>(response)
+            }
         });
         let connection = server.serve_connection_with_upgrades(TokioIo::new(tls), service);
         let mut connection = pin!(connection);
@@ -499,6 +512,10 @@ async fn upload(
     Ok((response, connection))
 }
 
+/// Marks an answer that does not come from the origin.
+#[derive(Clone)]
+struct Own;
+
 fn no_body() -> Body {
     Empty::new().map_err(|never| match never {}).boxed()
 }
@@ -511,6 +528,7 @@ fn answer_with(status: StatusCode, text: String) -> Response<Body> {
     let body = Full::from(text).map_err(|never| match never {});
     let mut response = Response::new(body.boxed());
     *response.status_mut() = status;
+    response.extensions_mut().insert(Own);
     let text = http::HeaderValue::from_static("text/plain; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, text);
     response

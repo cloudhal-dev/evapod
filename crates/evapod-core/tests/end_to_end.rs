@@ -1345,6 +1345,48 @@ async fn a_visitor_that_reads_none_of_many_answers_is_cut_off() {
     gateway.shutdown().await;
 }
 
+/// The answers of evapod itself take no place among the requests under way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visitor_that_takes_no_refusals_is_cut_off() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+
+    for (window, stays) in [(0, false), (65_535, true)] {
+        let tls = lab.handshake_for(address, SITE, "h2").await.unwrap();
+        let handshake = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(window)
+            .handshake(TokioIo::new(tls));
+        let (sender, connection) = handshake.await.unwrap();
+        let mut connection = tokio::spawn(connection);
+        let mut answers = Vec::new();
+        for _ in 0..100 {
+            let request = Request::get(format!("https://{SITE}/private"));
+            let request = request.body(Full::<Bytes>::default()).unwrap();
+            // The later ones may already fail.
+            answers.push(sender.clone().send_request(request).await);
+        }
+        match stays {
+            true => {
+                for answer in answers {
+                    let answer = answer.unwrap();
+                    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+                    answer.into_body().collect().await.unwrap();
+                }
+                assert!(!connection.is_finished());
+            }
+            false => {
+                let cut = timeout(PATIENCE, &mut connection).await;
+                cut.expect("it takes none of 100 answers").unwrap().ok();
+            }
+        }
+    }
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
 /// The origin reads nothing, so a connection to it would otherwise stay for good, with its data.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_visitor_that_leaves_takes_its_upload_with_it() {
