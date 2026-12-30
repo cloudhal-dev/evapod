@@ -297,7 +297,6 @@ mod tests {
         let (answers, disk) = std::sync::mpsc::channel::<()>();
         let (says, heard) = std::sync::mpsc::channel();
         let read = aside(move |is_wanted| {
-            says.send(is_wanted()).unwrap();
             let _ = disk.recv();
             says.send(is_wanted()).unwrap();
             Ok(())
@@ -305,8 +304,12 @@ mod tests {
         let error = read.await.unwrap_err().to_string();
         assert!(error.contains("takes too long"), "{error}");
         drop(answers);
-        assert!(heard.recv().unwrap());
         assert!(!heard.recv().unwrap());
+    }
+
+    #[tokio::test]
+    async fn what_is_read_in_time_is_wanted() {
+        assert!(aside(|is_wanted| Ok(is_wanted())).await.unwrap());
     }
 
     #[tokio::test]

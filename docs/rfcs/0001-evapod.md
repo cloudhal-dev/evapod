@@ -418,7 +418,8 @@ that. So it means "read again" only when standard input is not a terminal.
 **The limits** of section 8 hold for both sets of connections together, and there is one pool of memory. A second change that comes while connections of the one before still
 leave waits until they are gone. They begin to leave when the first new connection is there, and take 30 seconds at most. As long as no new
 one comes up, they stay, and another change takes the place of the one that waits. So there are never more than two sets, and with 8 connections or fewer in the file both fit into the 16 of a key. With
-more, the new set has as many at first as fit, and the rest when the old ones are gone. With all 16, the gateway closes one to make room for the first.
+more, the new set has as many at first as fit, and the rest when the old ones are gone. With all 16, the gateway closes one to make room for the first, and
+what is under way on that one is cut.
 
 What this does not solve: names still need the gateway's permission, and a new one its DNS record. An older gateway does not know what leaving is, so it sends new
 visitors to the newer connections anyway, but what is under way on the old ones is cut.
