@@ -24,11 +24,11 @@ use crate::{
     proxy::{Proxy, TlsSite},
     state::now,
     status::{self, AgentReport, Health, Report, SiteReport, plain},
-    transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream},
+    transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream, resolve},
     wire::{self, Register, Registered, VisitorHeader, close},
 };
 
-const CONNECT: Duration = Duration::from_secs(10);
+const REGISTER: Duration = Duration::from_secs(10);
 const HEADER: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LONGEST_RETRY: Duration = Duration::from_secs(5);
@@ -167,8 +167,8 @@ impl Agent {
         let mut retry = FIRST_RETRY;
         loop {
             self.report(Status::Connecting, |_| {});
-            let problem = match timeout(CONNECT, self.connect()).await {
-                Ok(Ok((connection, accepted))) => {
+            let problem = match self.connect().await {
+                Ok((connection, accepted)) => {
                     retry = FIRST_RETRY;
                     self.report(Status::Connected, |state| {
                         state.links.push((connection.clone(), accepted));
@@ -189,17 +189,13 @@ impl Agent {
                     stop_if_refused(&reason)?;
                     problem
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     if let Some(reason) = error.downcast_ref::<Closed>() {
                         stop_if_refused(reason)?;
                     }
                     let error = format!("{error:#}");
                     warn!(error, "cannot reach the gateway");
                     format!("cannot reach the gateway: {error}")
-                }
-                Err(_) => {
-                    warn!("cannot reach the gateway in time");
-                    "cannot reach the gateway in time".into()
                 }
             };
             self.report(Status::Waiting, |state| {
@@ -212,19 +208,14 @@ impl Agent {
 
     /// Returns the host names that the gateway accepted, too.
     async fn connect(&self) -> anyhow::Result<(Connection, Vec<String>)> {
-        let mut addresses = Vec::new();
-        for name in &self.gateway.addresses {
-            // Resolved on every try, so a gateway that moved is found again.
-            match tokio::net::lookup_host(name).await {
-                Ok(found) => addresses.extend(found),
-                Err(error) => warn!(name, %error, "cannot resolve a gateway address"),
-            }
-        }
+        // Resolved on every try, so a gateway that moved is found again.
+        let addresses = resolve(&self.gateway.addresses).await;
         let connection = self
             .endpoint
             .connect(self.gateway.id, addresses, self.gateway.relay_url.as_ref())
             .await?;
-        let answer = match self.register(&connection).await {
+        let answer = timeout(REGISTER, self.register(&connection)).await;
+        let answer = match answer.context("it takes too long").flatten() {
             Ok(answer) => answer,
             // The reason for a refusal is on the connection, not on the stream.
             Err(error) => match connection.close_reason() {

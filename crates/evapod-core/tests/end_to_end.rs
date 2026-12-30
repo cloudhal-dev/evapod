@@ -910,6 +910,27 @@ async fn both_sides_tell_how_they_are_doing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_status_says_that_udp_may_be_blocked() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    gateway.shutdown().await;
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    config.gateway.addresses = vec![address.clone()];
+    config.transport.idle_timeout_ms = 300;
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Waiting).await;
+    let Report::Agent(report) = ask(&lab, "agent.key").await.unwrap() else {
+        panic!("not an agent");
+    };
+    let problem = report.health.problem.unwrap();
+    let expected = format!("cannot reach the gateway: no answer over UDP from {address}. Either");
+    assert!(problem.starts_with(&expected), "{problem}");
+    agent.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_web_server_that_takes_no_connections_is_in_the_status() {
     let lab = Lab::new().await;
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();

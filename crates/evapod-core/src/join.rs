@@ -20,7 +20,7 @@ use crate::{
     ingress::Ingress,
     keys,
     state::{Invitation, State, now},
-    transport::{Closed, Endpoint, PeerKey, Relay, RelayUrl, SecretKey},
+    transport::{Closed, Endpoint, PeerKey, Relay, RelayUrl, SecretKey, resolve},
     wire::{self, Join, Joined, close},
 };
 
@@ -149,13 +149,7 @@ fn invite_with(
 
 /// Uses the code to give its host names to `key`.
 pub async fn join(code: &Code, key: PeerKey, relay_ca_file: Option<&Path>) -> anyhow::Result<()> {
-    let mut addresses = Vec::new();
-    for name in &code.details.addresses {
-        match tokio::net::lookup_host(name).await {
-            Ok(found) => addresses.extend(found),
-            Err(error) => tracing::warn!(name, %error, "cannot resolve a gateway address"),
-        }
-    }
+    let addresses = resolve(&code.details.addresses).await;
     let relay_url = code.details.relay_url.as_ref();
     let relay = relay_url.map(|url| Relay {
         url,

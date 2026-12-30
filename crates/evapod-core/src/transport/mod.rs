@@ -10,6 +10,7 @@ mod relay;
 mod stream;
 
 use std::{
+    collections::BTreeSet,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
@@ -18,15 +19,15 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use futures_util::{Stream, StreamExt};
 use iroh::{
     EndpointAddr, NetReportConfig, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
     TransportAddr,
     dns::DnsResolver,
     endpoint::{
-        Builder, ConnectionError, IncomingAddr, PathList, PortmapperConfig, QuicTransportConfig,
-        VarInt, presets,
+        Builder, ConnectError, ConnectingError, ConnectionError, IncomingAddr, PathList,
+        PortmapperConfig, QuicTransportConfig, VarInt, presets,
     },
     tls::CaTlsConfig,
 };
@@ -40,6 +41,8 @@ use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
 };
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+use tracing::warn;
 
 use crate::{
     config::{Congestion, TransportSettings},
@@ -56,6 +59,11 @@ const MAX_VISITOR_STREAMS: u32 = 4_096;
 /// An agent opens one stream, to register. What it sent on more of them would wait in the gateway's
 /// memory, and nobody would read it.
 const MAX_AGENT_STREAMS: u32 = 1;
+
+/// How long a gateway may take to answer.
+const DIAL: Duration = Duration::from_secs(10);
+const LOOKUP: Duration = Duration::from_secs(5);
+const BLOCKED_UDP: &str = "https://github.com/cloudhal-dev/evapod#networks-that-block-udp";
 
 /// For a log filter. The relay's client calls it an error when a connection that has done its work is closed.
 pub const HARMLESS_ERRORS: &str = "iroh::socket::transports::relay=off";
@@ -237,15 +245,20 @@ impl Endpoint {
         addresses: impl IntoIterator<Item = SocketAddr>,
         relay: Option<&RelayUrl>,
     ) -> anyhow::Result<Connection> {
+        let addresses: BTreeSet<_> = addresses.into_iter().collect();
         let mut target = EndpointAddr::new(peer.0);
         target
             .addrs
-            .extend(addresses.into_iter().map(TransportAddr::Ip));
+            .extend(addresses.iter().copied().map(TransportAddr::Ip));
         if let Some(url) = relay {
             target = target.with_relay_url(url.0.clone());
         }
         anyhow::ensure!(!target.is_empty(), "no address of the gateway is known");
-        Ok(Connection(self.0.connect(target, wire::ALPN).await?))
+        match timeout(DIAL, self.0.connect(target, wire::ALPN)).await {
+            Ok(Ok(connection)) => Ok(Connection(connection)),
+            Ok(Err(error)) if !is_silence(&error) => Err(error.into()),
+            _ => bail!(no_answer(&addresses, relay)),
+        }
     }
 
     /// The next peer that dials, or `None` once the endpoint is closed. A UDP sender has proved its
@@ -266,6 +279,55 @@ impl Endpoint {
     /// after that.
     pub async fn close(&self) {
         self.0.close().await;
+    }
+}
+
+/// The addresses behind `host:port` pairs. One that cannot be resolved is left out.
+pub(crate) async fn resolve(names: &[String]) -> Vec<SocketAddr> {
+    let mut addresses = Vec::new();
+    for name in names {
+        match timeout(LOOKUP, tokio::net::lookup_host(name)).await {
+            Ok(Ok(found)) => addresses.extend(found),
+            Ok(Err(error)) => warn!(name, %error, "cannot resolve a gateway address"),
+            Err(_) => warn!(name, "the DNS does not answer for a gateway address"),
+        }
+    }
+    addresses
+}
+
+/// The limit for silence of the connection itself can come first, and means the same.
+fn is_silence(error: &ConnectError) -> bool {
+    matches!(
+        error,
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError {
+                source: ConnectionError::TimedOut,
+                ..
+            },
+            ..
+        } | ConnectError::Connection {
+            source: ConnectionError::TimedOut,
+            ..
+        }
+    )
+}
+
+/// A network that blocks UDP and a gateway that is not there look the same from here, so it names both.
+fn no_answer(addresses: &BTreeSet<SocketAddr>, relay: Option<&RelayUrl>) -> String {
+    let list: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+    let list = list.join(", ");
+    match relay {
+        None => format!(
+            "no answer over UDP from {list}. Either no gateway answers there: is the address right, does it run, and does its \
+             firewall let UDP in? Or this network blocks UDP: then the gateway needs [relay] in gateway.toml and this agent \
+             its relay_url, see {BLOCKED_UDP}"
+        ),
+        Some(url) if list.is_empty() => format!(
+            "no answer over the relay {url}: is the address right, and does the gateway run?"
+        ),
+        Some(url) => format!(
+            "no answer from {list} over UDP, and none over the relay {url}: are the addresses right, and does the gateway run?"
+        ),
     }
 }
 
@@ -530,6 +592,49 @@ mod tests {
         let mut bound = listen().await.unwrap().bound_addresses();
         bound.sort();
         assert_eq!(bound, [(Ipv4Addr::UNSPECIFIED, port).into(), address]);
+    }
+
+    /// What somebody reads whose gateway does not answer within a moment.
+    async fn silence(relay: Option<&str>) -> String {
+        // It takes what arrives and never answers, as a network that blocks UDP looks from inside.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let url: Option<RelayUrl> = relay.map(|url| url.parse().unwrap());
+        let relay = url.as_ref().map(|url| Relay { url, ca_file: None });
+        let settings = TransportSettings {
+            idle_timeout_ms: 300,
+            ..Default::default()
+        };
+        let agent = Endpoint::dialing(SecretKey::generate(), relay, &settings);
+        let agent = agent.await.unwrap();
+        let gateway = SecretKey::generate().public();
+        let dialed = agent.connect(gateway, [address], url.as_ref()).await;
+        let text = format!("{:#}", dialed.unwrap_err());
+        assert!(text.contains(&format!("from {address}")), "{text}");
+        text
+    }
+
+    #[tokio::test]
+    async fn silence_over_udp_names_both_causes_and_what_to_do() {
+        let text = silence(None).await;
+        for part in [
+            "Either no gateway answers there: is the address right",
+            "Or this network blocks UDP: then the gateway needs [relay] in gateway.toml and this agent its relay_url",
+            "#networks-that-block-udp",
+        ] {
+            assert!(text.contains(part), "{part:?} is not in {text:?}");
+        }
+    }
+
+    /// Who has a relay already would look for the fault in the wrong place.
+    #[tokio::test]
+    async fn silence_with_a_relay_does_not_advise_one() {
+        let text = silence(Some("https://127.0.0.1:1")).await;
+        assert!(
+            text.contains("none over the relay https://127.0.0.1:1"),
+            "{text}"
+        );
+        assert!(!text.contains("[relay]"), "{text}");
     }
 
     #[tokio::test]
