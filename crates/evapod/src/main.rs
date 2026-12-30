@@ -225,7 +225,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Check { config } => {
             let file = config.clone();
-            runtime()?.block_on(reload::aside(move || check(&file)))?;
+            runtime()?.block_on(reload::aside(move |_| check(&file)))?;
             writeln!(io::stdout(), "{} is valid", config.display()).or_else(stdout_error)?;
         }
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
@@ -407,12 +407,13 @@ async fn reload_on_signal(file: &Path, gateway: &Gateway) -> anyhow::Result<()> 
     {
         let mut hangup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
         while hangup.recv().await.is_some() {
-            let config = config::load::<GatewayConfig>(file);
+            let file = file.to_owned();
+            let config = reload::aside(move |_| config::load::<GatewayConfig>(&file)).await;
             match config.and_then(|config| gateway.allow(&config.agents)) {
                 Ok(()) => info!("read the list of agents again; everything else needs a restart"),
                 Err(error) => error!(
                     error = format!("{error:#}"),
-                    "the configuration is not valid, so nothing has changed"
+                    "the configuration was not taken, so nothing has changed"
                 ),
             }
         }

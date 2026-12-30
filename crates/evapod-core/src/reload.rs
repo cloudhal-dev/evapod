@@ -140,15 +140,18 @@ pub(crate) fn say_what_needs_a_restart(settings: &[&str]) {
 const READ: Duration = Duration::from_secs(10);
 
 /// Does something that reads files on a thread of its own. When a disk does not answer, that must stop neither the
-/// visitors nor the end of evapod.
+/// visitors nor the end of evapod. `work` can ask whether anybody still waits for it, before it leaves a trace.
 pub async fn aside<T: Send + 'static>(
-    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    work: impl FnOnce(&dyn Fn() -> bool) -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     let (send, done) = oneshot::channel();
     // Tokio would wait at the end for a thread of its own.
     thread::Builder::new()
         .name("files".into())
-        .spawn(move || send.send(work()).ok())
+        .spawn(move || {
+            let result = work(&|| !send.is_closed());
+            send.send(result).ok()
+        })
         .context("cannot start a thread")?;
     match timeout(READ, done).await {
         Ok(done) => done.context("reading the configuration has failed")?,
@@ -287,6 +290,24 @@ impl Change<Site> {
 mod tests {
     use super::*;
     use crate::config::{AcmeConfig, CertificateConfig};
+
+    /// The clock of this test goes on by itself as soon as there is nothing else to wait for.
+    #[tokio::test(start_paused = true)]
+    async fn what_takes_too_long_hears_that_nobody_waits_any_more() {
+        let (answers, disk) = std::sync::mpsc::channel::<()>();
+        let (says, heard) = std::sync::mpsc::channel();
+        let read = aside(move |is_wanted| {
+            says.send(is_wanted()).unwrap();
+            let _ = disk.recv();
+            says.send(is_wanted()).unwrap();
+            Ok(())
+        });
+        let error = read.await.unwrap_err().to_string();
+        assert!(error.contains("takes too long"), "{error}");
+        drop(answers);
+        assert!(heard.recv().unwrap());
+        assert!(!heard.recv().unwrap());
+    }
 
     #[tokio::test]
     async fn only_sites_that_are_there_order_certificates() {

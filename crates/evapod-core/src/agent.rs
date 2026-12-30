@@ -364,13 +364,15 @@ impl Agent {
     async fn read(&self, reload: &Reload) -> anyhow::Result<Read> {
         let (reload, now, before) = (reload.clone(), self.sites(), self.config.clone());
         let (key, relay_ca) = (self.endpoint.key(), self.relay_ca.clone());
-        reload::aside(move || {
+        reload::aside(move |is_wanted| {
             let config = reload.read()?;
             // First, because it leaves no trace when there is a mistake.
             reload::check(&config)?;
             let ConnectorConfig::Evapod(config) = config else {
                 bail!("another connector needs a restart");
             };
+            // The next step can make folders for certificates.
+            ensure!(is_wanted(), "it was read too late");
             let change = Change::of_tls_sites(&config.sites, &now)?;
             let mut needs_restart = before.differs_in(&config);
             let is_other_key = keys::load(&config.secret_key_file)?.public() != key;

@@ -12,6 +12,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -210,8 +211,12 @@ impl Keeper {
         let http = check(hostname, config)?;
         let folder = config.cache_dir.join(folder_name(&config.directory_url));
         create_private_folders(&folder)?;
-        write_private(&folder.join(format!("{hostname}.test")), b"")
-            .and_then(|()| Ok(fs::remove_file(folder.join(format!("{hostname}.test")))?))
+        // Two can try it at the same time, when one of them waited long for a disk.
+        static TRIES: AtomicUsize = AtomicUsize::new(0);
+        let number = TRIES.fetch_add(1, Ordering::Relaxed);
+        let test = folder.join(format!("{hostname}.{number}.test"));
+        write_private(&test, b"")
+            .and_then(|()| Ok(fs::remove_file(&test)?))
             .with_context(|| format!("no certificate can be kept in {}", folder.display()))?;
         Ok(Self {
             hostname: hostname.to_owned(),

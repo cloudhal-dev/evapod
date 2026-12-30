@@ -37,7 +37,11 @@ fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 /// Where the mistake is and what it is. The error itself quotes the whole line, and this goes into the log and the
 /// status: somebody may have named a file with a key.
 fn without_text(error: &toml::de::Error, text: &str) -> anyhow::Error {
-    let message = error.message();
+    let mut message = error.message().to_owned();
+    if let (Some(start), Some(end)) = (message.find(": string \""), message.rfind("\", expected "))
+    {
+        message.replace_range(start..=end, ": a text");
+    }
     let before = error.span().and_then(|span| text.get(..span.start));
     // For a field it may only know the section.
     match before.map(|before| before.matches('\n').count() + 1) {

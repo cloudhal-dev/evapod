@@ -289,7 +289,7 @@ impl Engine {
     /// it brings the visitors of all names to the same place.
     async fn read_again(&self, reload: &Reload) -> anyhow::Result<()> {
         let (reload, now) = (reload.clone(), self.sites());
-        let (config, change, contents) = reload::aside(move || {
+        let (config, change, contents) = reload::aside(move |_| {
             let config = reload.read()?;
             reload::check(&config)?;
             let ConnectorConfig::Cloudflare(config) = config else {

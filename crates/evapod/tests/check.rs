@@ -139,16 +139,26 @@ fn no_message_repeats_a_secret() {
         SecretKey::generate().to_hex(),
         good.replace("http://", "https://somebody:a-secret@"),
         good.replace("http://", "http://somebody:a-secret@"),
+        good.replace("3000", "3000/hook?token=a-secret"),
+        good.replace(
+            "\"key\"",
+            &format!("\"{}\"", SecretKey::generate().to_hex()),
+        ),
+        with("connections = \"a-secret\""),
         with("token = \"a-secret\""),
         with("a-secret"),
     ] {
         let (is_valid, said) = check(folder.path(), &text);
         assert!(!is_valid);
-        let is_told = said.contains("a-secret") || said.contains(text.trim());
-        assert!(!is_told, "{said}");
+        let of_key = |c: char| c.is_ascii_hexdigit();
+        let is_key = said.split(|c| !of_key(c)).any(|word| word.len() >= 64);
+        assert!(!is_key && !said.contains("a-secret"), "{said}");
     }
     let (_, said) = check(folder.path(), &with("token = 1"));
-    assert!(said.contains("from line 2 on: unknown field `token`"), "{said}");
+    assert!(
+        said.contains("from line 2 on: unknown field `token`"),
+        "{said}"
+    );
 }
 
 /// A disk that is away answers as little as this.

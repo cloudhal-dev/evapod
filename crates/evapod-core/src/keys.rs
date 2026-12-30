@@ -26,9 +26,29 @@ pub fn load(path: &Path) -> anyhow::Result<SecretKey> {
         .map_err(|_| anyhow::anyhow!("{} holds no valid key", path.display()))
 }
 
+/// Whether somebody has written the secret itself where the name of its file belongs. A key and a token are long and have
+/// none of the signs that names have.
+fn looks_like_a_secret(path: &Path) -> bool {
+    let is_long = |part: &str| {
+        part.len() >= 40
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+=".contains(c))
+    };
+    path.iter().any(|part| part.to_str().is_some_and(is_long))
+}
+
 /// Refuses a secret that other users of the machine can read.
 pub fn require_private(path: &Path) -> anyhow::Result<()> {
-    let metadata = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let metadata = fs::metadata(path).with_context(|| match looks_like_a_secret(path) {
+        // The message goes into the log and the status.
+        true => {
+            "cannot read a file with a very long name; the configuration takes the name of a file \
+                 there, and not the key or the token itself"
+                .into()
+        }
+        false => format!("cannot read {}", path.display()),
+    })?;
     #[cfg(unix)]
     {
         let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());

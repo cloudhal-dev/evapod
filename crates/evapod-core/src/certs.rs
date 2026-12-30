@@ -223,6 +223,8 @@ impl HostCertificate {
                 })
             }
             CertificateConfig::Acme(acme) => {
+                // Before the keeper reads it too: if somebody changes it in between, the next change notices.
+                let authority = read_authority(acme)?;
                 let shown = Arc::new(acme::Shown::default());
                 let keeper = acme::Keeper::new(hostname, acme, shown.clone())?;
                 Ok(Self {
@@ -231,7 +233,7 @@ impl HostCertificate {
                     source: Source::Acme(Acme {
                         check: for_checks(shown.clone()),
                         shown,
-                        authority: read_authority(acme)?,
+                        authority,
                         orders: Mutex::new(Orders::NotYet(keeper.into())),
                     }),
                     before: None,

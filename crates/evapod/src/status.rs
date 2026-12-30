@@ -229,7 +229,9 @@ fn of_certificate(name: &str, state: &CertificateState, how: &str, now: u64) -> 
             problem.as_deref().unwrap_or("nobody knows why")
         ),
         CertificateState::Ordered => "there is no certificate from the authority yet".into(),
-        CertificateState::Problem(problem) => format!("there is no certificate: {problem}"),
+        CertificateState::Problem(problem) => {
+            format!("there is no certificate from the authority: {problem}")
+        }
     };
     Some(Problem::of(name, what))
 }
@@ -374,7 +376,7 @@ fn certificate_state(state: &CertificateState, now: u64) -> String {
             }
         }
         CertificateState::Problem(problem) => {
-            format!("none yet; evapod tries again by itself: {problem}")
+            format!("none from the authority yet; evapod tries again by itself: {problem}")
         }
     }
 }
@@ -700,7 +702,7 @@ mod tests {
             "\n  An agent is stopping here. It finishes what is under way, and gets new visitors only when there is no other agent.\n",
             "for 59 s.\n",
             "\ngateway.example.com\n  the relay for agents whose network blocks UDP\n",
-            "  certificate: none yet; evapod tries again by itself: it points nowhere\n",
+            "  certificate: none from the authority yet; evapod tries again by itself: it points nowhere\n",
             "\n    gateway.example.com. CAA 0 issue \"ca.example\"\n",
             "\na.example, b.example\n",
             "  2 connections, direct, 192.0.2.1:443; post-quantum key exchange (X25519MLKEM768)\n",
