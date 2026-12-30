@@ -457,10 +457,12 @@ mod tests {
 
     use super::*;
 
+    const LONG: Duration = Duration::from_secs(3600);
+
     /// How long `wait` takes. The time is not real.
     async fn takes(wait: impl Future<Output = ()>) -> u64 {
         let start = Instant::now();
-        timeout(Duration::from_secs(3600), wait).await.unwrap();
+        timeout(LONG, wait).await.unwrap();
         start.elapsed().as_secs()
     }
 
@@ -547,6 +549,20 @@ mod tests {
         assert_eq!(takes(leaving.finished()).await, 0);
         drop((stream, stay));
         assert_eq!(leaving.under_way(), counts(0, 0, 0));
+    }
+
+    /// The gateway had no other agent for it, so it stays, but it keeps nobody.
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_does_not_wait_for_a_websocket_that_came_when_it_was_leaving() {
+        let leaving = Leaving::default();
+        leaving.begin();
+        let stay = leaving.arrives();
+        let request = stay.asks(false);
+        stay.switches();
+        drop(request);
+        stay.ends(std::future::pending()).await;
+        assert!(timeout(LONG, stay.socket_ends()).await.is_err());
+        assert_eq!(takes(leaving.finished()).await, 0);
     }
 
     #[tokio::test(start_paused = true)]

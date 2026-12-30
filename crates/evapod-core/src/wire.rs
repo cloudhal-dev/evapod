@@ -26,9 +26,9 @@ pub const MAX_CONNECTIONS: u8 = 16;
 pub mod close {
     pub const SHUTDOWN: u32 = 0;
     pub const UNKNOWN_KEY: u32 = 1;
-    /// The key has [`super::MAX_CONNECTIONS`] already, and none belongs to an older run.
+    /// The key has [`super::MAX_CONNECTIONS`] already, and none can make room.
     pub const TOO_MANY: u32 = 2;
-    /// A newer run of the same key needed the place.
+    /// Another run of the same key needed the place: a newer one, or this one was leaving.
     pub const PUSHED_ASIDE: u32 = 3;
     /// The key may now serve other host names than before. The agent should register again.
     pub const NAMES_CHANGED: u32 = 4;

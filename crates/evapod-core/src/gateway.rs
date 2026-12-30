@@ -2,11 +2,12 @@
 //! the agent registered for it. It has no certificate for the sites and cannot read the traffic.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -16,8 +17,9 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::watch,
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -33,7 +35,7 @@ use crate::{
     status::{self, GatewayReport, RelayReport, Report, ServingAgent},
     transport::{
         Closed, Connection, Endpoint, Incoming, PeerKey, RecvStream, Relay, RelayServer, SecretKey,
-        SendStream,
+        SendStream, Way,
     },
     wire::{
         self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close, reset,
@@ -48,6 +50,9 @@ const KEEP_ALIVE: TcpKeepalive = TcpKeepalive::new()
     .with_time(Duration::from_secs(60))
     .with_interval(Duration::from_secs(15))
     .with_retries(4);
+/// How long an agent may be leaving. It takes 30 seconds itself. Without this limit, somebody with a stolen key could
+/// stay for good and would look like an agent that stops.
+const LEAVING: Duration = Duration::from_secs(35);
 const WATCH_STATE: Duration = Duration::from_secs(1);
 /// Agent handshakes under way at once. More are refused, so a flood cannot pile them up, and one
 /// address cannot keep all agents out. Over the relay the key counts as the address. An agent begins up to
@@ -105,13 +110,25 @@ impl AllowList {
 struct Served {
     run: u64,
     connection: Connection,
-    /// All connections of the run have the same one.
-    leaves: Arc<AtomicBool>,
+    leaves: Leaves,
 }
+
+/// Since when a run leaves, if it does. All its connections have the same one.
+type Leaves = Arc<watch::Sender<Option<Instant>>>;
 
 impl Served {
     fn is_leaving(&self) -> bool {
-        self.leaves.load(Ordering::Relaxed)
+        self.leaves.borrow().is_some()
+    }
+
+    /// `has_relay` is whether this gateway has one.
+    fn standing(&self, has_relay: bool) -> Standing {
+        Standing {
+            run: self.run,
+            is_leaving: self.is_leaving(),
+            // The way is not always known.
+            by_relay: has_relay && !matches!(self.connection.way(), Some(Way::Direct(_))),
+        }
     }
 }
 
@@ -566,8 +583,9 @@ async fn forward_visitor(
         server_name: hello.server_name,
     }
     .encode();
+    let standing = |served: &Served| served.standing(shared.relay.is_some());
     loop {
-        candidates = order(candidates, |served| (served.run, served.is_leaving()), turn);
+        candidates = order(candidates, standing, turn);
         if candidates.is_empty() {
             break;
         }
@@ -580,7 +598,9 @@ async fn forward_visitor(
         if let Ok(Ok((mut send, recv))) = opened.await {
             // It may have begun to leave meanwhile. Nothing of the visitor has been read yet, so another one
             // can take the connection. If none does, this one comes back, as the last.
-            if agent.is_leaving() && candidates.iter().any(|other| !other.is_leaving()) {
+            let run = agent.run;
+            let is_better = |other: &Served| standing(other).rank(run) > Rank::Leaving;
+            if agent.is_leaving() && candidates.iter().any(is_better) {
                 send.reset(reset::NOT_NEEDED);
                 candidates.push(agent);
                 continue;
@@ -598,20 +618,62 @@ async fn forward_visitor(
     anyhow::bail!("no agent took the connection")
 }
 
-/// The order in which to try the connections of a host name. `run` says which run one belongs to, and
-/// whether that is leaving. Those of the newest run that is not leaving take turns at being first. Older runs
-/// come after it: an agent that was killed looks alive until its idle timeout. An older run stays older when it
-/// reconnects. Runs that leave come last.
-fn order<T>(candidates: Vec<T>, run: impl Fn(&T) -> (u64, bool), turn: usize) -> Vec<T> {
+/// What decides who gets a new visitor.
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    run: u64,
+    is_leaving: bool,
+    by_relay: bool,
+}
+
+/// Which connections come first, the best last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// The relay brings a key's packets only to the agent that came last. So as long as that is there, an older one
+    /// hears nothing, although it looks alive until its idle timeout.
+    Deaf,
+    Leaving,
+    Serving,
+}
+
+impl Standing {
+    /// `newest` is the newest run that is connected.
+    fn rank(self, newest: u64) -> Rank {
+        match self {
+            Self {
+                by_relay: true,
+                run,
+                ..
+            } if run < newest => Rank::Deaf,
+            Self {
+                is_leaving: true, ..
+            } => Rank::Leaving,
+            _ => Rank::Serving,
+        }
+    }
+}
+
+/// The order in which to try the connections of a host name. Those of the newest run that is not leaving take
+/// turns at being first. Older runs come after it: an agent that was killed looks alive until its idle timeout.
+/// An older run stays older when it reconnects.
+fn order<T>(candidates: Vec<T>, standing: impl Fn(&T) -> Standing, turn: usize) -> Vec<T> {
     // Asked once for each, because a run can begin to leave at any moment.
-    let candidates = candidates.into_iter().rev().map(|one| (run(&one), one));
-    let mut candidates: Vec<_> = candidates.collect();
-    let rank = |(run, is_leaving): (u64, bool)| (!is_leaving, run);
-    let Some(first) = candidates.iter().map(|(run, _)| rank(*run)).max() else {
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .map(|one| (standing(&one), one))
+        .collect();
+    let newest = candidates.iter().map(|(standing, _)| standing.run).max();
+    let rank = |standing: Standing| (standing.rank(newest.unwrap_or_default()), standing.run);
+    let ranked = candidates
+        .into_iter()
+        .rev()
+        .map(|(standing, one)| (rank(standing), one));
+    let mut candidates: Vec<_> = ranked.collect();
+    let Some(first) = candidates.iter().map(|(rank, _)| *rank).max() else {
         return Vec::new();
     };
-    candidates.sort_by_key(|(run, _)| (rank(*run) != first, run.1));
-    let same = candidates.iter().filter(|(run, _)| rank(*run) == first);
+    candidates.sort_by_key(|(rank, _)| (*rank != first, Reverse(rank.0)));
+    let same = candidates.iter().filter(|(rank, _)| *rank == first);
     let same = same.count();
     candidates[..same].rotate_left(turn % same);
     candidates.into_iter().map(|(_, one)| one).collect()
@@ -753,8 +815,7 @@ fn give_rights(
 struct Registration {
     shared: Arc<Shared>,
     connection: Connection,
-    /// As in [`Served`].
-    leaves: Arc<AtomicBool>,
+    leaves: Leaves,
 }
 
 impl Registration {
@@ -777,10 +838,10 @@ impl Registration {
             let too_many = (close::TOO_MANY, "this key has too many connections");
             let old = to_push_aside(&runs.collect::<Vec<_>>(), run).ok_or(too_many)?;
             let old = same_key[old].connection.clone();
-            warn!(agent = %old.peer().short(), "a newer run of an agent pushed an older one aside");
+            warn!(agent = %old.peer().short(), "another run of an agent took the place of this one");
             old.close(
                 close::PUSHED_ASIDE,
-                "a newer run of this key took the place",
+                "another run of this key took the place",
             );
             agents.remove(&old);
         }
@@ -821,6 +882,18 @@ impl Registration {
             let reason = "an agent opens one stream, and says no more on it than that it leaves";
             self.connection.close(close::UNEXPECTED, reason);
         };
+        let too_long = async {
+            let mut leaves = self.leaves.subscribe();
+            // The sender lives as long as `self`.
+            let since = leaves.wait_for(Option::is_some).await.map(|since| *since);
+            let since = since.ok().flatten().unwrap_or_else(Instant::now);
+            sleep(LEAVING.saturating_sub(since.elapsed())).await;
+            let reason = "it takes too long to leave";
+            warn!(agent = %agent.short(), "closing a connection of an agent: {reason}");
+            self.connection.close(close::UNEXPECTED, reason);
+            std::future::pending::<()>().await;
+        };
+        let mut too_long = std::pin::pin!(too_long);
         loop {
             let listen = async {
                 match &mut recv {
@@ -832,13 +905,19 @@ impl Registration {
                 reason = self.connection.closed() => return reason,
                 // What it sends there would wait in the memory, and nobody would read it.
                 Ok(_) = self.connection.accept() => unexpected(),
+                () = &mut too_long => {}
                 heard = listen => {
                     // The first answer counts: after an error the library calls it a normal end.
                     recv = None;
                     match heard {
                         Ok(None) => {
                             // It says so on each of its connections.
-                            if !self.leaves.swap(true, Ordering::Relaxed) {
+                            let is_first = self.leaves.send_if_modified(|since| {
+                                let is_first = since.is_none();
+                                since.get_or_insert_with(Instant::now);
+                                is_first
+                            });
+                            if is_first {
                                 info!(agent = %agent.short(), "an agent is leaving");
                             }
                             // Dropping it ends it, and that is the answer.
@@ -1096,8 +1175,12 @@ mod tests {
 
     /// The names of the connections in their order, when one of the runs leaves.
     fn tried(all: &[(u64, char)], leaving: Option<u64>, turn: usize) -> String {
-        let run = |(run, _): &(u64, char)| (*run, leaving == Some(*run));
-        let order = order(all.to_vec(), run, turn);
+        let standing = |(run, name): &(u64, char)| Standing {
+            run: *run,
+            is_leaving: leaving == Some(*run),
+            by_relay: name.is_uppercase(),
+        };
+        let order = order(all.to_vec(), standing, turn);
         order.into_iter().map(|(_, name)| name).collect()
     }
 
@@ -1110,6 +1193,17 @@ mod tests {
         // The only one goes on, and its connections take turns.
         assert_eq!(tried(&all[..2], Some(3), 0), "yx");
         assert_eq!(tried(&all[..2], Some(3), 1), "xy");
+    }
+
+    /// The relay brings nothing to it as long as the newer one is there, also when that leaves.
+    #[test]
+    fn an_older_run_behind_the_relay_comes_after_one_that_leaves() {
+        assert_eq!(tried(&[(1, 'A'), (2, 'B')], Some(2), 0), "BA");
+        assert_eq!(tried(&[(1, 'a'), (2, 'B')], Some(2), 0), "aB");
+        assert_eq!(tried(&[(1, 'A'), (2, 'b')], Some(1), 0), "bA");
+        // This is an update: the older one leaves, and the newer one hears.
+        assert_eq!(tried(&[(1, 'A'), (2, 'B')], Some(1), 0), "BA");
+        assert_eq!(tried(&[(1, 'A'), (2, 'B')], None, 0), "BA");
     }
 
     #[test]

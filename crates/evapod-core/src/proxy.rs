@@ -655,7 +655,6 @@ mod tests {
         read.expect("it does not end").unwrap();
         // It comes in pieces, and this is the last one.
         assert!(answer.ends_with("0\r\n\r\n"), "{answer}");
-        assert!(answer.contains("connection: close"), "{answer}");
     }
 
     #[test]

@@ -570,10 +570,11 @@ mod tests {
                 to_visitors_mbit: std::num::NonZeroU32::new(20),
                 from_visitors_mbit: None,
             },
-            leaves_after: None,
+            leaves_after: Some(3),
         });
         let text = in_words(&report, 100 + 2 * 3600 + 60);
         for part in [
+            "\nIt is stopping, and finishes what is under way first. Requests: 3\n",
             "The agent is NOT connected, for 2 h 1 min.\n",
             "The last problem: cannot reach the gateway in time\n",
             "  no connection\n",
@@ -660,11 +661,12 @@ mod tests {
                 hostnames: vec!["a.example".into(), "b.example".into()],
                 links: vec![link(), over_relay, unknown, link()],
                 runs: 2,
-                leaving_runs: 0,
+                leaving_runs: 1,
             }],
         });
         let text = in_words(&report, 59);
         for part in [
+            "\n  An agent is stopping here. It finishes what is under way, and gets new visitors only when there is no other agent.\n",
             "for 59 s.\n",
             "\ngateway.example.com\n  the relay for agents whose network blocks UDP\n",
             "  certificate: none yet; evapod tries again by itself: it points nowhere\n",

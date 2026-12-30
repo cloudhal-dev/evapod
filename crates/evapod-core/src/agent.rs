@@ -245,13 +245,9 @@ impl Agent {
     /// Keeps one of the connections.
     async fn keep_connected(&self) -> anyhow::Result<()> {
         let mut pause = FIRST_RETRY;
-        loop {
+        while !self.leaving().has_begun() {
             self.report(Status::Connecting, |_| {});
-            let connected = tokio::select! {
-                connected = self.connect() => connected,
-                () = self.leaving().begun() => return Ok(()),
-            };
-            let (is_refused, problem) = match connected {
+            let (is_refused, problem) = match self.connect().await {
                 Ok((connection, accepted, line)) => {
                     pause = FIRST_RETRY;
                     self.report(Status::Connected, |state| {
@@ -266,7 +262,7 @@ impl Agent {
                     });
                     if self.leaving().has_begun() {
                         warn!(%reason, "lost a connection to the gateway while leaving");
-                        return Ok(());
+                        break;
                     }
                     if is_closed_with(&reason, close::UNKNOWN_KEY) {
                         (true, REFUSED.into())
@@ -298,9 +294,10 @@ impl Agent {
             tokio::select! {
                 () = sleep(pause.min(longest)) => pause = (pause * 2).min(longest),
                 () = is_back => pause = FIRST_RETRY,
-                () = self.leaving().begun() => return Ok(()),
+                () = self.leaving().begun() => {}
             }
         }
+        Ok(())
     }
 
     /// Remembers why there is no connection. Returns the longest pause before the next try, or an error if
@@ -336,6 +333,8 @@ impl Agent {
             .endpoint
             .connect(self.gateway.id, addresses, self.gateway.relay_url.as_ref())
             .await?;
+        // Once it has registered, a visitor can be on the way here. So from then on it is finished.
+        ensure!(!self.leaving().has_begun(), "this agent is leaving");
         let answer = timeout(REGISTER, self.register(&connection)).await;
         let (answer, line) = match answer.context("it takes too long").flatten() {
             Ok(answer) => answer,
