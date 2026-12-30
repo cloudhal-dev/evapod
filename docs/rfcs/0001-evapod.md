@@ -2,7 +2,7 @@
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
   connector means for the rules and for the promise. Section 14 was accepted on 2026-12-30
-  and is built. Nothing is released.
+  and is built. Section 15 was accepted on the same day and is not built yet. Nothing is released.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -386,9 +386,7 @@ the other agent.
 
 ### 15. Changing the configuration of a running agent
 
-*Proposed on 2026-12-30, for [issue 33](https://github.com/cloudhal-dev/evapod/issues/33). Not accepted and not built yet.*
-
-Today a changed path needs a restart. That cuts every WebSocket, for a change that often concerns nobody who is connected.
+*Added on 2026-12-30.* Until now a changed path needs a restart. That cuts every WebSocket, for a change that often concerns nobody who is connected.
 
 **`SIGHUP` makes `evapod run` read its file again,** as the gateway does already. `systemctl reload` sends it.
 
