@@ -1039,6 +1039,8 @@ mod tests {
                 "id": gateway.id().to_string(),
                 "addresses": [gateway.quic_addresses()[0].to_string()],
             },
+            // One that is still being made when the agent stops can take three seconds to close.
+            "connections": 1,
             "site": [{
                 "hostname": "app.example.com",
                 "certificate": {
