@@ -110,6 +110,12 @@ impl SendStream {
         }
     }
 
+    /// Returns when the peer has everything that was sent, up to the end, or when it will not get more: it
+    /// reads no further, or the connection is gone. Before the direction ends it does not return.
+    pub fn confirmed(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.0.stopped().map(drop)
+    }
+
     /// Cuts the direction, so the peer does not take the end for a normal one. `code` is one of
     /// [`crate::wire::reset`].
     pub fn reset(&mut self, code: u32) {

@@ -2,7 +2,7 @@
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
   connector means for the rules and for the promise. Section 14 was accepted on 2026-12-30
-  and is not built yet. Nothing is released.
+  and is built. Nothing is released.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -329,7 +329,8 @@ a restart take the whole 30 seconds, and whoever came last is cut at the end, as
   time for the TLS handshake and 5 seconds after it, because browsers also open connections that they do not use.
 - A goodbye, until it is over: for HTTP/2 one round trip, and at most 5 seconds.
 - **Not** a WebSocket, and not a stream of events that a browser's `EventSource` has asked for (`GET` with `Accept: text/event-stream`). They have
-  no end to wait for, so one open page would make every stop take 30 seconds. When nothing else is left on a connection, the agent ends them. Browsers
+  no end to wait for, so one open page would make every stop take 30 seconds. When nothing else is left on a connection, the agent ends them. Those that begin on
+  a connection that came after the signal stay until the agent ends: no other agent was there for them, and they would only come back again and again. Browsers
   open such a stream again by themselves, and a page with a WebSocket has to be able to. Other answers without an end do count, such as a
   camera's picture.
 

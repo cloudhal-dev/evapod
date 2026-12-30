@@ -22,6 +22,39 @@ pub enum Status {
     Waiting,
 }
 
+/// Asks a connector to stop. Clones are the same.
+#[derive(Debug, Clone, Default)]
+pub struct Stop {
+    gently: CancellationToken,
+    at_once: CancellationToken,
+}
+
+impl Stop {
+    /// What is under way may be finished first.
+    pub fn gently(&self) {
+        self.gently.cancel();
+    }
+
+    /// Also after [`Stop::gently`]. The connector `cloudflare` has only one way to stop, which is the other one.
+    pub fn at_once(&self) {
+        self.at_once.cancel();
+        self.gently.cancel();
+    }
+
+    /// Returns when it shall stop in one way or the other.
+    pub async fn asked(&self) {
+        self.gently.cancelled().await;
+    }
+
+    pub async fn asked_at_once(&self) {
+        self.at_once.cancelled().await;
+    }
+
+    pub fn is_at_once(&self) -> bool {
+        self.at_once.is_cancelled()
+    }
+}
+
 /// A new way to connect is a new variant here, not a plug-in.
 #[derive(Debug)]
 pub enum Connector {
@@ -66,11 +99,7 @@ async fn when_away(mut status: watch::Receiver<Status>, say: impl Fn()) {
 
 impl Connector {
     /// Runs until `stop`, reconnecting or restarting as needed.
-    pub async fn run(
-        self,
-        status: watch::Sender<Status>,
-        stop: CancellationToken,
-    ) -> anyhow::Result<()> {
+    pub async fn run(self, status: watch::Sender<Status>, stop: Stop) -> anyhow::Result<()> {
         // What to do then is up to the person: evapod never moves by itself.
         let away = when_away(status.subscribe(), || {
             warn!(
@@ -85,16 +114,12 @@ impl Connector {
         }
     }
 
-    async fn run_quietly(
-        self,
-        status: watch::Sender<Status>,
-        stop: CancellationToken,
-    ) -> anyhow::Result<()> {
+    async fn run_quietly(self, status: watch::Sender<Status>, stop: Stop) -> anyhow::Result<()> {
         match self {
             Self::Evapod(config) => agent::run(config, status, stop).await,
             Self::Cloudflare(config) => {
                 let (guard, timing) = (cloudflared::this_program()?, Default::default());
-                cloudflared::run(config, guard, timing, status, stop).await
+                cloudflared::run(config, guard, timing, status, stop.gently).await
             }
         }
     }

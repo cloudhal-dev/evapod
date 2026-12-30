@@ -37,6 +37,7 @@ pub async fn run(
         stream.set_nodelay(true)?;
         let (proxy, site) = (proxy.clone(), site.clone());
         let visitor = Visitor::new(visitor.ip(), room.clone(), 0);
-        tokio::spawn(async move { proxy.serve(stream, visitor, site).await });
+        let stay = proxy.leaving().arrives();
+        tokio::spawn(async move { proxy.serve(stream, visitor, site, &stay).await });
     }
 }

@@ -28,7 +28,7 @@ runs out. [Section 5 of the RFC](rfcs/0001-evapod.md) says how a CAA record help
 | A second machine for the same names | stands by: the agent that started last serves alone | up to 25 that all serve |
 | The server in the middle fails | **your sites are down until it is back** | other servers take over |
 | Cloudflare fails | your sites are not affected, unless your DNS is there | your sites are down |
-| Stopping an agent | cuts the requests under way | lets them finish for up to 30 seconds |
+| Stopping an agent | [lets the requests under way finish](service.md#stopping-an-agent), for up to 30 seconds | lets them finish for up to 30 seconds |
 | UDP is blocked | needs `[relay]` at the gateway, then TCP on port 443 | changes to TCP on port 7844 by itself |
 
 A second agent of evapod that stands by, with the same key on one machine (`lab/standby.sh`, a new visitor every 20 ms):
@@ -67,7 +67,8 @@ From this comparison, in the order of what harms somebody most who depends on ev
 4. `evapod status` as an alarm: an error when a certificate runs out, a site has no agent, or the DNS leads elsewhere. A line in the
    log when a web server fails. *[Done](service.md#being-told-when-something-is-wrong).*
 5. A clear sentence when UDP is blocked and the gateway has no relay. *Done; it names both possible causes.*
-6. An agent that lets requests finish when it stops, and that reads its rules again without a pause.
+6. An agent that lets requests finish when it stops. *[Done](service.md#stopping-an-agent).*
+7. An agent that reads its rules again without a pause.
 
 After it: a link or a login for permanent sites, web servers with `https://`, one agent at two gateways, and getting the
 certificate before the name moves.

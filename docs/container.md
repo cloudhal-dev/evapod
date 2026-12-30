@@ -103,7 +103,9 @@ docker compose exec evapod evapod status my-agent/agent.toml
   ```
 
 - **What to keep a copy of** is the same: the folder with the keys.
-- An update is `docker compose pull` and `docker compose up -d`. It cuts the connections, as a restart does.
+- An update is `docker compose pull` and `docker compose up -d`. An agent first [finishes what is under
+  way](service.md#stopping-an-agent), and a gateway cuts all connections. Keep `stop_grace_period`: without it Docker gives an agent only 10
+  seconds.
 
 `lab/container.sh <image>` starts a gateway and an agent with these settings and lets visitors come over IPv4 and IPv6, before each release.
 The compose files and the line for cron we tried by hand. All of it with Docker on Linux only, not with Podman or Kubernetes.

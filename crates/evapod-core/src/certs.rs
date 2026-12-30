@@ -183,6 +183,13 @@ impl HostCertificate {
         }
     }
 
+    /// Orders none and renews none from now on. What is there stays.
+    pub fn stop_orders(&self) {
+        if let Some(acme) = self.acme() {
+            acme.task.abort();
+        }
+    }
+
     fn acme(&self) -> Option<&Acme> {
         match &self.source {
             Source::Files { .. } => None,

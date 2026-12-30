@@ -91,7 +91,9 @@ pub async fn splice(
                     // The agent answered without reading everything, for example with a 413. The
                     // answer may still be on its way down.
                     Err(WriteError::Stopped) => return Ok(()),
-                    Err(error) => return Err(error.into()),
+                    // The agent has gone. What it sent before may still wait here for a slow visitor, and
+                    // whether that is all of it shows on the way down.
+                    Err(WriteError::Ended(_)) => return Ok(()),
                 }
             }
             send.finish()?;
