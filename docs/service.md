@@ -99,6 +99,38 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.cloudhal-dev.ev
 It starts with the Mac, before anybody logs in. If the disk is encrypted with FileVault, somebody has to type the password
 after each restart first. A Mac that sleeps serves nobody.
 
+## When the gateway does not allow an agent any more
+
+After `evapod gateway revoke`, `evapod run` in a terminal ends and says why. The services go on: they ask the gateway again every
+five minutes, and `evapod status` says what is wrong. There are two ways back.
+
+- **The owner of the gateway allows the same key again,** with an `[[agent]]` section in `gateway.toml` and `sudo systemctl reload
+  evapod-gateway`. Then the agent is back within five minutes, or at once if you restart its service.
+- **The owner makes a new code.** It works with a new folder, because the agent gets a new key. On Linux, stop the service, put the old folder
+  aside and join. The certificate and its CAA record stay as they are if you copy `acme`:
+
+  ```bash
+  sudo systemctl stop evapod-agent@my-agent && sudo mv /var/lib/evapod/my-agent /var/lib/evapod/my-agent-old
+  ```
+
+  ```bash
+  sudo -u evapod evapod join - http://127.0.0.1:3000 /var/lib/evapod/my-agent
+  ```
+
+  ```bash
+  sudo cp -a /var/lib/evapod/my-agent-old/acme /var/lib/evapod/my-agent/
+  ```
+
+  If you had changed the rules in `agent.toml`, copy them too. Then start the service:
+
+  ```bash
+  sudo systemctl start evapod-agent@my-agent
+  ```
+
+  For [`evapod share`](../README.md#showing-a-page-for-an-hour) it is the same: move its folder away and use the new code.
+
+If the folder was stolen, do not copy `acme`: see [below](#what-to-keep-a-copy-of).
+
 ## Being told when something is wrong
 
 evapod sends no messages, but `evapod status` ends with an error when something needs a person, and says what:

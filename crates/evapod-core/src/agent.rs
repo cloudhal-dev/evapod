@@ -32,6 +32,10 @@ const REGISTER: Duration = Duration::from_secs(10);
 const HEADER: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LONGEST_RETRY: Duration = Duration::from_secs(5);
+/// The same words for a key that was never known, so nobody learns more than that.
+const REFUSED: &str = "the gateway does not allow this agent's key. If it should, its owner has to give you a new code, \
+    and you use it with a new folder: \
+    https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#when-the-gateway-does-not-allow-an-agent-any-more";
 
 /// Serves the sites until `stop`. It returns early only for an error that retrying cannot fix.
 pub async fn run(
@@ -68,6 +72,7 @@ pub async fn run(
         limits: config.bandwidth,
         bandwidth: Bandwidth::new(&config.bandwidth),
         // A later start has a higher number, as far as the clock is right.
+        ask_again_after: config.ask_again_after,
         run: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
         state: Mutex::new(State {
             links: Vec::new(),
@@ -97,6 +102,7 @@ struct Agent {
     bandwidth: Bandwidth,
     waiting_room: Arc<WaitingRoom>,
     stream_window: u32,
+    ask_again_after: Option<Duration>,
     run: u64,
     state: Mutex<State>,
     status: watch::Sender<Status>,
@@ -178,7 +184,10 @@ impl Agent {
                     self.report(Status::Waiting, |state| {
                         state.links.retain(|(link, _)| link.id() != connection.id());
                     });
-                    let problem = if is_closed_with(&reason, close::PUSHED_ASIDE) {
+                    let problem = if is_closed_with(&reason, close::UNKNOWN_KEY) {
+                        retry = self.refused()?;
+                        REFUSED.into()
+                    } else if is_closed_with(&reason, close::PUSHED_ASIDE) {
                         let problem = "another agent with this key is running, and it is newer";
                         error!("{problem}");
                         problem.into()
@@ -186,16 +195,18 @@ impl Agent {
                         warn!(%reason, "lost a connection to the gateway");
                         format!("lost a connection to the gateway: {reason}")
                     };
-                    stop_if_refused(&reason)?;
                     problem
                 }
                 Err(error) => {
-                    if let Some(reason) = error.downcast_ref::<Closed>() {
-                        stop_if_refused(reason)?;
+                    let reason = error.downcast_ref::<Closed>();
+                    if reason.is_some_and(|reason| is_closed_with(reason, close::UNKNOWN_KEY)) {
+                        retry = self.refused()?;
+                        REFUSED.into()
+                    } else {
+                        let error = format!("{error:#}");
+                        warn!(error, "cannot reach the gateway");
+                        format!("cannot reach the gateway: {error}")
                     }
-                    let error = format!("{error:#}");
-                    warn!(error, "cannot reach the gateway");
-                    format!("cannot reach the gateway: {error}")
                 }
             };
             self.report(Status::Waiting, |state| {
@@ -204,6 +215,22 @@ impl Agent {
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(LONGEST_RETRY);
         }
+    }
+
+    /// Trying again soon cannot help a key that is not on the gateway's list. Returns when to ask again, or an
+    /// error if nobody wants that.
+    fn refused(&self) -> anyhow::Result<Duration> {
+        let wait = self.ask_again_after.context(REFUSED)?;
+        let mut state = self.state.lock().expect("no panic while held");
+        // Each connection hears it, each time. Once is enough for the log.
+        if state.problem.as_deref() != Some(REFUSED) {
+            error!(
+                "{REFUSED} evapod asks again every {} seconds.",
+                wait.as_secs()
+            );
+            state.problem = Some(REFUSED.into());
+        }
+        Ok(wait)
     }
 
     /// Returns the host names that the gateway accepted, too.
@@ -275,15 +302,6 @@ impl Agent {
             }
         }
     }
-}
-
-/// Trying again cannot help a key that is not on the gateway's list.
-fn stop_if_refused(reason: &Closed) -> anyhow::Result<()> {
-    ensure!(
-        !is_closed_with(reason, close::UNKNOWN_KEY),
-        "the gateway does not allow this agent's key"
-    );
-    Ok(())
 }
 
 fn is_closed_with(reason: &Closed, wanted: u32) -> bool {

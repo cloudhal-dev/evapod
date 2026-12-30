@@ -234,6 +234,7 @@ impl Lab {
                 }],
                 shared: None,
             }],
+            ask_again_after: None,
         }
     }
 
@@ -445,6 +446,50 @@ async fn an_unknown_key_is_refused_for_good() {
     let result = timeout(PATIENCE, agent.task).await.unwrap().unwrap();
     assert!(result.unwrap_err().to_string().contains("does not allow"));
     assert!(gateway.served().is_empty());
+    gateway.shutdown().await;
+}
+
+/// A service would start it again and again, so there it stays and asks now and then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_agent_that_keeps_trying_comes_back_with_its_right() {
+    let lab = Lab::new().await;
+    let config = lab.gateway_config();
+    let allowed = config.agents.clone();
+    let gateway = Gateway::start(config).await.unwrap();
+    let run = async |ask_again_after| {
+        let mut config = lab.agent_config(&gateway);
+        config.ask_again_after = Some(ask_again_after);
+        let mut agent = lab.run_agent(config);
+        agent.until(Status::Connected).await;
+        gateway.allow(&[]).unwrap();
+        let told = async {
+            loop {
+                if let Ok(Report::Agent(report)) = ask(&lab, "agent.key").await
+                    && report.links.is_empty()
+                    && let Some(problem) = report.health.problem
+                    && problem.contains("a new code")
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(PATIENCE, told).await.unwrap();
+        gateway.allow(&allowed).unwrap();
+        agent
+    };
+
+    // It does not ask before its time.
+    let agent = run(Duration::from_secs(3600)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(gateway.served().is_empty());
+    agent.stop().await;
+
+    let mut agent = run(Duration::from_millis(300)).await;
+    agent.until(Status::Connected).await;
+    let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+    assert_eq!(visit.await.unwrap().0, StatusCode::OK);
+    agent.stop().await;
     gateway.shutdown().await;
 }
 

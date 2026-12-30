@@ -5,6 +5,9 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 
 ## Unreleased
 
+- `evapod run --keep-trying`, for services: an agent that the gateway does not allow any more asks again every five minutes, instead of being started again
+  every ten seconds. The message says [how it comes
+  back](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#when-the-gateway-does-not-allow-an-agent-any-more).
 - When a gateway does not answer over UDP, `evapod run`, `join` and `status` say what the reasons can be and what to do.
 - `evapod status` on a gateway says `way not known` where it said `looking for a way` for good, although the connection worked.
 - With the least `waiting_bytes` that there can be, a visitor alone who sends a large upload over HTTP/2 is no longer cut off.

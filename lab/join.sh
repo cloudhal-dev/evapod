@@ -56,5 +56,10 @@ evapod gateway revoke "$RUN/gateway.toml" $SITE; expect "revoke" 0 $?
 start=$(now_ms); wait $AGENT_PID; expect "the agent ends" 1 $?
 echo "the agent ended $(($(now_ms) - start)) ms after the command"
 expect "a visitor after that" 000 "$(visit)"
+"$BIN/evapod" run --keep-trying "$RUN/agent.toml" 2>"$RUN/agent.log" &
+AGENT_PID=$!; wait_for "$RUN/agent.log" "asks again"
+sleep 1; kill -0 $AGENT_PID; expect "a service stays and asks again later" 0 $?
+expect "it says so once" 1 "$(grep -c "asks again" "$RUN/agent.log")"
+evapod status --no-dns "$RUN/agent.toml" 2>&1 | grep -q "a new code"; expect "the status says what helps" 0 $?
 evapod gateway revoke "$RUN/gateway.toml" $SITE; expect "nobody left to revoke" 1 $?
 exit $failed

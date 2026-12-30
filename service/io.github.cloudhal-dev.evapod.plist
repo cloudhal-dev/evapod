@@ -9,6 +9,7 @@
   <array>
     <string>/usr/local/bin/evapod</string>
     <string>run</string>
+    <string>--keep-trying</string>
     <string>/usr/local/var/evapod/my-agent/agent.toml</string>
   </array>
   <!-- Your name here. Without it, evapod runs as root. -->

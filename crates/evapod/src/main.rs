@@ -16,7 +16,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use evapod_core::{
     cloudflared::guard,
-    config::{self, AgentConfig, GatewayConfig},
+    config::{self, AgentConfig, ConnectorConfig, GatewayConfig},
     connector::{Connector, Status},
     gateway::Gateway,
     join, keys,
@@ -29,6 +29,9 @@ use tokio::{signal, sync::watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// Often enough for somebody who gives a right back, and seldom enough for the log and the gateway.
+const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 /// A tunnel with your own gateway (early development, not for use).
 #[derive(Parser)]
@@ -61,7 +64,13 @@ enum Command {
         folder: PathBuf,
     },
     /// On your machine: serve the sites in the configuration
-    Run { config: PathBuf },
+    Run {
+        /// When the gateway does not allow this agent any more, ask again every five minutes instead of ending. For services.
+        /// It changes nothing for the engine cloudflare
+        #[arg(long)]
+        keep_trying: bool,
+        config: PathBuf,
+    },
     /// On your machine: show a local port to others until you press Ctrl-C
     ///
     /// It prints a link, and only those who have it can see the page. The next time the address is the same and
@@ -181,8 +190,15 @@ fn main() -> anyhow::Result<()> {
             origin,
             folder,
         } => runtime()?.block_on(join(&typed(code)?, &origin, &folder))?,
-        Command::Run { config } => {
-            runtime()?.block_on(run(config::load(&config)?, std::future::pending()))?;
+        Command::Run {
+            keep_trying,
+            config,
+        } => {
+            let mut config: AgentConfig = config::load(&config)?;
+            if keep_trying && let ConnectorConfig::Evapod(config) = &mut config.connector {
+                config.ask_again_after = Some(ASK_AGAIN);
+            }
+            runtime()?.block_on(run(config, std::future::pending()))?;
         }
         Command::Share {
             what,
