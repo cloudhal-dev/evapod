@@ -40,7 +40,8 @@ You need it on the server and on your own machine. [Releasing](docs/releasing.md
 ## Setting up a site
 
 We have done this once ourselves over the internet, with a real certificate from Let's Encrypt and a real browser
-([results](docs/internet-2026-12.md)). Nobody else has tried it yet.
+([results](docs/internet-2026-12.md)). An AI agent has set one up with these pages alone, on a test network. No other person has
+tried it yet.
 
 **Before you begin:** everybody can open this site, and there is no login in front of it. The certificate makes the name public, and
 strangers' programs come within seconds and ask for files such as `.env`. Do not put a development server there. Your web server sees all
@@ -102,14 +103,14 @@ Others can see the commands that you run.
 
 The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and renews it by itself. It makes an
 account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
-for you. It waits until the name leads to it, because failed orders count against limits. If it cannot see that for
-ten minutes, it tries all the same, and then once a day.
+for you. It waits until the name leads to it, because failed orders count against limits. If there is a record
+and it cannot see for ten minutes that it leads there, it tries all the same, and then once a day.
 
 Ctrl-C stops them, and neither starts again with the machine. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
 back when a machine restarts, and says what to keep a copy of. [In containers](docs/container.md) says how it goes with Docker.
 
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
-record points to the gateway, and whether your web server answered the last visitors:
+record points to the gateway, and whether your web server took the last visitors:
 
 ```bash
 evapod status my-agent/agent.toml
@@ -309,4 +310,4 @@ two more that type the commands of a person. Some scripts in `lab/` need macOS, 
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE). evapod does not belong to Cloudflare, Let's Encrypt or the makers of iroh, and none of them has a part in it.
+Apache-2.0, see [LICENSE](LICENSE). evapod does not belong to Cloudflare, Let's Encrypt or the makers of iroh, and none of them is involved in it.

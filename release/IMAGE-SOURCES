@@ -7,4 +7,4 @@ glibc (LGPL-2.1 or later), libgcc from GCC 14 (GPL-3 with the GCC Runtime Librar
 
 Debian keeps the source of every version: https://snapshot.debian.org/package/<source>/<version>/
 For example https://snapshot.debian.org/package/glibc/2.41-12+deb13u6/
-If you do not get it there, open an issue at https://github.com/cloudhal-dev/evapod/issues and we send it to you.
+If you do not get it there, open an issue at https://github.com/cloudhal-dev/evapod/issues and we help you to get it.
