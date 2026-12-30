@@ -1,0 +1,124 @@
+---
+// What a visitor's request passes on its way, and who can read it there.
+const stations = [
+  { name: 'A visitor', what: 'opens https://app.example.com', reads: true },
+  { name: 'Your gateway', what: 'evapod gateway, on a server with a public address', reads: false },
+  { name: 'Your machine', what: 'evapod run, next to your web server', reads: true },
+];
+---
+
+<figure class="way not-content">
+  <ol>
+    {
+      stations.map(({ name, what, reads }) => (
+        <li class:list={{ reads }}>
+          <strong>{name}</strong>
+          <span>{what}</span>
+          <em>{reads ? 'reads the page' : 'reads only the host name'}</em>
+        </li>
+      ))
+    }
+  </ol>
+  <figcaption>
+    Your machine dials out to the gateway, so no port is open at home. The certificate is on your machine. The gateway sees who
+    connects, to which name, when and how much.
+  </figcaption>
+</figure>
+
+<style>
+  .way {
+    margin: 0 0 2.5rem;
+  }
+  ol {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-block: 1px solid var(--sl-color-gray-5);
+  }
+  li {
+    position: relative;
+    display: grid;
+    align-content: start;
+    gap: 0.35rem;
+    padding: 3.25rem 1.25rem 1.5rem;
+    color: var(--sl-color-gray-2);
+    font-size: var(--sl-text-sm);
+    line-height: 1.45;
+  }
+  strong {
+    color: var(--sl-color-white);
+    font-size: var(--sl-text-lg);
+  }
+  em {
+    font-style: normal;
+    color: var(--sl-color-text-accent);
+    font-weight: 600;
+  }
+  /* The encrypted connection is one line through all three. */
+  li::before {
+    content: '';
+    position: absolute;
+    top: 1.75rem;
+    left: 0;
+    right: 0;
+    border-top: 3px solid var(--sl-color-accent);
+  }
+  li:first-child::before {
+    left: 1.25rem;
+  }
+  li:last-child::before {
+    right: calc(100% - 2rem);
+  }
+  li::after {
+    content: '';
+    position: absolute;
+    top: calc(1.75rem - 0.5rem);
+    left: 1.25rem;
+    width: 1.2rem;
+    height: 1.2rem;
+    border: 3px solid var(--sl-color-accent);
+    border-radius: 50%;
+    background: var(--sl-color-bg);
+  }
+  .reads::after {
+    background: var(--sl-color-accent);
+  }
+  figcaption {
+    margin-top: 1rem;
+    color: var(--sl-color-gray-2);
+    font-size: var(--sl-text-sm);
+    max-width: 46rem;
+  }
+  @media (max-width: 45rem) {
+    ol {
+      grid-template-columns: minmax(0, 1fr);
+      padding-block: 0.75rem;
+    }
+    li {
+      padding: 0.75rem 0 0.75rem 2.5rem;
+    }
+    li::before,
+    li:first-child::before,
+    li:last-child::before {
+      top: 0;
+      bottom: 0;
+      left: 0.5rem;
+      right: auto;
+      border-top: 0;
+      border-left: 3px solid var(--sl-color-accent);
+    }
+    li:first-child::before {
+      top: 1.25rem;
+    }
+    li:last-child::before {
+      bottom: calc(100% - 1.25rem);
+    }
+    li::after {
+      top: 0.9rem;
+      left: 0;
+    }
+  }
+</style>

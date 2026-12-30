@@ -19,6 +19,14 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 5 }
     commit-message: { prefix: chore }
+  # What makes the site. None of it is part of evapod.
+  - package-ecosystem: npm
+    directory: /site
+    schedule: { interval: weekly }
+    cooldown: { default-days: 5 }
+    commit-message: { prefix: chore }
+    groups:
+      site: { patterns: ["*"] }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
