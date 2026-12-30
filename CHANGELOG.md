@@ -6,6 +6,7 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 ## Unreleased
 
 - When a gateway does not answer over UDP, `evapod run`, `join` and `status` say what the reasons can be and what to do.
+- `evapod status` on a gateway says `way not known` where it said `looking for a way` for good, although the connection worked.
 - With the least `waiting_bytes` that there can be, a visitor alone who sends a large upload over HTTP/2 is no longer cut off.
 - `quic_listen = "[::]:443"` takes agents over IPv4 and IPv6, as `listen` does for visitors. Before, it took IPv6 only.
 - `evapod status`, `evapod gateway agents` and `evapod completions` no longer panic when a pipe closes early.

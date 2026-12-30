@@ -417,7 +417,9 @@ impl Connection {
             .filter_map(|paths| std::future::ready(selected(&paths)))
     }
 
-    /// The way the packets take now.
+    /// The way the packets take now. `None` until one is chosen. On the side that accepted the connection it
+    /// can stay `None` although data passes: iroh 1.7 misses a change of the way that comes before it has
+    /// taken note of the connection. The side that dialled makes the changes and always knows.
     pub fn way(&self) -> Option<Way> {
         selected(&self.0.paths())
     }

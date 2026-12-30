@@ -122,7 +122,7 @@ pub struct VisitorCounts {
 /// One connection between an agent and a gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
-    /// `None` while no way is chosen yet.
+    /// `None` when it is not known, see [`Connection::way`].
     pub way: Option<String>,
     /// What the two sides agreed on, read from the connection.
     pub key_exchange: Option<String>,

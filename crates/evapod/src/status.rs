@@ -415,7 +415,7 @@ fn links(text: &mut String, links: &[Link]) -> std::fmt::Result {
         } else {
             "connections"
         };
-        let way = link.way.as_deref().unwrap_or("looking for a way");
+        let way = link.way.as_deref().unwrap_or("way not known");
         let kind = if link.post_quantum {
             "post-quantum"
         } else {
@@ -628,6 +628,10 @@ mod tests {
             way: Some("over the relay https://relay.example.com/".into()),
             ..link()
         };
+        let unknown = Link {
+            way: None,
+            ..link()
+        };
         let report = Report::Gateway(GatewayReport {
             key: KEY.parse().unwrap(),
             since: 0,
@@ -640,7 +644,7 @@ mod tests {
             agents: vec![ServingAgent {
                 key: KEY.parse().unwrap(),
                 hostnames: vec!["a.example".into(), "b.example".into()],
-                links: vec![link(), over_relay, link()],
+                links: vec![link(), over_relay, unknown, link()],
                 runs: 2,
             }],
         });
@@ -653,6 +657,7 @@ mod tests {
             "\na.example, b.example\n",
             "  2 connections, direct, 192.0.2.1:443; post-quantum key exchange (X25519MLKEM768)\n",
             "  1 connection, over the relay",
+            "  1 connection, way not known; post-quantum",
             "a stolen key too",
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");

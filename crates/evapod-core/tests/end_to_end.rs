@@ -863,10 +863,9 @@ async fn both_sides_tell_how_they_are_doing() {
             if let (Ok(Report::Agent(a)), Ok(Report::Gateway(g))) = (a, g)
                 && a.links.len() == 4
                 && g.agents[0].links.len() == 4
-                && a.links
-                    .iter()
-                    .chain(&g.agents[0].links)
-                    .all(|link| link.way.is_some())
+                && a.links.iter().all(|link| link.way.is_some())
+                // The gateway may not know all of them: see `Connection::way`.
+                && g.agents[0].links.iter().any(|link| link.way.is_some())
                 && (a.visitors.now, g.visitors) == (0, 0)
             {
                 return (a, g);
@@ -891,8 +890,9 @@ async fn both_sides_tell_how_they_are_doing() {
     for link in a.links.iter().chain(&g.agents[0].links) {
         assert!(link.post_quantum, "{link:?}");
         // Not always over loopback: the two can also find each other's address in the local network.
+        let way = link.way.as_deref();
         assert!(
-            link.way.as_ref().unwrap().starts_with("direct, "),
+            way.is_none_or(|way| way.starts_with("direct, ")),
             "{link:?}"
         );
     }
