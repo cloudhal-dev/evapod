@@ -46,7 +46,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::watch,
     task::JoinHandle,
@@ -1484,8 +1484,9 @@ async fn visitors_left(lab: &Lab, wanted: usize) {
 }
 
 /// For visitors that did not read when they were cut off. When both sides are on one Mac, about one in five never
-/// hears of it, also with plain sockets and without evapod. On Linux everybody does. Whoever says something hears it.
-async fn says_something(visitor: &mut TlsStream<TcpStream>) {
+/// hears of it, also with plain sockets and without evapod. On Linux everybody does. Whoever says something
+/// afterwards hears it.
+async fn says_something(visitor: &mut (impl AsyncWrite + Unpin)) {
     // An error is the news already.
     let _ = visitor.write_all(b"\r\n").await;
     let _ = visitor.flush().await;
@@ -1493,7 +1494,7 @@ async fn says_something(visitor: &mut TlsStream<TcpStream>) {
 
 /// Reads until the end or an error, and counts. Only standing still takes too long: a slow machine needs more
 /// than a minute for [`LARGE`].
-async fn read_on(visitor: &mut TlsStream<TcpStream>) -> (usize, std::io::Result<()>) {
+async fn read_on(visitor: &mut (impl AsyncRead + Unpin)) -> (usize, std::io::Result<()>) {
     let (mut received, mut buffer) = (0, vec![0; 64 << 10]);
     loop {
         let read = timeout(PATIENCE, visitor.read(&mut buffer)).await;
@@ -2270,7 +2271,7 @@ async fn the_only_agent_takes_visitors_while_it_leaves_and_ends_after_30_seconds
     let mut agent = lab.run_agent(lab.agent_config(&gateway));
     agent.until(Status::Connected).await;
     let address = gateway.visitor_address();
-    let (mut stuck, _) = begin(&lab, address, "GET /public/large HTTP/1.1\r\n").await;
+    let (stuck, _) = begin(&lab, address, "GET /public/large HTTP/1.1\r\n").await;
 
     agent.stop.gently();
     let start = std::time::Instant::now();
@@ -2307,8 +2308,18 @@ async fn the_only_agent_takes_visitors_while_it_leaves_and_ends_after_30_seconds
     agent.ended().await;
     let took = start.elapsed().as_secs_f64();
     assert!((29.0..35.0).contains(&took), "{took} s");
-    says_something(&mut stuck).await;
-    let (received, end) = read_on(&mut stuck).await;
+    drop((events, socket, other));
+    // It still gets what the gateway has, and is cut off after that.
+    let (mut reads, mut writes) = tokio::io::split(stuck);
+    let speaks_after_the_cut = async {
+        visitors_left(&lab, 0).await;
+        says_something(&mut writes).await;
+        std::future::pending::<Infallible>().await
+    };
+    let (received, end) = tokio::select! {
+        read = read_on(&mut reads) => read,
+        never = speaks_after_the_cut => match never {},
+    };
     assert!(end.is_err(), "a cut must not look like a normal end");
     assert!(received < LARGE, "{received} bytes");
     gateway.shutdown().await;
