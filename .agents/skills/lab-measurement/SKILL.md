@@ -17,6 +17,7 @@ cargo build -p evapod -p evapod-lab           # quicker, for behaviour and never
 BIN=$PWD/target/debug bash lab/join.sh
 ```
 
+- `commands.sh` runs `function.sh`, `join.sh` and `page.sh`, and shows the logs when one fails. CI does it for each pull request.
 - `hosts.sh`, `recovery.sh`, `standby.sh` and `function.sh` with `refused` or `dropped` need a Mac, and say so elsewhere.
 - Loopback says nothing about distance, lost packets or a real network. `lab/linux-distance.sh` adds them, and needs Docker on
   Linux. What works on loopback is not yet proven over the internet.

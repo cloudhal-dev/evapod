@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -24,7 +24,6 @@ use hyper::{
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::conn::auto,
 };
 use socket2::SockRef;
 use tokio::{
@@ -143,6 +142,26 @@ impl Drop for Busy {
     }
 }
 
+/// Serves a connection until it ends, or says goodbye once `idle` returns.
+async fn serve_until_idle<C>(
+    connection: C,
+    idle: impl Future<Output = ()>,
+    say_goodbye: impl FnOnce(Pin<&mut C>),
+) -> anyhow::Result<()>
+where
+    C: Future<Output = hyper::Result<()>>,
+{
+    let mut connection = pin!(connection);
+    tokio::select! {
+        served = connection.as_mut() => return served.map_err(Into::into),
+        () = idle => {}
+    }
+    say_goodbye(connection.as_mut());
+    // A visitor who answers nothing any more would otherwise stay.
+    let _ = timeout(GOODBYE, connection).await;
+    Ok(())
+}
+
 /// Returns when there has been no request for a while.
 async fn idle(mut requests: watch::Receiver<usize>) {
     loop {
@@ -247,25 +266,7 @@ impl Proxy {
             self.counts.post_quantum.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Not by looking at the first bytes: nothing would end the wait for them.
         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-        let server = auto::Builder::new(TokioExecutor::new());
-        let mut server = match is_h2 {
-            true => server.http2_only(),
-            false => server.http1_only(),
-        };
-        server
-            .http1()
-            .timer(TokioTimer::new())
-            .max_buf_size(LONGEST_HEAD);
-        server
-            .http2()
-            .timer(TokioTimer::new())
-            .max_concurrent_streams(MAX_H2_STREAMS)
-            .initial_connection_window_size(H2_WINDOW)
-            .initial_stream_window_size(H2_WINDOW)
-            .max_send_buf_size(H2_ANSWER_BUFFER)
-            .keep_alive_interval(Duration::from_secs(30));
         let requests = watch::Sender::new(0);
         let service = service_fn(|request| {
             let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.site.clone());
@@ -285,16 +286,31 @@ impl Proxy {
                 Ok::<_, Infallible>(response)
             }
         });
-        let connection = server.serve_connection_with_upgrades(TokioIo::new(tls), service);
-        let mut connection = pin!(connection);
-        tokio::select! {
-            served = connection.as_mut() => return served.map_err(|error| anyhow::anyhow!(error)),
-            () = idle(requests.subscribe()) => {}
+        let (io, idle) = (TokioIo::new(tls), idle(requests.subscribe()));
+        // What TLS has agreed on, and not what the first bytes look like.
+        if is_h2 {
+            let mut server = server::conn::http2::Builder::new(TokioExecutor::new());
+            server
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(MAX_H2_STREAMS)
+                .initial_connection_window_size(H2_WINDOW)
+                .initial_stream_window_size(H2_WINDOW)
+                .max_send_buf_size(H2_ANSWER_BUFFER)
+                .keep_alive_interval(Duration::from_secs(30));
+            let connection = server.serve_connection(io, service);
+            serve_until_idle(connection, idle, |connection| {
+                connection.graceful_shutdown();
+            })
+            .await
+        } else {
+            let mut server = server::conn::http1::Builder::new();
+            server.timer(TokioTimer::new()).max_buf_size(LONGEST_HEAD);
+            let connection = server.serve_connection(io, service).with_upgrades();
+            serve_until_idle(connection, idle, |connection| {
+                connection.graceful_shutdown();
+            })
+            .await
         }
-        connection.as_mut().graceful_shutdown();
-        // A visitor who answers nothing any more would otherwise stay.
-        let _ = timeout(GOODBYE, connection).await;
-        Ok(())
     }
 
     /// Serves a connection of `cloudflared`. TLS has ended at Cloudflare, and the requests of many
@@ -627,6 +643,20 @@ mod tests {
             let stayed = stays(protocol, bytes).await;
             assert!(
                 stayed <= IDLE + GOODBYE + Duration::from_secs(1),
+                "{protocol} {bytes:?}: {stayed:?}"
+            );
+        }
+    }
+
+    /// The time stands still while anybody works, so this is a connection that ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_speaks_another_version_than_agreed_has_to_go() {
+        let start_of_h2 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        let request = b"GET / HTTP/1.1\r\nhost: a.example\r\n\r\n";
+        for (protocol, bytes) in [("http/1.1", &start_of_h2[..]), ("h2", request)] {
+            let stayed = stays(protocol, bytes).await;
+            assert!(
+                stayed < Duration::from_secs(1),
                 "{protocol} {bytes:?}: {stayed:?}"
             );
         }

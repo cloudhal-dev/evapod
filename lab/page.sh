@@ -2,7 +2,7 @@
 # What a person types to show a local port for an hour, on loopback: invite --share, share, Ctrl-C, share
 # again. And the redirect from port 80. It asks no certificate authority: the names below are not in any DNS,
 # so the first run has no way out of this machine, and then the certificate in the written file is replaced by
-# one of ours.
+# one of ours. On Linux run it where there is no network, as lab/commands.sh says.
 source "$(dirname "$0")/common.sh"
 setup; start_origin
 sed '/^\[relay\]/,/^$/d; /^\[\[agent\]\]/,$d' "$RUN/gateway.toml" > "$RUN/shared.toml"
@@ -25,8 +25,14 @@ share() { HOME=$home ${WRAPPER:-} "$BIN/evapod" share "$@" > "$RUN/share.out" 2>
 
 HOME=$home evapod share $port 2>/dev/null; expect "without a code the first time" 1 $?
 code=$(evapod gateway invite "$RUN/gateway.toml" --share 2>/dev/null)
-printf '(version 1)\n(allow default)\n(deny network-outbound (remote ip "*:*"))\n(allow network-outbound (remote ip "localhost:*"))\n' > "$RUN/here.sb"
-WRAPPER="sandbox-exec -f $RUN/here.sb" share $port --code "$code"
+if [ "$(uname)" = Darwin ]; then
+  printf '(version 1)\n(allow default)\n(deny network-outbound (remote ip "*:*"))\n(allow network-outbound (remote ip "localhost:*"))\n' > "$RUN/here.sb"
+  WRAPPER="sandbox-exec -f $RUN/here.sb"
+# Opening it sends nothing. It only works when there is a way.
+elif (exec 3<>/dev/udp/192.0.2.1/9) 2>/dev/null; then
+  echo "this machine has a network, so a real authority would be asked; see lab/commands.sh" >&2; exit 1
+fi
+share $port --code "$code"; WRAPPER=
 wait_for "$RUN/share.err" "No certificate yet"
 file=$home/.evapod/share/agent.toml
 name=$(sed -n 's/^hostname = "\(.*\)"/\1/p' "$file"); echo "the name is $name"
@@ -36,7 +42,7 @@ sed 's/^/  | /' "$RUN/share.err"
 
 lab certs "$RUN/more" "$name"
 own="certificate = { from = \"files\", cert_file = \"$RUN/more/$name.pem\", key_file = \"$RUN/more/$name.key\" }"
-sed -i '' "s|^certificate = .*|$own|" "$file"
+sed -i.old "s|^certificate = .*|$own|" "$file"
 browser() { curl -s --cacert "$RUN/more/ca.pem" --resolve "$name:7443:127.0.0.1" "$@"; }
 visit() { browser -o /dev/null -w '%{http_code}' "$@" "https://$name:7443/hello"; }
 with_cookie() { visit -b "$RUN/cookies"; }

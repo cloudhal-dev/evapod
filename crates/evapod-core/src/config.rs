@@ -5,6 +5,7 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     path::Path,
     path::PathBuf,
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -283,6 +284,10 @@ pub struct EvapodConfig {
     pub transport: TransportSettings,
     #[serde(rename = "site")]
     pub sites: Vec<SiteConfig>,
+    /// The longest pause before asking again when the gateway does not allow this agent's key. Without a
+    /// value the agent ends. Who starts evapod decides that, not the file.
+    #[serde(skip)]
+    pub keep_trying: Option<Duration>,
 }
 
 /// How many requests of one visitor address may be under way at once, WebSockets included. Each has a

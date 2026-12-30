@@ -56,7 +56,7 @@ belongs to root.
 services:
   evapod:
     image: ghcr.io/cloudhal-dev/evapod:0.1
-    command: run my-agent/agent.toml
+    command: run --keep-trying my-agent/agent.toml
     user: "1000:1000"
     volumes: ["./evapod:/var/lib/evapod"]
     read_only: true

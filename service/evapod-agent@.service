@@ -13,9 +13,9 @@ StartLimitIntervalSec=0
 User=evapod
 Environment=NO_COLOR=1
 WorkingDirectory=/var/lib/evapod/%i
-ExecStart=/usr/local/bin/evapod run /var/lib/evapod/%i/agent.toml
+ExecStart=/usr/local/bin/evapod run --keep-trying /var/lib/evapod/%i/agent.toml
 Restart=always
-# It reconnects by itself, so it ends only for an error, or when the gateway has revoked it.
+# It reconnects by itself, so it ends only for an error. When the gateway has revoked it, it goes on asking, at last every five minutes.
 RestartSec=10
 # evapod itself tells `cloudflared` to stop, which then lets requests finish for up to 30 seconds.
 KillMode=mixed

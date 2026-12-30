@@ -39,6 +39,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo deny check          # licences, advisories and sources; needs cargo-deny
+lab/commands.sh           # the commands as a person types them; the file says how
 ```
 
 ## Rules
