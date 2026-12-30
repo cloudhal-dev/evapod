@@ -185,7 +185,7 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | New visitors per address | 50 per second, with a burst of 200; four times that for an IPv6 /48 |
 | Requests under way at the agent | 4,096 in total, 256 per IPv4 address or IPv6 /64, 1,024 per IPv6 /48; more get 503 |
 | First line and headers of an HTTP/1.1 request | 64 KB, or up to 128 KB if they come at once |
-| A connection without a request | ended by the agent after 120 s |
+| A connection without a request | ended by the agent after 120 s in which no answer has moved either |
 | A visitor that vanished without a word | noticed after about two minutes |
 | Connections per key | 16 |
 | Window per visitor | 2 MiB |
@@ -313,7 +313,7 @@ way of its own, and evapod waits for it already.
 2. The gateway notes that for the whole run, whichever connection it hears it on. From then on this run comes last for new visitors: first the
    newest run that is not leaving, then the other ones. So another agent that stands by gets them at once. After it has
    opened a stream for a visitor the gateway looks again, and takes the next agent if this one has begun to leave. An older agent behind the relay
-   does not count: it hears nothing as long as the newer one is there.
+   does not count: it hears nothing as long as a newer one uses the relay too, and the gateway cannot see whether that one does.
 3. The agent finishes what is under way and says goodbye to its visitors, so that they come back on a new connection.
 4. It ends when nothing is under way, but not within a second of the gateway's confirmation, because a visitor may still be on the way to it. At the
    latest it ends 30 seconds after the signal. What is left then is cut, and the log says how many requests
@@ -345,7 +345,7 @@ long as one round trip to the visitor.
 
 - **`evapod share`.** Whoever presses Ctrl-C there wants the page to be gone.
 - **An agent that takes longer than 35 seconds.** The gateway closes its connections then. Otherwise somebody with a stolen key could stay for good
-  and look like an agent that stops.
+  and look like an agent that stops. Now they have to come back every 35 seconds, and the log of the gateway shows each time.
 - **A key without rights.** Revoking cuts a leaving agent as fast as any other. Its connections stay in the list of the key and count among the 16. When a
   place is needed, those of a leaving run go first, also for an older run. That is the one exception to section 4.
 - **A second signal,** for somebody who does not want to wait.

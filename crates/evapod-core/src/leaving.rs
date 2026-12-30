@@ -3,7 +3,7 @@
 
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -76,6 +76,7 @@ impl Leaving {
             leaving: self.clone(),
             is_late: self.has_begun(),
             now: watch::Sender::new(Now::default()),
+            moved: Mutex::new(Instant::now()),
             end_of_streams: CancellationToken::new(),
         };
         self.count(UnderWay::default(), stay.now.borrow().counts());
@@ -103,6 +104,8 @@ pub struct Stay {
     /// come back again and again.
     is_late: bool,
     now: watch::Sender<Now>,
+    /// When a piece of an answer was written the last time.
+    moved: Mutex<Instant>,
     /// Ends the streams of events.
     end_of_streams: CancellationToken,
 }
@@ -172,16 +175,22 @@ impl Stay {
         now.open == 0 && (now.is_written() || !self.leaving.has_begun())
     }
 
-    /// Returns when there has been no request for a while.
+    /// Returns when there has been no request for a while, and nothing of an answer has moved either. The end of
+    /// an answer can wait for a slow visitor long after the origin has sent it.
     pub async fn idle(&self) {
+        let nothing = |now: &Now| now.open == 0 && now.streams == 0;
+        let moved = || *self.moved.lock().expect("no panic while held");
         loop {
-            let nothing = |now: &Now| now.open == 0 && now.streams == 0;
             self.until(nothing).await;
-            if timeout(IDLE, self.until(|now| !nothing(now)))
+            let mut quiet_since = Instant::now();
+            while timeout_at(quiet_since + IDLE, self.until(|now| !nothing(now)))
                 .await
                 .is_err()
             {
-                return;
+                if moved() <= quiet_since {
+                    return;
+                }
+                quiet_since = moved();
             }
         }
     }
@@ -270,8 +279,8 @@ impl Drop for Stay {
     }
 }
 
-/// One request, until its answer is there or its origin has sent all of it. What waits for the visitor then does
-/// not keep the connection.
+/// One request, until its answer is there or its origin has sent all of it. What waits for the visitor then keeps
+/// the connection only as long as it moves.
 #[derive(Debug)]
 pub struct Request {
     stay: Arc<Stay>,
@@ -382,7 +391,13 @@ impl<B: Body<Data = Bytes> + Unpin> Body for Answer<B> {
 }
 
 /// Whoever drops it has written the bytes.
-struct Piece(Bytes, #[expect(dead_code, reason = "held")] Arc<Unwritten>);
+struct Piece(Bytes, Arc<Unwritten>);
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        *self.1.stay.moved.lock().expect("no panic while held") = Instant::now();
+    }
+}
 
 impl AsRef<[u8]> for Piece {
     fn as_ref(&self) -> &[u8] {
@@ -523,6 +538,26 @@ mod tests {
         let (_, _, new, asks, old) =
             tokio::join!(begin, ask, at(new, 19), at(asks.clone(), 19), at(old, 1));
         assert_eq!((new, asks, old), (24, 22, 20));
+    }
+
+    /// The origin has sent everything, and the visitor's line is slow.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_goes_on_reading_an_answer_is_not_idle() {
+        let stay = Leaving::default().arrives();
+        let (request, unwritten) = stay.asks();
+        drop(request);
+        let unwritten = Arc::new(unwritten);
+        let reads = async {
+            for _ in 0..5 {
+                let piece = Piece(Bytes::new(), unwritten.clone());
+                sleep(IDLE - Duration::from_secs(1)).await;
+                drop(piece);
+            }
+        };
+        let both = async {
+            tokio::join!(stay.idle(), reads);
+        };
+        assert_eq!(takes(both).await, 5 * 119 + 120);
     }
 
     /// What waits for it is counted nowhere, so it cannot stay for ever.

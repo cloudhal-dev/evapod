@@ -181,14 +181,14 @@ fn main() -> anyhow::Result<()> {
     match command {
         Command::Gateway(GatewayArguments { command, config }) => match (command, config) {
             (Some(command), _) => change_gateway(command)?,
-            (None, Some(config)) => finish(gateway(&config))?,
+            (None, Some(config)) => runtime()?.block_on(gateway(&config))?,
             (None, None) => unreachable!("clap asks for one of them"),
         },
         Command::Join {
             code,
             origin,
             folder,
-        } => finish(join(&typed(code)?, &origin, &folder))?,
+        } => runtime()?.block_on(join(&typed(code)?, &origin, &folder))?,
         Command::Run {
             keep_trying,
             config,
@@ -354,7 +354,8 @@ async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
 }
 
 /// Runs `work` to its end. What it leaves behind gets a moment to stop and no more: the system can take 20 seconds
-/// for a name when no DNS server answers, and dropping the runtime would wait for that.
+/// for a name when no DNS server answers, and dropping the runtime would wait for that. A write that takes longer is
+/// lost, so this is not for the commands that store rights and invitations.
 fn finish<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     let runtime = runtime()?;
     let result = runtime.block_on(work);
