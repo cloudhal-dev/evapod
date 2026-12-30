@@ -236,7 +236,7 @@ async fn watch(known: Weak<Origin>, site: String) {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
 
@@ -267,17 +267,18 @@ mod tests {
         });
         let error = origin.takes_connections().await.unwrap_err();
         assert!(error.to_string().contains("at once"), "{error:#}");
-        let (listener, origin) = listening().await;
-        drop(listener);
+        let origin = Origin::parse("http://127.0.0.1:1").unwrap();
         let error = origin.takes_connections().await.unwrap_err();
         assert!(format!("{error:#}").contains("cannot connect"), "{error:#}");
     }
 
     #[tokio::test]
     async fn it_is_down_until_it_takes_connections_again() {
-        let (listener, origin) = listening().await;
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        // Nobody else gets this port, and it takes no connections yet.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let origin = Arc::new(Origin::parse(&format!("http://{address}")).unwrap());
         drop(origin.asked("app.example.com"));
         until(|| origin.down().is_some()).await;
         assert_eq!(origin.down().unwrap().origin, address.to_string());
@@ -286,7 +287,7 @@ mod tests {
         tokio::time::pause();
         tokio::time::sleep(3 * LOOK_AGAIN).await;
         assert!(origin.down().is_some());
-        let _listener = TcpListener::bind(address).await.unwrap();
+        let _listener = socket.listen(16).unwrap();
         until(|| origin.down().is_none()).await;
         until(|| !origin.seen(|seen| seen.is_watched)).await;
     }

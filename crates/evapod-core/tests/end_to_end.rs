@@ -210,10 +210,33 @@ fn show_the_log_of_a_failure() {
         .try_init();
 }
 
+/// A connection ends after ten seconds without a word. A machine that stands still for so long ends all of them, and
+/// then a test fails although evapod did what it should. So whoever reads the failure has to know.
+fn say_when_the_machine_stood_still() {
+    const LONG: Duration = Duration::from_secs(1);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                let start = std::time::Instant::now();
+                std::thread::sleep(Duration::from_millis(100));
+                let away = start.elapsed();
+                if away > LONG {
+                    // `eprintln` would hide it behind the test that began first.
+                    let now = time::OffsetDateTime::now_utc();
+                    let text = format!("the tests stood still for {away:.1?} until {now}\n");
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+                }
+            }
+        });
+    });
+}
+
 impl Lab {
     async fn new() -> Self {
         no_panic_goes_unseen();
         show_the_log_of_a_failure();
+        say_when_the_machine_stood_still();
         let dir = tempfile::tempdir().unwrap();
         write_certificates(dir.path(), &[SITE, "localhost"]);
         Self {
@@ -1084,11 +1107,8 @@ async fn a_web_server_that_takes_no_connections_is_in_the_status() {
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
     // Two are not there. One closes each connection at once, and one does when it has read the request, as
     // many web servers do with a request that they do not like.
-    let gone = [
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    ];
-    let gone = gone.map(|listener| listener.local_addr().unwrap());
+    // Ports that the system gives to nobody. One that was free a moment ago can belong to another test now.
+    let gone = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
     let closes = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let reads = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closes_at = closes.local_addr().unwrap();
@@ -1463,6 +1483,14 @@ async fn visitors_left(lab: &Lab, wanted: usize) {
     left.unwrap_or_else(|_| panic!("there are never {wanted} visitors"));
 }
 
+/// For visitors that did not read when they were cut off. When both sides are on one Mac, about one in five never
+/// hears of it, also with plain sockets and without evapod. On Linux everybody does. Whoever says something hears it.
+async fn says_something(visitor: &mut TlsStream<TcpStream>) {
+    // An error is the news already.
+    let _ = visitor.write_all(b"\r\n").await;
+    let _ = visitor.flush().await;
+}
+
 /// Reads until the end or an error, and counts. Only standing still takes too long: a slow machine needs more
 /// than a minute for [`LARGE`].
 async fn read_on(visitor: &mut TlsStream<TcpStream>) -> (usize, std::io::Result<()>) {
@@ -1494,6 +1522,7 @@ async fn a_visitor_that_stops_reading_is_cut_off() {
     visitor.write_all(request.as_bytes()).await.unwrap();
     // Reading before that would save it.
     visitors_left(&lab, 0).await;
+    says_something(&mut visitor).await;
     let (received, end) = read_on(&mut visitor).await;
     assert!(end.is_err(), "a cut must not look like a normal end");
     assert!(received < LARGE, "{received} bytes");
@@ -1526,6 +1555,7 @@ async fn one_of_two_visitors_that_wait_makes_room() {
     visitors_left(&lab, 1).await;
     let mut stayed = 0;
     for visitor in &mut visitors {
+        says_something(visitor).await;
         let (received, end) = read_on(visitor).await;
         assert_eq!(end.is_ok(), received > LARGE, "{received} bytes, {end:?}");
         stayed += usize::from(end.is_ok());
@@ -2277,18 +2307,10 @@ async fn the_only_agent_takes_visitors_while_it_leaves_and_ends_after_30_seconds
     agent.ended().await;
     let took = start.elapsed().as_secs_f64();
     assert!((29.0..35.0).contains(&took), "{took} s");
-    let read = read_on(&mut stuck);
-    let read = if cfg!(target_os = "macos") {
-        // With plain sockets on a Mac, about half of those who were just reading never heard that the other side had
-        // cut them off. On Linux everybody did, also a Mac that reads from there.
-        timeout(Duration::from_secs(5), read).await.ok()
-    } else {
-        Some(read.await)
-    };
-    if let Some((received, end)) = read {
-        assert!(end.is_err(), "a cut must not look like a normal end");
-        assert!(received < LARGE, "{received} bytes");
-    }
+    says_something(&mut stuck).await;
+    let (received, end) = read_on(&mut stuck).await;
+    assert!(end.is_err(), "a cut must not look like a normal end");
+    assert!(received < LARGE, "{received} bytes");
     gateway.shutdown().await;
 }
 
