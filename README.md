@@ -259,8 +259,8 @@ cargo build --release
 cargo test --workspace
 ```
 
-`lab/function.sh` builds a whole setup on loopback, with fresh certificates, and tries it. Some scripts in `lab/`
-need macOS, and say so.
+`lab/function.sh` builds a whole setup on loopback, with fresh certificates, and tries it. `lab/commands.sh` runs it and
+two more that type the commands of a person. Some scripts in `lab/` need macOS, and say so.
 
 | Folder | What it is |
 |---|---|

@@ -67,6 +67,24 @@ jobs:
         if: runner.os == 'macOS'
       - run: cargo test --workspace --locked --no-fail-fast
 
+  # The commands as a person types them. Nothing here measures: numbers from a shared machine say nothing.
+  commands:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: commands-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build -p evapod -p evapod-lab --locked
+      # Without a network, so nothing can ask a real authority for a certificate.
+      - run: sudo unshare --net sh -c "ip link set lo up && exec sudo -u $USER BIN=$PWD/target/debug lab/commands.sh"
+
   # What would go to crates.io builds from what is in it, and cargo-binstall checks what it fetches. Nothing is published.
   packages:
     runs-on: ubuntu-24.04
