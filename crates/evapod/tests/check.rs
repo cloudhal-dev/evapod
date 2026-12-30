@@ -93,7 +93,29 @@ fn a_mistake_in_the_file_of_an_agent_is_found() {
             ),
             ("new.example.com", "App.example.com", "configured twice"),
             ("new.example.com", "not a name", "is not a host name"),
-            ("ingress = []", "ingres = []", "ingres"),
+            (
+                "ingress = []",
+                "ingres = []",
+                "from line 13 on: unknown field `ingres`",
+            ),
+            (
+                "192.0.2.1:443",
+                "gateway.example.com",
+                "in line 5, `connector.gateway.addresses`: each address needs",
+            ),
+            ("192.0.2.1:443", "192.0.2.1:", "a port"),
+            ("192.0.2.1:443", "https://gateway.example.com:443", "a port"),
+            ("192.0.2.1:443", ":443", "a name or an IP address"),
+            (
+                &id.to_string(),
+                "123",
+                "in line 5, `connector.gateway.id`: ",
+            ),
+            (
+                "ingress = [{",
+                "ingress = 7 #",
+                "in line 9, `connector.site.ingress`: ",
+            ),
             (
                 "cache_dir = \"acme\"",
                 "cache_dir = \"key\"",
@@ -156,7 +178,7 @@ fn no_message_repeats_a_secret() {
     }
     let (_, said) = check(folder.path(), &with("token = 1"));
     assert!(
-        said.contains("from line 2 on: unknown field `token`"),
+        said.contains("from line 3 on: unknown field `token`"),
         "{said}"
     );
 }
@@ -200,6 +222,7 @@ fn a_mistake_in_the_file_for_cloudflared_is_found() {
                 "only this machine reaches",
             ),
             ("http://", "https://", "the site app.example.com"),
+            ("\"127.0.0.1:2001\"", "7", "in line 5, `connector.listen`: "),
         ],
     );
 }
@@ -233,6 +256,23 @@ fn a_mistake_in_the_file_of_a_gateway_is_found() {
             ("\"key\"", "\"nothing\"", "nothing"),
             ("new.example.com", "app.example.com", "given to two keys"),
             ("new.example.com", "New.example.com", "lower case"),
+            (
+                "gateway.example.com:443",
+                "gateway.example.com",
+                "in line 5, `join.addresses`: each address needs",
+            ),
+            ("[::]:443", "443", "in line 2, `listen`: "),
+            (
+                "[\"gateway.example.com:443\"]",
+                "[\n\"gateway.example.com\"]",
+                "from line 5 on, `join.addresses`: ",
+            ),
+            (
+                "hostnames = [\"new.example.com\"]",
+                "",
+                "from line 13 on, `agent`: missing field `hostnames`",
+            ),
+            (&other.to_string(), "123", "in line 14, `agent.key`: "),
             (
                 "cert_file = \"cert.pem\"",
                 "cert_file = \"nothing\"",

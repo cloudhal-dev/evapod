@@ -3,13 +3,16 @@
 use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
     path::Path,
     path::PathBuf,
     time::Duration,
 };
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use rustls::pki_types::DnsName;
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned, de::Error as _};
+use toml::de::{DeTable, DeValue, ValueDeserializer};
 
 use crate::{
     link::Shared,
@@ -37,16 +40,127 @@ fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 /// Where the mistake is and what it is. The error itself quotes the whole line, and this goes into the log and the
 /// status: somebody may have named a file with a key.
 fn without_text(error: &toml::de::Error, text: &str) -> anyhow::Error {
+    let closer = in_connector(error, text);
+    let error = closer.as_ref().unwrap_or(error);
     let mut message = error.message().to_owned();
     if let (Some(start), Some(end)) = (message.find(": string \""), message.rfind("\", expected "))
     {
         message.replace_range(start..=end, ": a text");
     }
-    let before = error.span().and_then(|span| text.get(..span.start));
-    // For a field it may only know the section.
-    match before.map(|before| before.matches('\n').count() + 1) {
-        Some(line) => anyhow::anyhow!("from line {line} on: {message}"),
-        None => anyhow::anyhow!("{message}"),
+    let Some(span) = error.span() else {
+        return anyhow::anyhow!("{message}");
+    };
+    let line = text.get(..span.start).unwrap_or(text).matches('\n').count() + 1;
+    let is_one_line = !text
+        .get(span.clone())
+        .is_some_and(|place| place.contains('\n'));
+    let table = DeTable::parse(text).ok();
+    match table.and_then(|table| field_at(table.get_ref(), &span)) {
+        Some((field, true)) if is_one_line => {
+            anyhow::anyhow!("in line {line}, `{field}`: {message}")
+        }
+        // For a field that is missing it only knows the section.
+        Some((field, _)) => anyhow::anyhow!("from line {line} on, `{field}`: {message}"),
+        None => anyhow::anyhow!("from line {line} on: {message}"),
+    }
+}
+
+/// The same mistake with its place. Which fields a connector has depends on its `kind`, and whoever has to look at
+/// that first knows only where the whole connector begins.
+fn in_connector(error: &toml::de::Error, text: &str) -> Option<toml::de::Error> {
+    let mut table = DeTable::parse(text).ok()?;
+    let mut connector = table.get_mut().remove("connector")?;
+    if error.span()? != connector.span() {
+        return None;
+    }
+    let DeValue::Table(fields) = connector.get_mut() else {
+        return None;
+    };
+    let kind = fields.remove("kind")?;
+    let connector = ValueDeserializer::from(connector);
+    match kind.get_ref().as_str()? {
+        "evapod" => EvapodConfig::deserialize(connector).err(),
+        "cloudflare" => CloudflareConfig::deserialize(connector).err(),
+        _ => None,
+    }
+}
+
+/// The name of the field with the value at this place, and whether that is a single value and not a section.
+fn field_at(table: &DeTable<'_>, place: &Range<usize>) -> Option<(String, bool)> {
+    let inside = |value: &DeValue<'_>| match value {
+        DeValue::Table(table) => field_at(table, place),
+        DeValue::Array(values) => {
+            let mut tables = values.iter().filter_map(|value| value.get_ref().as_table());
+            tables.find_map(|table| field_at(table, place))
+        }
+        _ => None,
+    };
+    table.iter().find_map(|(name, value)| {
+        let list = value.get_ref().as_array();
+        let mut places =
+            std::iter::once(value).chain(list.into_iter().flat_map(|list| list.iter()));
+        if let Some(value) = places.find(|value| value.span() == *place) {
+            return Some((name.get_ref().to_string(), !value.get_ref().is_table()));
+        }
+        let (field, is_single) = inside(value.get_ref())?;
+        Some((format!("{}.{field}", name.get_ref()), is_single))
+    })
+}
+
+/// What can still be read of a file that has a mistake somewhere, for commands that cannot wait until it is corrected.
+/// Any of it can be wrong.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Remains {
+    pub status_socket: Option<PathBuf>,
+    /// The file with the key or the token, next to which the socket is.
+    pub secret_file: Option<PathBuf>,
+    /// Only if every line can be read. Otherwise the mistake can be in this value, or it stands there twice, and
+    /// whoever takes a right in the wrong folder believes that it is gone.
+    pub state_dir: Option<PathBuf>,
+    pub share_domain: Option<String>,
+}
+
+pub fn remains(path: &Path) -> Remains {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Remains::default();
+    };
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let (table, mistakes) = DeTable::parse_recoverable(&text);
+    let table = table.get_ref();
+    let text = |section: Option<&DeTable<'_>>, name: &str| {
+        let value = section?.get(name)?.get_ref().as_str()?;
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let section = |name: &str| table.get(name)?.get_ref().as_table();
+    // Only an agent has one.
+    let main = section("connector").unwrap_or(table);
+    let file = |name: &str| text(Some(main), name).map(|file| folder.join(file));
+    Remains {
+        status_socket: file("status_socket"),
+        secret_file: file("secret_key_file").or_else(|| file("token_file")),
+        state_dir: text(section("join"), "state_dir")
+            .filter(|_| mistakes.is_empty())
+            .map(|dir| folder.join(dir)),
+        share_domain: text(section("join"), "share_domain"),
+    }
+}
+
+/// `gateway.example.com:443` or `192.0.2.1:443`. Without a port nobody can dial it, and that showed only in
+/// the log of a running agent.
+pub(crate) fn has_port(address: &str) -> bool {
+    let is_name = |name: &str| DnsName::try_from(name).is_ok();
+    let named = |(name, port): (&str, &str)| is_name(name) && port.parse::<u16>().is_ok();
+    address.parse::<SocketAddr>().is_ok() || address.rsplit_once(':').is_some_and(named)
+}
+
+fn addresses<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let addresses = Vec::<String>::deserialize(deserializer)?;
+    // Without repeating it: this goes into the log and the status.
+    match addresses.iter().all(|address| has_port(address)) {
+        true => Ok(addresses),
+        false => Err(D::Error::custom(
+            "each address needs a name or an IP address and a port, such as gateway.example.com:443 or [2001:db8::1]:443",
+        )),
     }
 }
 
@@ -216,6 +330,7 @@ pub struct JoinConfig {
     /// decides who may serve what.
     pub state_dir: PathBuf,
     /// Where agents reach `quic_listen` from outside, for example `gateway.example.com:443`.
+    #[serde(deserialize_with = "addresses")]
     pub addresses: Vec<String>,
     /// Names for `evapod share` are made below this one. `share.example.com` needs a record for
     /// `*.share.example.com` in the DNS.
@@ -405,7 +520,7 @@ pub struct GatewayAddress {
     /// The gateway's public key. The agent talks to nobody else.
     pub id: PeerKey,
     /// `host:port` pairs to dial over UDP.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "addresses")]
     pub addresses: Vec<String>,
     /// The gateway's relay, for networks that block UDP.
     pub relay_url: Option<RelayUrl>,

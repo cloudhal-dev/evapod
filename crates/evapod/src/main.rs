@@ -180,11 +180,14 @@ fn main() -> anyhow::Result<()> {
         Command::Share { .. } => &format!("error,{}", transport::HARMLESS_ERRORS),
         _ => "warn,evapod=info,evapod_core=info,cloudflared=info",
     };
+    let no_color = std::env::var_os("NO_COLOR");
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("EVAPOD_LOG").unwrap_or_else(|_| EnvFilter::new(usual)),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(io::stderr)
+        // Codes for colours make a log in a file hard to read and to search.
+        .with_ansi(io::stderr().is_terminal() && no_color.is_none_or(|value| value.is_empty()))
         .init();
 
     match command {
@@ -289,7 +292,15 @@ fn change_gateway(command: GatewayCommand) -> anyhow::Result<()> {
         GatewayCommand::Revoke {
             config,
             name_or_key,
-        } => revoke(&config::load(&config)?, &name_or_key.to_ascii_lowercase())?,
+        } => {
+            let name_or_key = name_or_key.to_ascii_lowercase();
+            match config::load(&config) {
+                Ok(config) => revoke(&config, &name_or_key)?,
+                Err(error) => {
+                    return Err(error.context(revoke_all_the_same(&config, &name_or_key)?));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -344,6 +355,40 @@ fn revoke(config: &GatewayConfig, name_or_key: &str) -> anyhow::Result<()> {
     );
     ensure!(!revoked.is_empty(), "nobody has rights for {name_or_key}");
     Ok(())
+}
+
+/// A right that has to go cannot wait until somebody has found the mistake in the file. Says what was done and what is
+/// left to do.
+fn revoke_all_the_same(file: &Path, name_or_key: &str) -> anyhow::Result<String> {
+    // Without a new folder: what is left of the file may name a wrong one.
+    let dir = config::remains(file).state_dir;
+    let is_missing = |dir: &PathBuf| {
+        let found = std::fs::metadata(dir.join("agents"));
+        found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    let Some(dir) = dir.filter(|dir| !is_missing(dir)) else {
+        return Ok(format!(
+            "nobody has lost a right, because evapod cannot see from {} where the rights are. Correct it and try \
+             again. If that cannot wait, stop the gateway: then nobody is served",
+            file.display()
+        ));
+    };
+    let revoked = State::open(&dir)?.revoke(name_or_key)?;
+    for key in &revoked {
+        println!("revoked {key}");
+    }
+    let joined = match revoked.is_empty() {
+        true => format!(
+            "nobody who joined has rights for {name_or_key} in {}",
+            dir.display()
+        ),
+        false => format!("the rights in {} are taken", dir.display()),
+    };
+    Ok(format!(
+        "{joined}, but {} has a mistake, so evapod cannot see whether it gives rights to {name_or_key} as well. Look for \
+         that under [[agent]], and correct the file before you send SIGHUP",
+        file.display()
+    ))
 }
 
 /// The code itself, or for `-` what somebody types or pipes in.
