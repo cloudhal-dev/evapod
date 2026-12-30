@@ -204,6 +204,18 @@ impl Endpoint {
         Ok(Self(builder.bind().await?))
     }
 
+    /// Like an agent whose network blocks UDP. Otherwise two on one machine find a direct way within
+    /// milliseconds.
+    #[cfg(test)]
+    pub async fn dialing_without_udp(
+        key: SecretKey,
+        relay: Relay<'_>,
+        settings: &TransportSettings,
+    ) -> anyhow::Result<Self> {
+        let builder = builder(key, Some(relay), settings, MAX_VISITOR_STREAMS)?;
+        Ok(Self(builder.clear_ip_transports().bind().await?))
+    }
+
     /// For a gateway. `[::]` means every address, over IPv4 too, as it does for TCP.
     pub async fn listening(
         key: SecretKey,
@@ -405,7 +417,9 @@ impl Connection {
             .filter_map(|paths| std::future::ready(selected(&paths)))
     }
 
-    /// The way the packets take now.
+    /// The way the packets take now. `None` until one is chosen. On the side that accepted the connection it
+    /// can stay `None` although data passes: iroh 1.7 misses a change of the way that comes before it has
+    /// taken note of the connection. The side that dialled makes the changes and always knows.
     pub fn way(&self) -> Option<Way> {
         selected(&self.0.paths())
     }
@@ -583,13 +597,18 @@ mod tests {
         let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let port = taken.local_addr().unwrap().port();
         let address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-        let listen = || Endpoint::listening(SecretKey::generate(), address, None, &settings);
+        let listen = Endpoint::listening(SecretKey::generate(), address, None, &settings);
         // Without IPv4 it would look healthy and lose every agent that comes that way.
-        let error = listen().await.unwrap_err().to_string();
+        let error = listen.await.unwrap_err().to_string();
         let both = format!("cannot listen on [::]:{port} and 0.0.0.0:{port} (UDP)");
         assert_eq!(error, both);
-        drop(taken);
-        let mut bound = listen().await.unwrap().bound_addresses();
+        // Another port, because iroh gives those of the failed try back a moment later.
+        let free = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        let listen = Endpoint::listening(SecretKey::generate(), address, None, &settings);
+        let mut bound = listen.await.unwrap().bound_addresses();
         bound.sort();
         assert_eq!(bound, [(Ipv4Addr::UNSPECIFIED, port).into(), address]);
     }
