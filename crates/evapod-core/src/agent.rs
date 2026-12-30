@@ -184,7 +184,7 @@ impl Agent {
                     self.report(Status::Waiting, |state| {
                         state.links.retain(|(link, _)| link.id() != connection.id());
                     });
-                    let problem = if is_closed_with(&reason, close::UNKNOWN_KEY) {
+                    if is_closed_with(&reason, close::UNKNOWN_KEY) {
                         retry = self.refused()?;
                         REFUSED.into()
                     } else if is_closed_with(&reason, close::PUSHED_ASIDE) {
@@ -194,8 +194,7 @@ impl Agent {
                     } else {
                         warn!(%reason, "lost a connection to the gateway");
                         format!("lost a connection to the gateway: {reason}")
-                    };
-                    problem
+                    }
                 }
                 Err(error) => {
                     let reason = error.downcast_ref::<Closed>();

@@ -459,6 +459,8 @@ async fn a_revoked_agent_that_keeps_trying_comes_back_with_its_right() {
     let run = async |ask_again_after| {
         let mut config = lab.agent_config(&gateway);
         config.ask_again_after = Some(ask_again_after);
+        // Another one could still be on its way when the right is back.
+        config.connections = Connections::try_from(1).unwrap();
         let mut agent = lab.run_agent(config);
         agent.until(Status::Connected).await;
         gateway.allow(&[]).unwrap();
