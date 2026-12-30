@@ -184,6 +184,10 @@ A gateway that stops cuts every connection. Nobody else could take them.
 
 ## When the gateway does not allow an agent any more
 
+`evapod gateway revoke` also works while `gateway.toml` has a wrong name or value in it, and ends with an error then: it takes the rights of an
+agent that joined, but cannot see whether the file gives the same name to somebody. If a line cannot be read at all, such as one without its
+closing quote, it takes nothing and says so.
+
 After `evapod gateway revoke`, `evapod run` in a terminal ends and says why. The services go on: they ask the gateway again,
 soon at first and then every five minutes, and `evapod status` says what is wrong. There are two ways back.
 
