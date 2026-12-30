@@ -41,7 +41,8 @@ brew install cloudhal-dev/tap/evapod
 ```
 
 You need it on the server and on your own machine. [Releasing](docs/releasing.md#installing-with-one-line) says how to install without
-`sudo`, what the first line does not protect against, and how to check an archive by hand. There is also a [container image](docs/container.md).
+`sudo`, what the first line does not protect against, and how to check an archive by hand. There is also a
+[container image](docs/container.md), and a package on [crates.io](docs/releasing.md#from-cratesio).
 
 ## Setting up a site
 

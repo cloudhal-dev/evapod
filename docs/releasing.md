@@ -83,7 +83,7 @@ nobody has to believe GitHub about them. For macOS we do not promise that.
 
 ## From crates.io
 
-evapod goes there as well, so that nobody else can offer something under this name. **Nothing is there yet;** 0.0.1 will be the first.
+evapod goes there as well, so that nobody else can offer something under this name. 0.0.1 is the first there.
 
 `cargo binstall evapod` (cargo-binstall 1.31 or newer) fetches the archive of the release and wants both proofs: our signature for that
 archive, and GitHub's attestation that the file comes from our repository. If one of them is missing it fails: it builds nothing and takes nothing from
@@ -169,7 +169,7 @@ version becomes the text of its release, where only whole addresses work as link
    cargo publish --workspace --locked --dry-run
    ```
 
-   Then make a token on [crates.io](https://crates.io/settings/tokens) that ends tomorrow (one that ends today has ended already) and may only do `publish-update` for `evapod` and
+   Then make a token on [crates.io](https://crates.io/settings/tokens/new) that ends tomorrow (one that ends today has ended already) and may only do `publish-update` for `evapod` and
    `evapod-core`; the first time it needs `publish-new`. The account needs an e-mail address that was confirmed. No workflow gets a token.
 
    ```bash
@@ -222,12 +222,14 @@ The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0
 GitHub as anybody would: with `install.sh` as root in containers with Debian 12 and Ubuntu 24.04 and without `sudo` on a Mac with Apple's processor, with Homebrew on that Mac,
 and as an image on a server with Intel's processor.
 
+On 2026-12-31 it went to crates.io. The agent then installed it from there in containers with Debian 12 on Intel's processor: `cargo binstall evapod`
+(1.31) found both proofs and installed the program of the release, and `cargo install evapod --locked` built one that starts.
+
 Not tried yet:
 
 - Installing on Linux with an ARM processor and, from GitHub, on a Mac with Intel's. The programs themselves were started there: the first in the job
   that built it, the second on a Mac with Apple's processor, which translates it.
-- `cargo binstall evapod` by its name, because nothing is on crates.io yet. With the package as it would go there, cargo-binstall 1.31 found both proofs for
-  0.0.1 and installed the program of the release, in a container on Linux with Intel's processor.
+- Both ways from crates.io on a Mac.
 
 Left before 0.1: a second key in `release/signers`, for the day on which the first one is lost.
 
