@@ -117,8 +117,8 @@ Ctrl-C changes nothing there, and `evapod status` does not show that it stops.
   they are cut in the end, [also when both reach the gateway over UDP](https://github.com/cloudhal-dev/evapod/issues/77). Restart the service
   instead. The old agent then takes visitors until it ends, and the site is away only until the new one has connected.
 - **Open WebSockets are cut** at once, and so are streams of events (`EventSource`) as soon as nothing else is left on their connection. They have
-  no end to wait for. Browsers open such a stream again by themselves; for a WebSocket the page has to do it. Those that begin after the
-  signal, when there is no other agent, stay until the agent ends.
+  no end to wait for. Browsers open such a stream again by themselves; for a WebSocket the page has to do it. Those on a connection
+  that begins after the signal, when there is no other agent, stay until the agent ends.
 - `evapod status` shows on both sides that an agent is stopping.
 - **Both sides need this version of evapod.** With an older one on either side an agent stops as before, and cuts what is under way.
   It does not matter which side you update first.
