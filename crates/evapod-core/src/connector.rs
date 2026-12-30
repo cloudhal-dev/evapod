@@ -10,6 +10,7 @@ use tracing::warn;
 use crate::{
     agent, cloudflared,
     config::{CloudflareConfig, ConnectorConfig, EvapodConfig},
+    reload::Reload,
 };
 
 /// What a connector is doing now.
@@ -48,6 +49,10 @@ impl Stop {
 
     pub async fn asked_at_once(&self) {
         self.at_once.cancelled().await;
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.gently.is_cancelled()
     }
 
     pub fn is_at_once(&self) -> bool {
@@ -99,7 +104,12 @@ async fn when_away(mut status: watch::Receiver<Status>, say: impl Fn()) {
 
 impl Connector {
     /// Runs until `stop`, reconnecting or restarting as needed.
-    pub async fn run(self, status: watch::Sender<Status>, stop: Stop) -> anyhow::Result<()> {
+    pub async fn run(
+        self,
+        status: watch::Sender<Status>,
+        stop: Stop,
+        reload: Reload,
+    ) -> anyhow::Result<()> {
         // What to do then is up to the person: evapod never moves by itself.
         let away = when_away(status.subscribe(), || {
             warn!(
@@ -107,19 +117,24 @@ impl Connector {
                  this, you can move to the other connector: {MOVING}"
             );
         });
-        let run = self.run_quietly(status, stop);
+        let run = self.run_quietly(status, stop, reload);
         tokio::select! {
             result = run => result,
             () = away => unreachable!("it never ends"),
         }
     }
 
-    async fn run_quietly(self, status: watch::Sender<Status>, stop: Stop) -> anyhow::Result<()> {
+    async fn run_quietly(
+        self,
+        status: watch::Sender<Status>,
+        stop: Stop,
+        reload: Reload,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Evapod(config) => agent::run(config, status, stop).await,
+            Self::Evapod(config) => agent::run(config, status, stop, reload).await,
             Self::Cloudflare(config) => {
                 let (guard, timing) = (cloudflared::this_program()?, Default::default());
-                cloudflared::run(config, guard, timing, status, stop.gently).await
+                cloudflared::run(config, guard, timing, status, stop.gently, reload).await
             }
         }
     }

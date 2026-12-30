@@ -15,11 +15,11 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     net::{TcpListener, TcpStream},
@@ -37,12 +37,13 @@ use self::{
 };
 use crate::{
     bandwidth::Bandwidth,
-    config::CloudflareConfig,
+    config::{CloudflareConfig, ConnectorConfig},
     connector::Status,
     inflow::{self, ORIGIN_BUFFER},
     keys,
     limits::{self, WaitingRoom},
-    proxy::{Proxy, Site},
+    proxy::Proxy,
+    reload::{self, Change, Reload, Sites, refused, say_what_needs_a_restart},
     state::now,
     status::{self, CloudflareReport, CloudflareSite, Health, Report},
 };
@@ -145,14 +146,52 @@ struct Engine {
     status: watch::Sender<Status>,
     report: Mutex<CloudflareReport>,
     proxy: Proxy,
-    sites: HashMap<String, Arc<Site>>,
+    sites: RwLock<Arc<Sites>>,
     room: Arc<WaitingRoom>,
     bandwidth: Bandwidth,
     check: Check,
     /// Where `cloudflared` brings the visitors.
     entrance: SocketAddr,
+    /// What was in the files at the start.
+    contents: Contents,
     /// The status page of the child that runs now.
     page: Mutex<Option<SocketAddr>>,
+}
+
+/// What is in the files that need a restart, with the names of their settings.
+type Contents = [(&'static str, Option<Vec<u8>>); 2];
+
+fn contents(config: &CloudflareConfig) -> Contents {
+    [
+        ("token_file", reload::contents(Some(&config.token_file))),
+        (
+            "check_ca_file",
+            reload::contents(config.check_ca_file.as_deref()),
+        ),
+    ]
+}
+
+/// What can be seen without starting anything.
+pub fn check(config: &CloudflareConfig) -> anyhow::Result<()> {
+    ensure!(
+        config.listen.ip().is_loopback(),
+        "cloudflared is on this machine, so `listen` must be an address that only this machine reaches, \
+         such as 127.0.0.1:2001"
+    );
+    check_token(config)?;
+    Check::new(config).map(drop)
+}
+
+fn check_token(config: &CloudflareConfig) -> anyhow::Result<()> {
+    let file = &config.token_file;
+    keys::require_private(file)?;
+    let token = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    ensure!(
+        !token.trim_ascii().is_empty(),
+        "{} is empty",
+        file.display()
+    );
+    Ok(())
 }
 
 /// Runs the child until `stop` and starts it again when it ends. `guard` is a program that knows
@@ -163,19 +202,10 @@ pub async fn run(
     timing: Timing,
     status: watch::Sender<Status>,
     stop: CancellationToken,
+    reload: Reload,
 ) -> anyhow::Result<()> {
-    ensure!(!config.sites.is_empty(), "the configuration names no site");
-    ensure!(
-        config.listen.ip().is_loopback(),
-        "cloudflared is on this machine, so `listen` must be an address that only this machine reaches, \
-         such as 127.0.0.1:2001"
-    );
-    let mut sites = HashMap::new();
-    for site in &config.sites {
-        let site = Site::new(&site.hostname, &site.rules)?;
-        let previous = sites.insert(site.hostname.clone(), Arc::new(site));
-        ensure!(previous.is_none(), "a site is configured twice");
-    }
+    check(&config)?;
+    let sites = Change::of_sites(&config.sites, &Sites::new())?.apply();
     let version = version::check(&config).await?;
     let listener = TcpListener::bind(config.listen)
         .await
@@ -196,27 +226,22 @@ pub async fn run(
                 state: Status::Connecting,
                 since: now(),
                 problem: None,
+                refused_change: None,
             },
             version: version.to_string(),
             starts: 0,
             connections: 0,
             service,
-            sites: names
-                .into_iter()
-                .map(|hostname| CloudflareSite {
-                    hostname,
-                    reach: Reach::Unknown,
-                    origins_down: Vec::new(),
-                })
-                .collect(),
+            sites: names.into_iter().map(new_site).collect(),
             requests: 0,
         }),
         proxy: Proxy::new(config.max_requests_per_address),
-        sites,
+        sites: RwLock::new(sites.into()),
         room: WaitingRoom::new(waiting_bytes.max(inflow::least_room(0))),
         bandwidth: Bandwidth::new(&config.bandwidth),
         check: Check::new(&config)?,
         entrance,
+        contents: contents(&config),
         page: Mutex::default(),
         config,
         guard,
@@ -233,17 +258,92 @@ pub async fn run(
         () = status::serve(socket, || Report::Cloudflare(engine.tell())) => unreachable!("it never ends"),
         () = engine.clone().accept(listener) => unreachable!("it never ends"),
         () = engine.check_sites() => unreachable!("it never ends"),
+        () = engine.change_sites(&reload) => unreachable!("it never ends"),
+    }
+}
+
+fn new_site(hostname: String) -> CloudflareSite {
+    CloudflareSite {
+        hostname,
+        reach: Reach::Unknown,
+        origins_down: Vec::new(),
     }
 }
 
 impl Engine {
+    fn sites(&self) -> Arc<Sites> {
+        self.sites.read().expect("no panic while held").clone()
+    }
+
+    async fn change_sites(&self, reload: &Reload) {
+        loop {
+            reload.asked().await;
+            let error = self.read_again(reload).await.err();
+            let refused = error.map(|error| refused(&error));
+            let mut report = self.report.lock().expect("no panic while held");
+            report.health.refused_change = refused;
+        }
+    }
+
+    /// Takes the sites and the rules from the configuration as it is now, or nothing of it. `cloudflared` runs on:
+    /// it brings the visitors of all names to the same place.
+    async fn read_again(&self, reload: &Reload) -> anyhow::Result<()> {
+        let (reload, now) = (reload.clone(), self.sites());
+        let (config, change, contents) = reload::aside(move |_| {
+            let config = reload.read()?;
+            reload::check(&config)?;
+            let ConnectorConfig::Cloudflare(config) = config else {
+                bail!("another connector needs a restart");
+            };
+            let change = Change::of_sites(&config.sites, &now)?;
+            let contents = contents(&config);
+            Ok((config, change, contents))
+        })
+        .await?;
+        // From here on nothing can fail.
+        let service = {
+            let mut report = self.report.lock().expect("no panic while held");
+            report
+                .sites
+                .retain(|site| !change.gone.contains(&site.hostname));
+            let new = change.new.iter().cloned().map(new_site);
+            report.sites.extend(new);
+            report.sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+            report.service.clone()
+        };
+        let (new, gone) = (change.new.join(", "), change.gone.join(", "));
+        *self.sites.write().expect("no panic while held") = change.apply().into();
+        info!(
+            new_sites = new,
+            removed_sites = gone,
+            "read the configuration again; its rules are in force"
+        );
+        if !new.is_empty() {
+            info!(
+                sites = new,
+                service,
+                "in the settings of the tunnel at Cloudflare, each new site needs an entry with this service"
+            );
+        }
+        let mut needs_restart = self.config.differs_in(&config);
+        for ((name, new), (_, known)) in contents.iter().zip(&self.contents) {
+            if new != known && !needs_restart.contains(name) {
+                needs_restart.push(name);
+            }
+        }
+        say_what_needs_a_restart(&needs_restart);
+        Ok(())
+    }
+
     /// For `evapod status`.
     fn tell(&self) -> CloudflareReport {
         let mut report = self.report.lock().expect("no panic while held").clone();
         report.requests = self.proxy.visitors().since_start;
+        let sites = self.sites();
         for site in &mut report.sites {
-            let known = self.sites.get(&site.hostname);
-            site.origins_down = known.map(|site| site.ingress.down()).unwrap_or_default();
+            let known = sites.get(&site.hostname);
+            let down = known.map(|site| site.ingress().down());
+            site.origins_down = down.unwrap_or_default();
         }
         report
     }
@@ -266,13 +366,7 @@ impl Engine {
         let mut retry = self.timing.first_retry;
         loop {
             self.set(Status::Connecting, |_| {});
-            keys::require_private(&self.config.token_file)?;
-            let token = std::fs::read(&self.config.token_file)?;
-            ensure!(
-                !token.trim_ascii().is_empty(),
-                "{} is empty",
-                self.config.token_file.display()
-            );
+            check_token(&self.config)?;
             let metrics = free_port()?;
             let mut child = start(&self.config, &self.guard, metrics, self.timing.grace)?;
             // As long as this is open, the guard knows that we are here. `wait` would close it.
@@ -396,8 +490,9 @@ impl Engine {
         socket.set_send_buffer_size(ORIGIN_BUFFER as usize)?;
         let io = self.bandwidth.limit(stream);
         let own = |request: &_| self.check.answer(request);
+        let find = |host: &str| self.sites().get(host).cloned();
         self.proxy
-            .serve_cloudflared(io, &self.sites, &self.room, own)
+            .serve_cloudflared(io, find, &self.room, own)
             .await
     }
 
@@ -408,7 +503,7 @@ impl Engine {
     /// could not open the site that they have just set up.
     async fn check_sites(&self) {
         let mut status = self.status.subscribe();
-        let mut next: Vec<Next> = Vec::new();
+        let mut next: HashMap<String, Next> = HashMap::new();
         loop {
             // The sender is ours, so this does not fail.
             let _ = status.wait_for(|status| *status == Status::Connected).await;
@@ -420,18 +515,20 @@ impl Engine {
                 None => None,
             };
             let sites = self.tell().sites;
-            next.resize(sites.len(), Next::Ask(Instant::now()));
-            for (number, site) in sites.into_iter().enumerate() {
+            next.retain(|name, _| sites.iter().any(|site| site.hostname == *name));
+            for site in sites {
+                let next = next.entry(site.hostname.clone());
+                let next = next.or_insert_with(|| Next::Ask(Instant::now()));
                 let entries = entries.as_ref();
                 let leads = entries.map(|entries| entries.leads(&site.hostname, self.entrance));
-                let reach = match (leads, next[number]) {
+                let reach = match (leads, *next) {
                     (Some(Leads::Nowhere), _) => {
-                        next[number] = Next::Entry;
+                        *next = Next::Entry;
                         Reach::No("the tunnel at Cloudflare has no entry for this name".into())
                     }
                     (None, Next::Entry) => continue,
                     (Some(_), Next::Entry) => {
-                        next[number] = Next::Ask(Instant::now() + self.timing.settle);
+                        *next = Next::Ask(Instant::now() + self.timing.settle);
                         Reach::Unknown
                     }
                     (_, Next::Ask(when)) if when > Instant::now() => continue,
@@ -445,7 +542,7 @@ impl Engine {
                                 self.entrance
                             ));
                         }
-                        next[number] = Next::Ask(
+                        *next = Next::Ask(
                             Instant::now()
                                 + match reach {
                                     Reach::Here | Reach::Guarded(_) => self.timing.check_again,
@@ -455,18 +552,19 @@ impl Engine {
                         reach
                     }
                 };
-                self.reached(number, reach);
+                self.reached(&site.hostname, reach);
             }
         }
     }
 
-    fn reached(&self, number: usize, reach: Reach) {
+    fn reached(&self, hostname: &str, reach: Reach) {
         let mut report = self.report.lock().expect("no panic while held");
-        let CloudflareSite {
-            hostname,
-            reach: before,
-            ..
-        } = &mut report.sites[number];
+        let mut sites = report.sites.iter_mut();
+        // It may be gone since the question.
+        let Some(site) = sites.find(|site| site.hostname == hostname) else {
+            return;
+        };
+        let before = &mut site.reach;
         if *before == reach {
             return;
         }

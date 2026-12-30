@@ -5,6 +5,7 @@ use std::sync::Arc;
 use evapod_core::{
     config::{CertificateConfig, CertificateFiles, IngressConfig, SiteConfig},
     inflow::Visitor,
+    leaving::Leaving,
     limits::{self, WaitingRoom},
     proxy::{Proxy, TlsSite},
 };
@@ -37,7 +38,7 @@ pub async fn run(
         stream.set_nodelay(true)?;
         let (proxy, site) = (proxy.clone(), site.clone());
         let visitor = Visitor::new(visitor.ip(), room.clone(), 0);
-        let stay = proxy.leaving().arrives();
+        let stay = Leaving::default().arrives();
         tokio::spawn(async move { proxy.serve(stream, visitor, site, &stay).await });
     }
 }

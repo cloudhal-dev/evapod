@@ -1,5 +1,5 @@
-//! Which origin answers a request. The rules are fixed when the agent starts, and what no rule
-//! names is a 404.
+//! Which origin answers a request. The rules come from the configuration only, and what no rule names is
+//! a 404.
 
 use std::sync::Arc;
 
@@ -27,6 +27,11 @@ pub struct Ingress {
 
 impl Ingress {
     pub fn new(rules: &[IngressConfig]) -> anyhow::Result<Self> {
+        Self { rules: Vec::new() }.changed(rules)
+    }
+
+    /// Other rules for the same site. What is known about an origin that stays is kept.
+    pub fn changed(&self, rules: &[IngressConfig]) -> anyhow::Result<Self> {
         let mut known: Vec<Rule> = Vec::new();
         for rule in rules {
             ensure!(
@@ -37,6 +42,7 @@ impl Ingress {
             let origin = Origin::parse(&rule.origin)?;
             let same = known
                 .iter()
+                .chain(&self.rules)
                 .find(|other| other.origin.authority() == origin.authority());
             let origin = same.map_or_else(|| origin.into(), |other| other.origin.clone());
             known.push(Rule {
@@ -143,6 +149,19 @@ mod tests {
         assert_eq!(port("/api/v2"), 1);
         assert_eq!(port("/apix"), 3);
         assert_eq!(port("/"), 3);
+    }
+
+    /// Otherwise a web server that is down would look healthy after a change, and would be watched twice.
+    #[test]
+    fn an_origin_that_stays_is_the_same_after_a_change() {
+        let before = ingress(&[("/", "http://127.0.0.1:1")]).unwrap();
+        let rules = ["http://127.0.0.1:2", "http://127.0.0.1:1"].map(|origin| IngressConfig {
+            path: "/new".into(),
+            origin: origin.into(),
+        });
+        let after = before.changed(&rules).unwrap();
+        assert!(Arc::ptr_eq(&before.rules[0].origin, &after.rules[1].origin));
+        assert_eq!(after.rules.len(), 2);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    certs::HostCertificate,
+    certs::{self, HostCertificate},
     config::{AllowedAgent, GatewayConfig, LimitsConfig},
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
@@ -34,8 +34,8 @@ use crate::{
     state::{State, now},
     status::{self, GatewayReport, RelayReport, Report, ServingAgent},
     transport::{
-        Closed, Connection, Endpoint, Incoming, PeerKey, RecvStream, Relay, RelayServer, SecretKey,
-        SendStream, Way,
+        self, Closed, Connection, Endpoint, Incoming, PeerKey, RecvStream, Relay, RelayServer,
+        SecretKey, SendStream, Way,
     },
     wire::{
         self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close, reset,
@@ -275,6 +275,22 @@ fn allow_list(
     Ok((AllowList::new(&agents)?, joined.problems))
 }
 
+/// Whether a gateway could start with this, as far as the files say. It changes nothing and asks nobody.
+pub fn check(config: &GatewayConfig) -> anyhow::Result<()> {
+    keys::load(&config.secret_key_file)?;
+    transport::check(&config.transport)?;
+    let joined = config.join.as_ref();
+    let joined = joined.map(|join| State::look(&join.state_dir));
+    let joined = joined.transpose()?.unwrap_or_default();
+    AllowList::new(&[config.agents.clone(), joined.agents].concat())?;
+    if let Some(relay) = &config.relay {
+        let host = relay.url.host().context("the relay URL has no host")?;
+        HostCertificate::check(host, &relay.certificate).context("the relay's certificate")?;
+        certs::for_asking(relay.ca_file.as_deref())?;
+    }
+    Ok(())
+}
+
 /// A running gateway.
 pub struct Gateway {
     endpoint: Endpoint,
@@ -303,6 +319,7 @@ impl Gateway {
                 let host = relay.url.host().context("the relay URL has no host")?;
                 let certificate = HostCertificate::new(host, &relay.certificate, &[])
                     .context("the relay's certificate")?;
+                certificate.begin_orders();
                 let (gateway, agents, state) = (key.public(), agents.clone(), state.clone());
                 let known = move |key: &PeerKey| {
                     let is_agent = |key| {
@@ -851,7 +868,7 @@ impl Registration {
         if leaves.is_none() && same_key.iter().any(|other| !other.is_leaving()) {
             warn!(
                 agent = %connection.peer().short(),
-                "this key is connected twice: a restart looks like this for a moment, a stolen key too"
+                "this key is connected twice: a restart or a change of its sites looks like this for a moment, a stolen key too"
             );
         }
         let leaves = leaves.unwrap_or_default();
@@ -961,6 +978,7 @@ mod tests {
     use crate::{
         config::{CertificateConfig, CertificateFiles, GatewayRelayConfig, TransportSettings},
         connector::{Status, Stop},
+        reload::Reload,
         transport::{Relay, RelayUrl},
     };
 
@@ -1054,7 +1072,12 @@ mod tests {
         let config = serde_json::from_value(config).unwrap();
         let (sender, mut status) = tokio::sync::watch::channel(Status::Connecting);
         let stop = Stop::default();
-        let agent = tokio::spawn(crate::agent::run(config, sender, stop.clone()));
+        let agent = tokio::spawn(crate::agent::run(
+            config,
+            sender,
+            stop.clone(),
+            Reload::never(),
+        ));
         let connected = status.wait_for(|status| *status == Status::Connected);
         timeout(Duration::from_secs(10), connected)
             .await

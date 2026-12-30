@@ -16,12 +16,13 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use evapod_core::{
     cloudflared::guard,
-    config::{self, AgentConfig, ConnectorConfig, GatewayConfig},
+    config::{self, AgentConfig, Config, ConnectorConfig, GatewayConfig},
     connector::{Connector, Status, Stop},
-    gateway::Gateway,
+    gateway::{self, Gateway},
     join, keys,
     limits::raise_open_files,
     proxy::MAX_REQUESTS,
+    reload::{self, Reload},
     state::State,
     transport::{self, PeerKey},
 };
@@ -63,6 +64,9 @@ enum Command {
         folder: PathBuf,
     },
     /// On your machine: serve the sites in the configuration
+    ///
+    /// SIGHUP makes it read the sites and their rules in its configuration again. When its standard input is a
+    /// terminal, SIGHUP ends it.
     Run {
         /// When the gateway does not allow this agent any more, go on asking instead of ending: soon at first, then every five minutes. For services.
         /// It changes nothing for the engine cloudflare
@@ -108,6 +112,11 @@ enum Command {
         standby: bool,
         config: PathBuf,
     },
+    /// On both: say whether a configuration is valid
+    ///
+    /// It reads the file and the files that it names, changes nothing and asks nobody. So it cannot see whether the
+    /// gateway allows the names, or whether an authority gives a certificate.
+    Check { config: PathBuf },
     /// On both: create a secret key and print its public key
     Keygen { file: PathBuf },
     /// Ends `cloudflared` when evapod is gone. evapod starts this by itself
@@ -193,11 +202,7 @@ fn main() -> anyhow::Result<()> {
             keep_trying,
             config,
         } => {
-            let mut config: AgentConfig = config::load(&config)?;
-            if keep_trying && let ConnectorConfig::Evapod(config) = &mut config.connector {
-                config.keep_trying = Some(LONGEST_PAUSE);
-            }
-            finish(run(config))?;
+            finish(run(&config, keep_trying))?;
         }
         Command::Share {
             what,
@@ -217,6 +222,11 @@ fn main() -> anyhow::Result<()> {
         } => {
             let expected = status::Expected { no_dns, standby };
             finish(status::show(&config, json, expected))?;
+        }
+        Command::Check { config } => {
+            let file = config.clone();
+            runtime()?.block_on(reload::aside(move |_| check(&file)))?;
+            writeln!(io::stdout(), "{} is valid", config.display()).or_else(stdout_error)?;
         }
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
         Command::Guard {
@@ -239,6 +249,14 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn check(file: &Path) -> anyhow::Result<()> {
+    let checked = match config::load_either(file)? {
+        Config::Gateway(config) => gateway::check(&config),
+        Config::Agent(config) => reload::check(&config.connector),
+    };
+    checked.with_context(|| format!("{} is not valid", file.display()))
 }
 
 fn stdout_error(error: io::Error) -> anyhow::Result<()> {
@@ -389,12 +407,13 @@ async fn reload_on_signal(file: &Path, gateway: &Gateway) -> anyhow::Result<()> 
     {
         let mut hangup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
         while hangup.recv().await.is_some() {
-            let config = config::load::<GatewayConfig>(file);
+            let file = file.to_owned();
+            let config = reload::aside(move |_| config::load::<GatewayConfig>(&file)).await;
             match config.and_then(|config| gateway.allow(&config.agents)) {
                 Ok(()) => info!("read the list of agents again; everything else needs a restart"),
                 Err(error) => error!(
                     error = format!("{error:#}"),
-                    "the configuration is not valid, so nothing has changed"
+                    "the configuration was not taken, so nothing has changed"
                 ),
             }
         }
@@ -418,7 +437,17 @@ fn ask_for_files(needed: usize) {
 
 /// Runs the connector until a signal comes and what is under way is finished, or until it gives up. A second
 /// signal is for somebody who does not want to wait.
-async fn run(config: AgentConfig) -> anyhow::Result<()> {
+async fn run(file: &Path, keep_trying: bool) -> anyhow::Result<()> {
+    let mut config: AgentConfig = config::load(file)?;
+    if keep_trying && let ConnectorConfig::Evapod(config) = &mut config.connector {
+        config.keep_trying = Some(LONGEST_PAUSE);
+    }
+    let again = file.to_owned();
+    let reload = Reload::new(move || Ok(config::load::<AgentConfig>(&again)?.connector));
+    // A terminal that closes sends SIGHUP to end what runs in it.
+    if !io::stdin().is_terminal() {
+        ask_on_signal(&reload)?;
+    }
     let stop = Stop::default();
     let mut signals = Signals::new()?;
     let asked = async {
@@ -428,19 +457,37 @@ async fn run(config: AgentConfig) -> anyhow::Result<()> {
         stop.at_once();
         anyhow::Ok(())
     };
-    run_until(config, &stop, asked).await
+    run_until(config, &stop, reload, asked).await
+}
+
+/// Asks for a reload at every SIGHUP.
+fn ask_on_signal(reload: &Reload) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut hangup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
+        let reload = reload.clone();
+        tokio::spawn(async move {
+            while hangup.recv().await.is_some() {
+                reload.ask();
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = reload;
+    Ok(())
 }
 
 /// Runs the connector until it ends. `meanwhile` goes on next to it and can tell it to `stop`.
 async fn run_until(
     config: AgentConfig,
     stop: &Stop,
+    reload: Reload,
     meanwhile: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     // With `cloudflared`, each request also has a connection from there.
     ask_for_files(2 * MAX_REQUESTS);
     let (status, mut changes) = watch::channel(Status::Connecting);
-    let connector = Connector::from(config.connector).run(status, stop.clone());
+    let connector = Connector::from(config.connector).run(status, stop.clone(), reload);
     tokio::spawn(async move {
         while changes.changed().await.is_ok() {
             info!(status = ?*changes.borrow_and_update(), "connector");

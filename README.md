@@ -78,7 +78,7 @@ The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and r
 account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
 for you. It orders only when the name leads to it, because failed orders count against limits.
 
-Both end with the terminal. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
+Ctrl-C stops them, and neither starts again with the machine. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
 back when a machine restarts, and says what to keep a copy of. [In containers](docs/container.md) says how it goes with Docker.
 
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
@@ -90,6 +90,9 @@ evapod status my-agent/agent.toml
 
 It ends with an error when something needs you, so [your machine can ask regularly](docs/service.md#being-told-when-something-is-wrong)
 and tell you.
+
+As a service, evapod can [read the rules and the sites again](docs/service.md#changing-the-configuration) while visitors are
+connected. `evapod check my-agent/agent.toml` says before that whether there is a mistake in the file.
 
 Visitors can use all of your internet connection, unless you set a limit. In `my-agent/agent.toml`, in
 megabits per second:

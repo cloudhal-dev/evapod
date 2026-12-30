@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 
 /// Creates a file that only its owner can read. Never overwrites one.
 pub fn create_private(file: &Path, content: &[u8]) -> io::Result<()> {
@@ -62,6 +62,14 @@ pub fn remove(file: &Path) -> anyhow::Result<bool> {
     };
     removed.with_context(|| format!("cannot remove {}", file.display()))?;
     Ok(true)
+}
+
+/// Whether something else is in the way of this folder. It creates nothing.
+pub fn can_be_folder(folder: &Path) -> anyhow::Result<()> {
+    if let Some(there) = folder.ancestors().find(|there| there.exists()) {
+        ensure!(there.is_dir(), "{} is not a folder", there.display());
+    }
+    Ok(())
 }
 
 /// Creates a folder for its owner alone, and those above it that are missing.

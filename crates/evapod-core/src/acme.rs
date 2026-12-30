@@ -12,6 +12,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -49,7 +50,7 @@ use tracing::{info, warn};
 use crate::{
     certs,
     config::AcmeConfig,
-    files::{create_private_folders, write_private},
+    files::{can_be_folder, create_private_folders, write_private},
     keys,
     state::now,
     status::plain,
@@ -188,24 +189,40 @@ pub struct Keeper {
     pace: Pace,
 }
 
+/// What can be seen without a trace on the disk or at the authority.
+pub fn check(hostname: &str, config: &AcmeConfig) -> anyhow::Result<Http> {
+    // It becomes a file name, and it can come from somebody else's code.
+    ensure!(
+        matches!(ServerName::try_from(hostname), Ok(ServerName::DnsName(_))),
+        "{hostname:?} is not a host name"
+    );
+    can_be_folder(&config.cache_dir).with_context(|| {
+        format!(
+            "no certificate can be kept in {}",
+            config.cache_dir.display()
+        )
+    })?;
+    Http::new(config.ca_file.as_deref())
+}
+
 impl Keeper {
     /// An error if the certificate could not be kept: then every start would order another one.
     pub fn new(hostname: &str, config: &AcmeConfig, shown: Arc<Shown>) -> anyhow::Result<Self> {
-        // It becomes a file name, and it can come from somebody else's code.
-        ensure!(
-            matches!(ServerName::try_from(hostname), Ok(ServerName::DnsName(_))),
-            "{hostname:?} is not a host name"
-        );
+        let http = check(hostname, config)?;
         let folder = config.cache_dir.join(folder_name(&config.directory_url));
         create_private_folders(&folder)?;
-        write_private(&folder.join(format!("{hostname}.test")), b"")
-            .and_then(|()| Ok(fs::remove_file(folder.join(format!("{hostname}.test")))?))
+        // Two can try it at the same time, when one of them waited long for a disk.
+        static TRIES: AtomicUsize = AtomicUsize::new(0);
+        let number = TRIES.fetch_add(1, Ordering::Relaxed);
+        let test = folder.join(format!("{hostname}.{number}.test"));
+        write_private(&test, b"")
+            .and_then(|()| Ok(fs::remove_file(&test)?))
             .with_context(|| format!("no certificate can be kept in {}", folder.display()))?;
         Ok(Self {
             hostname: hostname.to_owned(),
             directory_url: config.directory_url.clone(),
             check_address: config.check_address,
-            http: Http::new(config.ca_file.as_deref())?,
+            http,
             folder,
             shown,
             pace: PACE,
@@ -694,7 +711,7 @@ struct Meta {
 }
 
 #[derive(Clone)]
-struct Http(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
+pub struct Http(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
 
 impl Http {
     fn new(ca_file: Option<&Path>) -> anyhow::Result<Self> {
@@ -1023,6 +1040,8 @@ mod tests {
             HostCertificate::new(NAME, &CertificateConfig::Acme(config.clone()), &[]).unwrap();
         config.directory_url = "https://127.0.0.1:1/other".into();
         let other = HostCertificate::new(NAME, &CertificateConfig::Acme(config), &[]).unwrap();
+        site.begin_orders();
+        other.begin_orders();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let expected = crate::certs::CertificateState::Issued {
             until: now as u64 + 8000,
@@ -1031,6 +1050,39 @@ mod tests {
         };
         assert_eq!(site.state(), expected);
         assert_ne!(other.state(), expected);
+    }
+
+    /// The folder can be from long ago, when the site was served from there before.
+    #[tokio::test]
+    async fn a_kept_certificate_that_has_run_out_does_not_replace_a_good_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let keep = |file: &Path, from, until| {
+            let pem = pem(from, until);
+            write_private(file, pem.as_bytes()).unwrap();
+        };
+        let now = now() as i64;
+        let good = folder.path().join("good.pem");
+        keep(&good, now - 100, now + 8000);
+        let files = CertificateConfig::Files(crate::config::CertificateFiles {
+            cert_file: good.clone(),
+            key_file: good,
+        });
+        let good = HostCertificate::new(NAME, &files, &[]).unwrap();
+        for (until, is_shown) in [(now - 50, false), (now + 8000, true)] {
+            let kept = keeper(folder.path(), None).certificate_file();
+            keep(&kept, now - 100, until);
+            let config = CertificateConfig::Acme(config(folder.path(), None));
+            let site = good.changed(NAME, &config, &[]).unwrap().unwrap();
+            site.begin_orders();
+            let there = async {
+                while !site.is_there() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), there).await.unwrap();
+            let shows_the_good_one = Arc::ptr_eq(&site.for_clients(), &good.for_clients());
+            assert_eq!(shows_the_good_one, !is_shown);
+        }
     }
 
     #[test]

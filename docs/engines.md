@@ -49,7 +49,7 @@ connected gets anything. Each also needs a certificate, and only the one that se
 
 | | `evapod` | `cloudflare` |
 |---|---|---|
-| Changing rules | needs a restart of the agent | needs a restart too: evapod keeps the rules in the file and not at Cloudflare |
+| Changing rules and sites | [without a restart](service.md#changing-the-configuration). A new or a removed site cuts WebSockets | without a restart, and nobody is cut. The rules are in evapod's file and not at Cloudflare |
 | Starting with the machine | [services](service.md) for Linux and the Mac | the same ones; not tried with `cloudflared` yet |
 | Where your web server listens | `http://`, at a host and a port | the same |
 | Watching it | `evapod status`, also as JSON, [ends with an error when something needs a person](service.md#being-told-when-something-is-wrong); no metrics for Prometheus yet | the same, and Cloudflare's dashboard |
@@ -69,7 +69,7 @@ From this comparison, in the order of what harms somebody most who depends on ev
    log when a web server fails. *[Done](service.md#being-told-when-something-is-wrong).*
 5. A clear sentence when UDP is blocked and the gateway has no relay. *Done; it names both possible causes.*
 6. An agent that lets requests finish when it stops. *[Done](service.md#stopping-an-agent).*
-7. An agent that reads its rules again without a pause.
+7. An agent that reads its rules again without a pause. *[Done](service.md#changing-the-configuration).*
 
 After it: a link or a login for permanent sites, web servers with `https://`, one agent at two gateways, and getting the
 certificate before the name moves.

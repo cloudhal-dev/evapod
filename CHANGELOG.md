@@ -5,6 +5,12 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 
 ## Unreleased
 
+- `evapod run` reads its sites and rules again when it gets `SIGHUP`, without cutting anybody for a changed rule or a renewed certificate file.
+  `systemctl reload` works for an agent too. [What needs a
+  restart](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#changing-the-configuration). In a terminal `SIGHUP` still ends it.
+- `evapod check <file>` says whether the configuration of an agent or a gateway is valid, and changes nothing. The new service files call it, so
+  `systemctl reload` fails for a file with a mistake. Restart an agent once with this version before the first reload: `SIGHUP` ends an older one.
+- A message about a mistake in a configuration names the place and does not repeat the line, because it also goes into the log and the status.
 - An agent that is stopped finishes the requests under way first, for 30 seconds at most, and tells the gateway, which sends new visitors to
   another agent if there is one. [What it waits for](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#stopping-an-agent). So `evapod run`
   can take longer to end; a second Ctrl-C ends it at once. The gateway needs this version too.

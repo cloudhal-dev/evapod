@@ -90,24 +90,28 @@ pub fn connector() -> HttpConnector {
 
 impl Origin {
     pub fn parse(origin: &str) -> anyhow::Result<Self> {
+        // The messages go into the log and the status, so they repeat neither these nor a path with a token in it.
+        ensure!(
+            !origin.contains('@'),
+            "the origin must not carry credentials"
+        );
+        let host = origin.find("://").map_or(0, |scheme| scheme + 3);
+        let end = origin[host..].find(['/', '?', '#']);
+        let shown = &origin[..end.map_or(origin.len(), |end| host + end)];
         let uri: Uri = origin
             .parse()
-            .with_context(|| format!("the origin {origin:?} is not a URL"))?;
+            .with_context(|| format!("the origin {shown:?} is not a URL"))?;
         if uri.scheme_str() != Some("http") {
-            bail!("the origin {origin:?} must start with http://");
+            bail!("the origin {shown:?} must start with http://");
         }
         ensure!(
             uri.path() == "/" && uri.query().is_none(),
-            "the origin {origin:?} must not have a path"
+            "the origin {shown:?} must not have a path"
         );
         let authority = uri
             .into_parts()
             .authority
             .context("the origin has no host")?;
-        ensure!(
-            !authority.as_str().contains('@'),
-            "the origin must not carry credentials"
-        );
         Ok(Self {
             authority,
             seen: Mutex::default(),

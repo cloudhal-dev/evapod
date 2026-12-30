@@ -14,6 +14,9 @@ User=evapod
 Environment=NO_COLOR=1
 WorkingDirectory=/var/lib/evapod/%i
 ExecStart=/usr/local/bin/evapod run --keep-trying /var/lib/evapod/%i/agent.toml
+# A signal has no answer. So a file with a mistake makes the reload fail here, and evapod goes on as before.
+ExecReload=/usr/local/bin/evapod check /var/lib/evapod/%i/agent.toml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 # It reconnects by itself, so it ends only for an error. When the gateway has revoked it, it goes on asking, at last every five minutes.
 RestartSec=10

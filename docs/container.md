@@ -102,6 +102,19 @@ docker compose exec evapod evapod status my-agent/agent.toml
   */5 * * * * root s="/usr/bin/docker compose -f /path/to/compose.yaml exec -T evapod evapod status my-agent/agent.toml"; $s >/dev/null 2>&1 || sleep 60; text=$($s 2>&1 >/dev/null) || /path/to/your-command "$text"
   ```
 
+- **After a change in `agent.toml`,** or in the `[[agent]]` sections of `gateway.toml`, look at the file, and then ask evapod to [read it
+  again](service.md#changing-the-configuration):
+
+  ```bash
+  docker compose exec evapod evapod check my-agent/agent.toml
+  ```
+
+  ```bash
+  sudo kill -HUP "$(docker inspect -f '{{.State.Pid}}' "$(docker compose ps -q evapod)")"
+  ```
+
+  Not with `docker compose kill`: Docker takes every signal that it sends for the wish that the container ends, and does not start it again after a
+  crash. With `tty: true` in the compose file the signal does nothing.
 - **What to keep a copy of** is the same: the folder with the keys.
 - An update is `docker compose pull` and `docker compose up -d`. An agent first [finishes what is under
   way](service.md#stopping-an-agent), and a gateway cuts all connections. Keep `stop_grace_period`: without it Docker gives an agent only 10
