@@ -81,6 +81,20 @@ nobody has to believe GitHub about them. For macOS we do not promise that.
 **The container image** is a file of the release too, `evapod-0.1.0-container.tar`, and it is checked in the same way. What has its digest on
 `ghcr.io` is the same image; [container.md](container.md#checking-the-image) says how to compare.
 
+## From crates.io
+
+With 0.1 evapod goes there as well, so that nobody else can offer something under this name. **Nothing is there yet.**
+
+`cargo binstall evapod` (cargo-binstall 1.31 or newer) fetches the archive of the release and wants both proofs: our signature for that
+archive, and GitHub's attestation that the file comes from our repository. If one of them is missing it fails: it builds nothing and takes nothing from
+others, unless you say so with `--strategies` or `--skip-signatures`. 1.30 checks only our signature, 1.4 to 1.29 refuse to install it,
+**and still older ones check nothing.** It warns about our key because it is of the kind Ed25519, as OpenSSH makes them; that is no sign of a false file.
+
+`cargo install evapod --locked` builds it on your machine. **What it builds does not carry our signature.**
+
+Both begin at crates.io, and the key that cargo-binstall uses is in the package there. So neither protects against somebody who has taken over the account
+that publishes. crates.io knows people by their GitHub account. An archive that you check with a key you had before does protect you.
+
 ## Versions
 
 `MAJOR.MINOR.PATCH`. Before 1.0:
@@ -100,7 +114,7 @@ version becomes the text of its release, where only whole addresses work as link
 
 ## Making a release
 
-1. With one pull request, set the version in `Cargo.toml` and `Cargo.lock` and turn "Unreleased" in `CHANGELOG.md` into
+1. With one pull request, set the version in `Cargo.toml`, there also in the line of `evapod-core`, and in `Cargo.lock`, and turn "Unreleased" in `CHANGELOG.md` into
    `## 0.1.0 (2027-01-31)`. The checks fail when the changelog says nothing about the version, because a tag cannot be repaired.
 2. Tag that commit on `main` and push the tag. A tag cannot be moved or deleted afterwards.
 
@@ -115,7 +129,8 @@ version becomes the text of its release, where only whole addresses work as link
 3. The workflow builds for Linux and macOS and makes a **draft** that only maintainers see. If a Mac was missing, run
    the failed jobs again.
 4. Sign it. The script first checks that the tag is on `main`, that the draft has exactly the files it should have, and
-   GitHub's attestation for each. Then it asks for the passphrase.
+   GitHub's attestation for each. Then it asks for the passphrase twice: for `SHA256SUMS`, and for a signature of each archive
+   that `cargo binstall` looks at.
 
    ```bash
    release/sign.sh v0.1.0 ~/.ssh/evapod-release
@@ -135,6 +150,35 @@ version becomes the text of its release, where only whole addresses work as link
    release/formula.sh release-files > ../homebrew-tap/Formula/evapod.rb
    ```
 
+8. Publish on crates.io, by hand, and only after step 5: the package points to the archives of the release. What is there stays there.
+   First look, in a copy of the repository without changes of yours. This publishes nothing:
+
+   ```bash
+   git switch --detach v0.1.0
+   ```
+
+   ```bash
+   cargo publish --workspace --locked --dry-run
+   ```
+
+   Then make a token on [crates.io](https://crates.io/settings/tokens) that ends tomorrow (one that ends today has ended already) and may only do `publish-update` for `evapod` and
+   `evapod-core`; the first time it needs `publish-new`. The account needs an e-mail address that was confirmed. No workflow gets a token.
+
+   ```bash
+   cargo login
+   ```
+
+   ```bash
+   cargo publish --workspace --locked
+   ```
+
+   ```bash
+   cargo logout
+   ```
+
+   Take the token back on the same page at once. If it stops after `evapod-core`, go on with `cargo publish -p evapod --locked`. Then try
+   `cargo binstall evapod` on a machine that has none.
+
 ## The key
 
 A person makes it on their own machine, with a passphrase, and it never goes to GitHub:
@@ -149,6 +193,8 @@ its end. The checks compare the two:
 ```text
 evapod namespaces="evapod-release" ssh-ed25519 AAAA...
 ```
+
+`pubkey` in `crates/evapod/Cargo.toml` has room for one only: the key that signs the next release.
 
 The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0lJ3et00n5L13NmsYNU`.
 
@@ -165,6 +211,8 @@ The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0
 - The workflow for the container image has not run either. A pull request tries everything in it but `ghcr.io` itself: a registry of its
   own takes the image there.
 - A second key in `release/signers`, for the day on which the first one is lost.
+- The names `evapod` and `evapod-core` on crates.io belong to nobody yet, and nothing was published there. `cargo binstall` was tried with made-up
+  releases on one machine (`release/try-binstall.sh`), so without GitHub's attestation, which exists only for a real one.
 - "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
 - The drafting part of the workflow has not run yet, because only a tag starts it. Look at the first draft closely.
 - The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to

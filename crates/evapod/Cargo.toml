@@ -1,11 +1,29 @@
 [package]
 name = "evapod"
-description = "A tunnel with your own gateway (early development, not for use)"
+description = "Puts your own web server on a public host name without opening a port, through a gateway of yours or Cloudflare"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+keywords = ["tunnel", "self-hosted", "reverse-proxy", "quic"]
+categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
+publish = ["crates-io"]
+# `signers` and `LICENSE` are links, because a package holds only what is in its folder.
+include = ["/src", "/signers", "/LICENSE", "/README.md"]
+
+# `cargo binstall evapod` fetches our archive. Building it, or taking what others have built, would pass by our signature.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/evapod-{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "evapod-{ version }-{ target }/{ bin }"
+disabled-strategies = ["quick-install", "compile"]
+
+# The key that signs this version. release/sign.sh refuses any other.
+[package.metadata.binstall.signing]
+algorithm = "ssh"
+pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK1cfgjUDTGu2rMHneYGaRZls3x+wG4Rr7g5L9PSVeNe"
+github-attestations = true
 
 [dependencies]
 anyhow.workspace = true

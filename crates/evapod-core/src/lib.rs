@@ -1,4 +1,5 @@
-//! The evapod engine.
+//! A part of [evapod](https://github.com/cloudhal-dev/evapod) that promises nothing to others: anything in it can change
+//! with every version. It is here because the command `evapod` needs it.
 //!
 //! [`gateway`] runs on a server with a public address and forwards visitors' TLS connections, still
 //! encrypted, to the agent that serves the host name. [`agent`] runs next to the origin, dials out

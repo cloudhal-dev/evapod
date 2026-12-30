@@ -13,7 +13,7 @@ use ring::{
     signature::{ED25519, UnparsedPublicKey},
 };
 
-const SIGNERS: &str = include_str!("../../../release/signers");
+const SIGNERS: &str = include_str!("../signers");
 /// What the signature is for. The same key may sign other things, and they are no release.
 const NAMESPACE: &[u8] = b"evapod-release";
 const MAGIC: &[u8] = b"SSHSIG";
@@ -233,6 +233,20 @@ mod tests {
             let error = self.verify(name, "0.1.0").unwrap_err();
             assert!(error.contains(why), "{error}");
         }
+    }
+
+    /// It would refuse every archive that we sign.
+    #[test]
+    fn cargo_binstall_gets_a_key_that_may_sign() {
+        let manifest = include_str!("../Cargo.toml");
+        let key = manifest.lines().find_map(|line| {
+            let key = line.strip_prefix("pubkey = \"")?.strip_suffix('"')?;
+            Some(keys(&format!("evapod {key}")).unwrap())
+        });
+        let [key] = &key.expect("a key for cargo-binstall")[..] else {
+            panic!("more than one key");
+        };
+        assert!(keys(SIGNERS).unwrap().contains(key));
     }
 
     #[test]

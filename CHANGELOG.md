@@ -20,4 +20,6 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
   [moving](https://github.com/cloudhal-dev/evapod/blob/main/docs/moving.md) between the two. There, Cloudflare can read what visitors send.
 - [Services](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md) for Linux and the Mac, and what to keep a copy of.
 - [One line that installs evapod](https://github.com/cloudhal-dev/evapod/blob/main/docs/releasing.md#installing-with-one-line) after it has checked our signature.
+- `evapod` on crates.io. `cargo binstall evapod` fetches the archive of the release and [checks our
+  signature](https://github.com/cloudhal-dev/evapod/blob/main/docs/releasing.md#from-cratesio); `cargo install` builds it without one.
 - [A container image](https://github.com/cloudhal-dev/evapod/blob/main/docs/container.md) for both processors, without a shell and without root.

@@ -19,17 +19,20 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # What the commit says and not what lies here.
 git show "$commit:release/signers" > "$work/signers"
+git show "$commit:crates/evapod/Cargo.toml" | sed -n 's/^pubkey = "\(.*\)"$/evapod namespaces="file" \1/p' > "$work/binstall"
 mkdir "$work/files"
 gh release download "$tag" -R $repo -D "$work/files"
 cd "$work/files"
-rm -f SHA256SUMS.sig
-expected=(SHA256SUMS)
+expected=(SHA256SUMS) archives=()
 # In the order of `ls`, which is also the order in SHA256SUMS.
 for part in aarch64-apple-darwin.tar.gz aarch64-unknown-linux-gnu.tar.gz container.tar \
   x86_64-apple-darwin.tar.gz x86_64-unknown-linux-gnu.tar.gz; do
   expected+=("evapod-${tag#v}-$part")
+  [ "$part" = container.tar ] || archives+=("evapod-${tag#v}-$part")
 done
 expected+=(install.sh)
+# What an earlier try may have left.
+rm -f SHA256SUMS.sig "${archives[@]/%/.sig}"
 [ "$(LC_ALL=C ls -A)" = "$(printf '%s\n' "${expected[@]}")" ] || die "the draft has other files than expected: $(ls -A)"
 [ "$(awk '{print $2}' SHA256SUMS)" = "$(printf '%s\n' "${expected[@]:1}")" ] || die "SHA256SUMS names other files"
 shasum -a 256 -c SHA256SUMS
@@ -45,6 +48,13 @@ done
 ssh-keygen -Y sign -n evapod-release -f "$key" SHA256SUMS
 ssh-keygen -Y verify -f "$work/signers" -I evapod -n evapod-release -s SHA256SUMS.sig < SHA256SUMS \
   || die "the key is not in release/signers of $tag, so nobody could check this signature"
-gh release upload "$tag" -R $repo --clobber SHA256SUMS.sig
+# cargo-binstall knows no list of files. It wants a signature for each archive, for the purpose `file`.
+echo "Once more, for cargo-binstall:"
+ssh-keygen -Y sign -n file -f "$key" "${archives[@]}"
+for file in "${archives[@]}"; do
+  ssh-keygen -Y verify -f "$work/binstall" -I evapod -n file -s "$file.sig" < "$file" \
+    || die "the key is not the pubkey in crates/evapod/Cargo.toml of $tag, so cargo binstall would refuse $file"
+done
+gh release upload "$tag" -R $repo --clobber SHA256SUMS.sig "${archives[@]/%/.sig}"
 echo "Signed. Look at the draft, and publish it with:"
 echo "  gh release edit $tag -R $repo --draft=false"
