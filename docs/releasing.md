@@ -119,7 +119,11 @@ version becomes the text of its release, where only whole addresses work as link
 
 1. With one pull request, set the version in `Cargo.toml`, there also in the line of `evapod-core`, and in `Cargo.lock`, and turn "Unreleased" in `CHANGELOG.md` into
    `## 0.1.0 (2027-01-31)`. The checks fail when the changelog says nothing about the version, because a tag cannot be repaired.
-2. Tag that commit on `main` and push the tag. A tag cannot be moved or deleted afterwards.
+2. Tag that commit on `main` and push the tag. A tag cannot be moved or deleted afterwards, so fetch first and look whether the version is there:
+
+   ```bash
+   git fetch origin && git show origin/main:Cargo.toml | grep '^version'
+   ```
 
    ```bash
    git tag v0.1.0 origin/main

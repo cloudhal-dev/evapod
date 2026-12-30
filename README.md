@@ -88,6 +88,15 @@ evapod join <code> http://127.0.0.1:3000 my-agent
 evapod run my-agent/agent.toml
 ```
 
+The new `my-agent/agent.toml` has one rule, which sends everything to your web server. With more of them, a part of the site can come from
+another one. A path counts with everything below it, and **the first rule that fits wins**, so the one for everything comes last:
+
+```toml
+ingress = [{ path = "/api", origin = "http://127.0.0.1:4000" }, { origin = "http://127.0.0.1:3000" }]
+```
+
+Your web server finds the visitor's address in `X-Forwarded-For`; evapod throws away what the visitor wrote there.
+
 Does somebody else have an account on that machine? Write `-` instead of the code, and evapod asks for it.
 Others can see the commands that you run.
 
@@ -100,7 +109,7 @@ Ctrl-C stops them, and neither starts again with the machine. [Running for good]
 back when a machine restarts, and says what to keep a copy of. [In containers](docs/container.md) says how it goes with Docker.
 
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS
-record points to the gateway, and whether your web server answers:
+record points to the gateway, and whether your web server answered the last visitors:
 
 ```bash
 evapod status my-agent/agent.toml
@@ -121,8 +130,8 @@ to_visitors_mbit = 20      # pages and downloads: your upload
 from_visitors_mbit = 50    # what visitors upload: your download
 ```
 
-`evapod gateway agents gateway.toml` shows who may serve what, and
-`evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
+On the server, `sudo evapod gateway agents gateway.toml` shows who may serve what, and
+`sudo evapod gateway revoke gateway.toml app.example.com` takes it back within a second.
 
 ### Networks that block UDP
 
@@ -139,7 +148,7 @@ certificate = { from = "acme", cache_dir = "acme" }
 ```
 
 The gateway gets and renews the certificate for its own name, in the same way as an agent does, with an account of
-its own at Let's Encrypt. `evapod status gateway.toml` shows how that goes. It still has no certificate for your
+its own at Let's Encrypt. `sudo evapod status gateway.toml` shows how that goes. It still has no certificate for your
 sites and cannot read what passes.
 
 Codes that you make from now on contain this address, and an agent uses it only when UDP does not get through. An
@@ -203,7 +212,7 @@ share_domain = "share.example.com"
 The owner of the gateway makes a code, once for each person who shares:
 
 ```bash
-evapod gateway invite gateway.toml --share
+sudo evapod gateway invite gateway.toml --share
 ```
 
 With it you get an address. The next time, `evapod share 3000` is enough, and the address is the same:

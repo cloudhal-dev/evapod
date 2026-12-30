@@ -131,6 +131,14 @@ evapod check /usr/local/var/evapod/my-agent/agent.toml && sudo launchctl kill SI
   When the agent cannot connect with the new sites, the connections from before stay, and `evapod status` says why.
 - **For a new name** make its record in the DNS first. Then let the gateway allow it; for an agent that is connected, that cuts all its connections for a
   moment. Then reload the agent.
+
+  The gateway allows it with a section in `gateway.toml`, next to what the agent may do since it joined. `evapod gateway agents` shows the key:
+
+  ```toml
+  [[agent]]
+  key = "<the 64 characters of the agent's key>"
+  hostnames = ["two.example.com"]
+  ```
 - **A certificate from files** that you have renewed is shown to the next visitor, and nobody is cut. The program that renews it can do this by
   itself, but the files have to be where the agent can read them: copy both into its folder, owned by `evapod`, the key with `chmod 600`, and
   then reload.
@@ -324,6 +332,9 @@ the disk, and everything was as they had said.
 
 On a Mac we started the service without `UserName`, for one user and not for the system, and killed evapod: it came back
 within 14 seconds.
+
+On 2026-12-30, somebody who had only these pages set up both services from the archive of 0.0.1, in containers with systemd. `systemctl reload` took
+a good file and refused a bad one, on both sides and during a download.
 
 **Not tried:** a restart of a Mac, a Raspberry Pi, `cloudflared` inside the service for Linux, and a move to a server with
 another address, including the change in the DNS.
