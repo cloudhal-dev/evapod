@@ -249,7 +249,7 @@ The usual tools do not know iroh's advisories (spike §7). So:
 ### 11. Protocol versions
 
 The application protocol name carries the version. A gateway speaks its own version and the one before it for
-at least six months, so a gateway can always be updated first. Until the first release, versions change
+at least six months, so a gateway can always be updated first. Until 0.1, versions change
 without that promise. The change in section 14 keeps it all the same, so that it is tried once before it counts.
 
 ### 12. A page for an hour

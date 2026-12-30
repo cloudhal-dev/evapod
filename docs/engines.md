@@ -57,7 +57,7 @@ connected gets anything. Each also needs a certificate, and only the one that se
 | Large attacks | what your server and its provider withstand | Cloudflare's network |
 | HTTP/3, IPv6 for visitors | no HTTP/3; IPv6 is not tested | both, from Cloudflare |
 
-## Before the first release
+## Before 0.1
 
 From this comparison, in the order of what harms somebody most who depends on evapod when Cloudflare is gone:
 

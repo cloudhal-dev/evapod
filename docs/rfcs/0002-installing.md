@@ -110,3 +110,9 @@ library, without a shell and without OpenSSL. [container.md](../container.md) sa
 1. The table above, in this order. The first proposal had left the container image for later; the maintainer wanted it with 0.1.
 2. crates.io with 0.1, by hand, by a person.
 3. No paid check by Apple for 0.1.
+
+## Changed since
+
+On 2026-12-30 the maintainer decided to publish versions 0.0.x before 0.1, for trying evapod. They come as archives, with `install.sh`, in our
+Homebrew tap and as a container image. crates.io still waits for 0.1, as point 2 says. People who did not write evapod, or agents that
+did not, look for reasons against each of these versions first.

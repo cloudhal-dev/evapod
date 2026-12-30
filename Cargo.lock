@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "evapod"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "evapod-core"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "evapod-lab"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "bytes",

@@ -2,9 +2,9 @@
 
 Put a web server that runs on your own machine on a public host name, without opening a port at home.
 
-> **Status: early development. Do not use it yet.** There is no release, nobody has reviewed its security from
-> outside, and its configuration and protocol change without notice. Where the work stands is in the
-> [roadmap](docs/roadmap.md).
+> **Status: early. Try it, but do not depend on it yet.** Nobody has reviewed its security from outside, and until 0.1 its
+> configuration and protocol can change with every version. The [changes](CHANGELOG.md) name what we know does not work well, and
+> the [roadmap](docs/roadmap.md) says what is left before 0.1.
 
 ```
 visitor ── HTTPS ──▶ evapod gateway ◀── dials out (QUIC, or a relay over TCP) ── evapod run ──▶ http://localhost
@@ -25,6 +25,17 @@ service run by its authors.
 evapod never changes from one to the other by itself. If you lose one, whatever the reason, you can move to the
 other: you change the connector and the DNS record, and the rules for your sites stay as they are.
 [Moving](docs/moving.md) says how.
+
+## Installing
+
+On Linux (64 bits, glibc 2.31 or newer) and on a Mac. It checks our signature before it installs anything:
+
+```bash
+curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/install.sh | sudo sh
+```
+
+You need it on the server and on your own machine. [Releasing](docs/releasing.md#installing-with-one-line) says how to install without
+`sudo`, what this line does not protect against, and how to check an archive by hand. There is also a [container image](docs/container.md).
 
 ## Setting up a site
 
@@ -269,7 +280,7 @@ two more that type the commands of a person. Some scripts in `lab/` need macOS, 
 |---|---|
 | `crates/evapod-core` | the engine: gateway, agent, rules, connectors |
 | `crates/evapod` | the command |
-| [`release/`](docs/releasing.md) | how a release is built, signed and checked; there is none yet |
+| [`release/`](docs/releasing.md) | how a release is built, signed and checked |
 | `crates/evapod-lab`, `lab/` | test server, load client and measurements; never shipped |
 | [`docs/rfcs`](docs/rfcs/0001-evapod.md) | the design |
 | [`docs/spike-2026-12.md`](docs/spike-2026-12.md) | what was measured, and what failed |

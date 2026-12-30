@@ -33,7 +33,7 @@ use tracing_subscriber::EnvFilter;
 /// Often enough for somebody who gives a right back, and seldom enough for the log and the gateway.
 const LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
 
-/// A tunnel with your own gateway (early development, not for use).
+/// A tunnel with your own gateway (an early version, for trying).
 #[derive(Parser)]
 #[command(
     name = "evapod",

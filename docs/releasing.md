@@ -1,7 +1,7 @@
 # Releasing
 
-How a release of evapod comes about, and how anybody can check one. There is none yet, and the
-[roadmap](roadmap.md) says what has to happen first.
+How a release of evapod comes about, and how anybody can check one. The
+[roadmap](roadmap.md) says what has to happen before 0.1.
 
 ## Two proofs
 
@@ -21,7 +21,7 @@ false list of signers from a repository that was taken over.
 
 `install.sh` is a file of each release. It fetches the archive for this machine, checks our signature with the key that is written in it,
 compares the file, and puts `evapod` into `/usr/local/bin`. If anything does not fit, it installs nothing. It does nothing else: no
-service, no change to your shell. **There is no release yet, so this does not work yet:**
+service, no change to your shell:
 
 ```bash
 curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/install.sh | sudo sh
@@ -33,7 +33,7 @@ Without `sudo`, into a folder of yours:
 curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/install.sh | sh -s -- --to "$HOME/.local/bin"
 ```
 
-`--version 0.1.0` takes that version; without it, evapod never goes back to an older one. The same line is also the update. It needs
+`--version 0.0.1` takes that version; without it, evapod never goes back to an older one. The same line is also the update. It needs
 `curl` and `ssh-keygen` (the package `openssh-client` or `openssh-clients`), and on Linux 64 bits and glibc 2.31 or newer, so not Alpine.
 
 With `sudo` it refuses a folder that others than root can change, because they could then change a program that root runs. It says which
@@ -53,7 +53,7 @@ To be safe from the first, fetch the archive and check it as below, with an evap
 Put the file next to `SHA256SUMS` and `SHA256SUMS.sig` from the same release. If you have an evapod already:
 
 ```bash
-evapod verify evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+evapod verify evapod-0.0.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 It has the keys built in, and also says when the file is older than itself. Without one, OpenSSH does the same,
@@ -71,14 +71,14 @@ Both have to succeed: the first says that the list is ours, the second that your
 second is `shasum -a 256 --check --ignore-missing SHA256SUMS`. For GitHub's attestation:
 
 ```bash
-gh attestation verify evapod-0.1.0-x86_64-unknown-linux-gnu.tar.gz -R cloudhal-dev/evapod
+gh attestation verify evapod-0.0.1-x86_64-unknown-linux-gnu.tar.gz -R cloudhal-dev/evapod
 ```
 
 **The files for Linux can be built again.** The same commit gives the same bytes in the image that
 [`release.yml`](../.github/workflows/release.yml) names, with `release/build.sh x86_64-unknown-linux-gnu`. So
 nobody has to believe GitHub about them. For macOS we do not promise that.
 
-**The container image** is a file of the release too, `evapod-0.1.0-container.tar`, and it is checked in the same way. What has its digest on
+**The container image** is a file of the release too, `evapod-0.0.1-container.tar`, and it is checked in the same way. What has its digest on
 `ghcr.io` is the same image; [container.md](container.md#checking-the-image) says how to compare.
 
 ## From crates.io
@@ -99,6 +99,8 @@ that publishes. crates.io knows people by their GitHub account. An archive that 
 
 `MAJOR.MINOR.PATCH`. Before 1.0:
 
+- **0.0.x** is for trying evapod. Every one of these versions can change anything, the protocol too, and the changelog then says what to do,
+  first of all. Update the gateway and its agents together. What is promised below begins with 0.1.
 - **PATCH** (0.1.1) only repairs. Nobody has to change anything.
 - **MINOR** (0.2.0) can bring something new, and something that needs a hand. The changelog then says what to do, first of all.
 
@@ -106,7 +108,8 @@ A command, an option or a field of a configuration file goes away in two steps: 
 accepts it, and a later one, a minor version, takes it out. The protocol has its own rule: a gateway speaks the version before
 its own for at least six months (RFC 0001, section 11), so update the gateway first.
 
-There is no calendar. A release comes when nothing is left in its milestone but the release itself, and for a high or critical security defect within 72 hours.
+There is no calendar. 0.1 comes when nothing is left in its milestone but the release itself, a version 0.0.x when there is something to try and people who did not
+write it have found no reason against it. A high or critical security defect is repaired in a release within 72 hours, also before 0.1.
 Only the newest one gets repairs.
 
 [CHANGELOG.md](../CHANGELOG.md) is written by hand, in words for people who use evapod, with the change itself. The section of a
@@ -206,14 +209,17 @@ The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0
 - **If a key is stolen,** take it out at once, release with the other one, and say so in a security advisory:
   installed versions go on trusting it until they are updated.
 
-## Before the first release
+## What the first releases have to show
 
-- The workflow for the container image has not run either. A pull request tries everything in it but `ghcr.io` itself: a registry of its
-  own takes the image there.
+- The part of the workflow that makes the draft, and the one that copies the container image to `ghcr.io`, first run with 0.0.1, because only a tag and
+  a published release start them. Look at the first draft closely.
+- `cargo binstall` was tried with made-up releases on one machine (`release/try-binstall.sh`), so without GitHub's attestation, which exists only for a
+  real one. The names `evapod` and `evapod-core` on crates.io belong to nobody yet.
+
+Left before 0.1:
+
 - A second key in `release/signers`, for the day on which the first one is lost.
-- The names `evapod` and `evapod-core` on crates.io belong to nobody yet, and nothing was published there. `cargo binstall` was tried with made-up
-  releases on one machine (`release/try-binstall.sh`), so without GitHub's attestation, which exists only for a real one.
 - "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
-- The drafting part of the workflow has not run yet, because only a tag starts it. Look at the first draft closely.
-- The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
-  start it. [RFC 0002](rfcs/0002-installing.md) has ways to install that do not go through a browser.
+
+The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
+start it. [RFC 0002](rfcs/0002-installing.md) has ways to install that do not go through a browser.
