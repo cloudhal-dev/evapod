@@ -1,8 +1,8 @@
 # RFC 0001: evapod
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
-  connector means for the rules and for the promise. **Section 14 is proposed** and not built.
-  Nothing is released.
+  connector means for the rules and for the promise. Section 14 was accepted on 2026-12-30
+  and is not built yet. Nothing is released.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -103,7 +103,7 @@ what it does to other uploads stayed unclear, so [Cubic stays the default](../in
 
 The gateway gives each new visitor to the next connection of the agent's **newest run**. An older run is used
 only when the newest one takes nobody, because an agent that was killed looks alive until its timeout. The run
-number is part of the registration. A run that is leaving comes after all others (section 14, proposed).
+number is part of the registration. A run that is leaving comes after all others (section 14).
 
 ### 4. Names, keys and joining
 
@@ -194,7 +194,7 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | Connections to the relay per key | 4 |
 | Open files | raised at the start as far as the system lets us, and a warning when that is too few |
 | Time until a silent peer counts as gone | 10 s |
-| Requests under way when an agent stops | up to 30 s, then they are cut (section 14, proposed) |
+| Requests under way when an agent stops | up to 30 s, then they are cut (section 14) |
 
 The total is new. In the spike memory is bounded only per visitor, and 4,096 stalled ones could take about
 10 GB (spike §3). With a total, a paused video no longer has to be cut off after two minutes. Nobody can see how
@@ -304,7 +304,7 @@ when they are there.
 
 ### 14. An agent that stops
 
-*Proposed on 2026-12-30.* Until now an agent that stops cuts every download and upload under way, also when another agent stands by
+*Added on 2026-12-30.* Until now an agent that stops cuts every download and upload under way, also when another agent stands by
 and takes the new visitors. So somebody notices every update of evapod. This section is about the `evapod` connector: `cloudflared` has a
 way of its own, and evapod waits for it already.
 
