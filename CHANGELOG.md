@@ -12,6 +12,10 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
   nobody could use.
 - `evapod gateway revoke` takes the right of an agent that joined also while `gateway.toml` has a mistake in it.
 - `evapod status` shows how evapod is doing also while its file has a mistake.
+- A gateway or an agent whose disk is slow or does not answer goes on serving. Before, one agent that joined, or one certificate that was written, could stop
+  connections of others until the disk was done.
+- `evapod join` and `evapod share` keep the new folder when the gateway's answer did not come, and say how to go on. Before, they removed the
+  key, although the gateway may have let the agent in already.
 - A log that goes to a file has no codes for colours. `EVAPOD_LOG` is as before, and `NO_COLOR` turns them off in a terminal.
 
 ## 0.0.1 (2026-12-30)

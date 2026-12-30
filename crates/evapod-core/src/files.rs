@@ -6,9 +6,61 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+    sync::{Condvar, Mutex},
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, ensure};
+use tokio::sync::oneshot;
+
+/// Does something that waits for the disk on a thread of its own. A disk can take seconds or never answer, and on a
+/// thread of Tokio that would stop connections that have nothing to do with it. Whoever stops waiting does not stop
+/// the work; `work` can ask whether anybody still waits.
+pub async fn aside<T: Send + 'static>(
+    work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    let (send, done) = oneshot::channel();
+    // Tokio would wait at the end for a thread of its own.
+    thread::Builder::new()
+        .name("files".into())
+        .spawn(move || {
+            let result = work(&|| !send.is_closed());
+            send.send(result).ok()
+        })
+        .context("cannot start a thread")?;
+    done.await.context("the work with files has failed")
+}
+
+/// How many are being written, and who hears that one is done.
+static WRITING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Something that must not be lost is being written as long as this lives. It goes with the work to its thread.
+#[derive(Debug)]
+pub struct Writing(());
+
+impl Writing {
+    pub fn begin() -> Self {
+        *WRITING.0.lock().expect("no panic while counting") += 1;
+        Self(())
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        *WRITING.0.lock().expect("no panic while counting") -= 1;
+        WRITING.1.notify_all();
+    }
+}
+
+/// For the end of the program, which waits for no thread by itself. Says whether everything was written in time.
+pub fn wait_for_writes(limit: Duration) -> bool {
+    let writing = WRITING.0.lock().expect("no panic while counting");
+    let waited = WRITING
+        .1
+        .wait_timeout_while(writing, limit, |count| *count > 0);
+    !waited.expect("no panic while counting").1.timed_out()
+}
 
 /// Creates a file that only its owner can read. Never overwrites one.
 pub fn create_private(file: &Path, content: &[u8]) -> io::Result<()> {

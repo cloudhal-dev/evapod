@@ -6,6 +6,7 @@
 //! when it meets itself there. That tests the DNS, the gateway and the port in one go.
 
 use std::{
+    collections::BTreeMap,
     fs,
     future::Future,
     hash::{BuildHasher, Hasher, RandomState},
@@ -42,6 +43,7 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::{TcpStream, lookup_host},
+    sync::OwnedMutexGuard,
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsConnector;
@@ -50,7 +52,7 @@ use tracing::{info, warn};
 use crate::{
     certs,
     config::AcmeConfig,
-    files::{can_be_folder, create_private_folders, write_private},
+    files::{self, can_be_folder, create_private_folders, write_private},
     keys,
     state::now,
     status::plain,
@@ -218,6 +220,8 @@ impl Keeper {
         write_private(&test, b"")
             .and_then(|()| Ok(fs::remove_file(&test)?))
             .with_context(|| format!("no certificate can be kept in {}", folder.display()))?;
+        // One name for each file, see `turn`.
+        let folder = folder.canonicalize()?;
         Ok(Self {
             hostname: hostname.to_owned(),
             directory_url: config.directory_url.clone(),
@@ -231,12 +235,12 @@ impl Keeper {
 
     /// Never ends.
     pub async fn run(self) {
-        match self.read_account() {
+        match self.read_account().await {
             Ok(Some(account)) => self.show_caa(&account),
             Ok(None) => {}
             Err(error) => self.failed(&error),
         }
-        let mut certificate = match self.read_certificate() {
+        let mut certificate = match self.read_certificate().await {
             Ok(certificate) => certificate,
             Err(error) => {
                 warn!(
@@ -293,7 +297,7 @@ impl Keeper {
                         "a new certificate"
                     );
                     self.shown.deploy(&certificate);
-                    let kept = write_private(&self.certificate_file(), pem.as_bytes());
+                    let kept = keep(self.certificate_file(), pem.into()).await;
                     if certificate.renew_at(1.0) > now() {
                         match kept {
                             Ok(()) => self.shown.problem(None),
@@ -516,7 +520,7 @@ impl Keeper {
     async fn account(&self) -> anyhow::Result<Account> {
         let _alone = ACCOUNT.lock().await;
         let builder = Account::builder_with_http(Box::new(self.http.clone()));
-        if let Some(kept) = self.read_account()? {
+        if let Some(kept) = self.read_account().await? {
             self.show_caa(&kept);
             let account = builder.from_credentials(kept.credentials).await;
             return account.map_err(in_words);
@@ -534,7 +538,7 @@ impl Keeper {
             authority,
             credentials,
         };
-        write_private(&self.account_file(), &serde_json::to_vec_pretty(&kept)?)?;
+        keep(self.account_file(), serde_json::to_vec_pretty(&kept)?).await?;
         info!(uri = kept.uri, "a new account at the certificate authority");
         self.show_caa(&kept);
         Ok(account)
@@ -553,9 +557,9 @@ impl Keeper {
         self.folder.join(format!("{}.pem", self.hostname))
     }
 
-    fn read_account(&self) -> anyhow::Result<Option<KeptAccount>> {
+    async fn read_account(&self) -> anyhow::Result<Option<KeptAccount>> {
         let file = self.account_file();
-        let Some(text) = read_private(&file)? else {
+        let Some(text) = read_private(file.clone()).await? else {
             return Ok(None);
         };
         // Never replaced by itself: a CAA record may name this account.
@@ -568,9 +572,9 @@ impl Keeper {
         Ok(Some(account))
     }
 
-    fn read_certificate(&self) -> anyhow::Result<Option<Certificate>> {
+    async fn read_certificate(&self) -> anyhow::Result<Option<Certificate>> {
         let file = self.certificate_file();
-        let Some(pem) = read_private(&file)? else {
+        let Some(pem) = read_private(file.clone()).await? else {
             return Ok(None);
         };
         let certificate = Certificate::read(&pem);
@@ -829,13 +833,40 @@ fn folder_name(directory_url: &str) -> String {
         .into()
 }
 
-fn read_private(file: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    if !file.exists() {
-        return Ok(None);
-    }
-    keys::require_private(file)?;
-    let content = fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
-    Ok(Some(content))
+/// One after the other for each file. An order that was given up can still be writing, and whoever comes next must find
+/// what it wrote, and not write at the same time.
+async fn turn(file: &Path) -> OwnedMutexGuard<()> {
+    static FILES: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> =
+        Mutex::new(BTreeMap::new());
+    let file = {
+        let mut files = FILES.lock().expect("no panic while held");
+        files.entry(file.to_owned()).or_default().clone()
+    };
+    file.lock_owned().await
+}
+
+async fn read_private(file: PathBuf) -> anyhow::Result<Option<Vec<u8>>> {
+    let turn = turn(&file).await;
+    let read = move || {
+        let _turn = turn;
+        if !file.exists() {
+            return Ok(None);
+        }
+        keys::require_private(&file)?;
+        let content = fs::read(&file);
+        let content = content.with_context(|| format!("cannot read {}", file.display()))?;
+        Ok(Some(content))
+    };
+    files::aside(move |_| read()).await?
+}
+
+async fn keep(file: PathBuf, content: Vec<u8>) -> anyhow::Result<()> {
+    let (turn, writing) = (turn(&file).await, files::Writing::begin());
+    let write = files::aside(move |_| {
+        let _until_then = (turn, writing);
+        write_private(&file, &content)
+    });
+    write.await?
 }
 
 #[cfg(test)]
@@ -1024,6 +1055,32 @@ mod tests {
         }
     }
 
+    /// All other sites of the agent are served by the same threads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_does_not_answer_stops_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = keeper(dir.path(), None);
+        // Whoever reads it waits until somebody writes.
+        let file = keeper.account_file();
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&file)
+            .status();
+        assert!(made.unwrap().success());
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let went_on = waits.recv_timeout(Duration::from_secs(10)).is_ok();
+            fs::write(file, "").unwrap();
+            went_on
+        });
+        let orders = tokio::spawn(keeper.run());
+        sleep(Duration::from_millis(100)).await;
+        let _ = go_on.send(());
+        assert!(writer.join().unwrap(), "everything waited");
+        orders.abort();
+    }
+
     #[tokio::test]
     async fn a_kept_certificate_is_used_at_once_and_only_for_its_directory() {
         let folder = tempfile::tempdir().unwrap();
@@ -1136,13 +1193,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn kept_files_are_private() {
+    /// The next one has to find the account, because a CAA record may name it.
+    #[tokio::test]
+    async fn who_comes_next_waits_for_a_file_that_somebody_gave_up_writing() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("account.json");
+        let (turn, writing) = (turn(&file).await, files::Writing::begin());
+        let (writes, wrote) = (file.clone(), std::time::Duration::from_millis(300));
+        let given_up = tokio::spawn(files::aside(move |_| {
+            let _until_then = (turn, writing);
+            std::thread::sleep(wrote);
+            write_private(&writes, b"one").unwrap();
+        }));
+        sleep(Duration::from_millis(50)).await;
+        given_up.abort();
+        assert_eq!(read_private(file.clone()).await.unwrap().unwrap(), b"one");
+    }
+
+    #[tokio::test]
+    async fn kept_files_are_private() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("account.json");
         write_private(&file, b"one").unwrap();
         write_private(&file, b"two").unwrap();
-        assert_eq!(read_private(&file).unwrap().unwrap(), b"two");
+        assert_eq!(read_private(file.clone()).await.unwrap().unwrap(), b"two");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

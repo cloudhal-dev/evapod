@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -33,8 +34,11 @@ pub struct RelayServer {
     tls: TlsConfig,
 }
 
+/// It can take a while: whether somebody is invited is in a file.
+type Known = dyn Fn(PeerKey) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync;
+
 struct OnlyKnown {
-    known: Box<dyn Fn(&PeerKey) -> bool + Send + Sync>,
+    known: Box<Known>,
     connected: Mutex<HashMap<EndpointId, usize>>,
 }
 
@@ -47,7 +51,7 @@ impl fmt::Debug for OnlyKnown {
 impl AccessControl for OnlyKnown {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let key = request.endpoint_id();
-        if !(self.known)(&PeerKey(key)) {
+        if !(self.known)(PeerKey(key)).await {
             return Access::Deny { reason: None };
         }
         let mut connected = self.connected.lock().expect("no panic while counting");
@@ -74,10 +78,10 @@ impl AccessControl for OnlyKnown {
 impl RelayServer {
     /// The relay forwards packets between any two clients it lets in, so `known` must be true only
     /// for the gateway itself and its agents.
-    pub fn new(
+    pub fn new<F: Future<Output = bool> + Send + 'static>(
         url: &RelayUrl,
         certificate: HostCertificate,
-        known: impl Fn(&PeerKey) -> bool + Send + Sync + 'static,
+        known: impl Fn(PeerKey) -> F + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         let mut handlers = Handlers::default();
         // Endpoints measure the way to their relay with this request.
@@ -89,7 +93,7 @@ impl RelayServer {
             }),
         );
         let clients = Arc::new(OnlyKnown {
-            known: Box::new(known),
+            known: Box::new(move |key| Box::pin(known(key))),
             connected: Mutex::default(),
         });
         let service = RelayService::builder()
@@ -148,16 +152,18 @@ impl RelayServer {
     /// Ends the connections of clients that `known` lets in no longer, if they were among the strangers
     /// `before` already. In between they can hear over the relay why they were cut off. Returns the
     /// strangers of now.
-    pub fn end_strangers(&self, before: &HashSet<PeerKey>) -> HashSet<PeerKey> {
+    pub async fn end_strangers(&self, before: &HashSet<PeerKey>) -> HashSet<PeerKey> {
         let connected: Vec<_> = {
             let connected = self.clients.connected.lock();
             let connected = connected.expect("no panic while counting");
             connected.keys().map(|key| PeerKey(*key)).collect()
         };
-        let strangers = connected
-            .into_iter()
-            .filter(|key| !(self.clients.known)(key));
-        let strangers: HashSet<_> = strangers.collect();
+        let mut strangers = HashSet::new();
+        for key in connected {
+            if !(self.clients.known)(key).await {
+                strangers.insert(key);
+            }
+        }
         for key in strangers.intersection(before) {
             self.service.clients().disconnect(key.0, None);
         }
@@ -213,7 +219,7 @@ mod tests {
         let allowed = Arc::new(AtomicBool::new(true));
         let known = {
             let allowed = allowed.clone();
-            move |_: &PeerKey| allowed.load(Ordering::Relaxed)
+            move |_| std::future::ready(allowed.load(Ordering::Relaxed))
         };
         let certificate = CertificateConfig::Files(files.clone());
         let certificate = HostCertificate::new("localhost", &certificate, &[]).unwrap();
@@ -253,11 +259,11 @@ mod tests {
         clients.extend(connect(&one).await);
         assert_eq!(clients.len(), MAX_CONNECTIONS);
 
-        assert!(relay.end_strangers(&HashSet::new()).is_empty());
+        assert!(relay.end_strangers(&HashSet::new()).await.is_empty());
         allowed.store(false, Ordering::Relaxed);
-        let strangers = relay.end_strangers(&HashSet::new());
+        let strangers = relay.end_strangers(&HashSet::new()).await;
         assert_eq!((strangers.len(), count(&one)), (2, MAX_CONNECTIONS));
-        relay.end_strangers(&strangers);
+        relay.end_strangers(&strangers).await;
         until(|| count(&one) + count(&other) == 0).await;
     }
 }

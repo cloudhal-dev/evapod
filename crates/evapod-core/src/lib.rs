@@ -12,7 +12,7 @@ pub mod certs;
 pub mod cloudflared;
 pub mod config;
 pub mod connector;
-mod files;
+pub mod files;
 pub mod gateway;
 pub mod headers;
 pub mod hello;
