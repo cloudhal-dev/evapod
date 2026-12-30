@@ -88,9 +88,8 @@ docker compose exec evapod evapod status my-agent/agent.toml
 
 - **Visitors over IPv6 can all look the same.** If the network of the containers has no IPv6, Docker hands these visitors on under its own
   address. Then the limits for one visitor count for all of them together, and your web server sees a wrong address. Either have no `AAAA`
-  record, or do both: write `[::]` instead of `0.0.0.0` for `listen` and `redirect_listen` in `gateway.toml`, which takes visitors of both kinds,
-  and add this to its `compose.yaml` (Docker 27 or newer). One without the other shuts visitors over IPv6 out. Leave `quic_listen` as it is:
-  there, `[::]` would shut out agents that come over IPv4.
+  record, or do both: write `[::]` instead of `0.0.0.0` everywhere in `gateway.toml`, which takes visitors and agents of both kinds,
+  and add this to its `compose.yaml` (Docker 27 or newer). One without the other shuts visitors over IPv6 out:
 
   ```yaml
   networks: { default: { enable_ipv6: true } }

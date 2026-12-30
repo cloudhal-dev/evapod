@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     convert::Infallible,
     fs,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     pin::Pin,
@@ -600,6 +600,37 @@ async fn an_agent_cannot_open_streams_without_end() {
         assert!(streams.len() <= 2, "one to register, and one for that one");
     }
     endpoint.close().await;
+    gateway.shutdown().await;
+}
+
+/// The same words take visitors over both, so nobody would look for the reason here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_on_every_address_takes_agents_over_ipv4_and_ipv6() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.quic_listen = "[::]:0".parse().unwrap();
+    let gateway = Gateway::start(config).await.unwrap();
+    for ip in [
+        IpAddr::from(Ipv4Addr::LOCALHOST),
+        Ipv6Addr::LOCALHOST.into(),
+    ] {
+        let mut config = lab.agent_config(&gateway);
+        config.gateway.addresses = gateway
+            .quic_addresses()
+            .iter()
+            .filter(|address| address.is_ipv4() == ip.is_ipv4())
+            .map(|address| SocketAddr::new(ip, address.port()).to_string())
+            .collect();
+        assert_eq!(config.gateway.addresses.len(), 1, "{ip}");
+        let mut agent = lab.run_agent(config);
+        agent.until(Status::Connected).await;
+        let (status, _) = lab
+            .visit(gateway.visitor_address(), SITE, get("/public"))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{ip}");
+        agent.stop().await;
+    }
     gateway.shutdown().await;
 }
 

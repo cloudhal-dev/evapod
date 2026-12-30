@@ -5,6 +5,7 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 
 ## Unreleased
 
+- `quic_listen = "[::]:443"` takes agents over IPv4 and IPv6, as `listen` does for visitors. Before, it took IPv6 only.
 - `evapod status`, `evapod gateway agents` and `evapod completions` no longer panic when a pipe closes early.
 - `evapod gateway` and `evapod run`: your own way out, on any server with a public address. The gateway forwards encrypted
   connections and cannot read what passes through it. [What it can see, and what somebody who controls it could
