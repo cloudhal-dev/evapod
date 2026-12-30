@@ -1270,7 +1270,7 @@ async fn a_visitor_that_stops_reading_is_cut_off() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_longest_waiting_visitor_makes_room_for_the_next() {
+async fn one_of_two_visitors_that_wait_makes_room() {
     let lab = Lab::new().await;
     let mut config = lab.gateway_config();
     // Room for one visitor that waits.
@@ -1286,19 +1286,18 @@ async fn the_longest_waiting_visitor_makes_room_for_the_next() {
         let handshake = lab.handshake(gateway.visitor_address(), SITE);
         let mut visitor = handshake.await.unwrap();
         visitor.write_all(request.as_bytes()).await.unwrap();
-        // Until everything on the way is full and it counts as waiting.
-        tokio::time::sleep(Duration::from_millis(2000)).await;
         visitors.push(visitor);
     }
-    // Reading before that would save the first one.
+    // Reading before that would save both. Which one began to wait first is up to the machine. That the
+    // longest waiting one goes is tested in `limits.rs`, without a clock.
     visitors_left(&lab, 1).await;
-    let (received, end) = read_on(&mut visitors[0]).await;
-    assert!(end.is_err(), "the first one had to go");
-    assert!(received < LARGE, "{received} bytes");
-
-    let (received, end) = read_on(&mut visitors[1]).await;
-    end.expect("the second one may stay");
-    assert!(received > LARGE, "{received} bytes");
+    let mut stayed = 0;
+    for visitor in &mut visitors {
+        let (received, end) = read_on(visitor).await;
+        assert_eq!(end.is_ok(), received > LARGE, "{received} bytes, {end:?}");
+        stayed += usize::from(end.is_ok());
+    }
+    assert_eq!(stayed, 1);
 
     agent.stop().await;
     gateway.shutdown().await;
