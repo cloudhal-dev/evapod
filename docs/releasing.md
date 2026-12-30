@@ -83,7 +83,7 @@ nobody has to believe GitHub about them. For macOS we do not promise that.
 
 ## From crates.io
 
-With 0.1 evapod goes there as well, so that nobody else can offer something under this name. **Nothing is there yet.**
+evapod goes there as well, so that nobody else can offer something under this name. **Nothing is there yet;** 0.0.1 will be the first.
 
 `cargo binstall evapod` (cargo-binstall 1.31 or newer) fetches the archive of the release and wants both proofs: our signature for that
 archive, and GitHub's attestation that the file comes from our repository. If one of them is missing it fails: it builds nothing and takes nothing from
@@ -177,8 +177,10 @@ version becomes the text of its release, where only whole addresses work as link
    ```
 
    ```bash
-   cargo publish --workspace --locked
+   cargo publish --workspace --locked --no-verify
    ```
+
+   `--no-verify` leaves out only the build that `--dry-run` has done.
 
    ```bash
    cargo logout
@@ -224,8 +226,8 @@ Not tried yet:
 
 - Installing on Linux with an ARM processor and, from GitHub, on a Mac with Intel's. The programs themselves were started there: the first in the job
   that built it, the second on a Mac with Apple's processor, which translates it.
-- `cargo binstall` with a real release. It was tried with made-up ones on one machine (`release/try-binstall.sh`), so without GitHub's attestation.
-  The names `evapod` and `evapod-core` on crates.io belong to nobody yet.
+- `cargo binstall evapod` by its name, because nothing is on crates.io yet. With the package as it would go there, cargo-binstall 1.31 found both proofs for
+  0.0.1 and installed the program of the release, in a container on Linux with Intel's processor.
 
 Left before 0.1: a second key in `release/signers`, for the day on which the first one is lost.
 
