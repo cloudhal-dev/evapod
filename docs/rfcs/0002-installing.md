@@ -114,5 +114,8 @@ library, without a shell and without OpenSSL. [container.md](../container.md) sa
 ## Changed since
 
 On 2026-12-30 the maintainer decided to publish versions 0.0.x before 0.1, for trying evapod. They come as archives, with `install.sh`, in our
-Homebrew tap and as a container image. crates.io still waits for 0.1, as point 2 says. People who did not write evapod, or agents that
+Homebrew tap and as a container image. People who did not write evapod, or agents that
 did not, look for reasons against each of these versions first. "Immutable releases" was switched on before the first one, 0.0.1.
+
+On 2026-12-31 the maintainer decided that crates.io does not wait for 0.1 either, against point 2 and the table: 0.0.1 is public, so its name
+is known, and somebody else could take it. What spoke against it, that people would have something that is not for use yet, now holds for every way.
