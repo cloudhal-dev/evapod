@@ -197,10 +197,7 @@ impl Lab {
             status_socket: None,
             relay: None,
             join: None,
-            limits: LimitsConfig {
-                hello_timeout_ms: 300,
-                ..Default::default()
-            },
+            limits: LimitsConfig::default(),
             transport: TransportSettings::default(),
             agents: vec![AllowedAgent {
                 key: self.agent_id,
@@ -424,7 +421,10 @@ async fn visitors_that_say_goodbye_leave_nothing_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_visitor_that_sends_nothing_is_cut_off() {
     let lab = Lab::new().await;
-    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.gateway_config();
+    // Only here: a busy machine can need longer than this for an honest visitor's first message.
+    config.limits.hello_timeout_ms = 300;
+    let gateway = Gateway::start(config).await.unwrap();
     for start in [b"".as_slice(), &[22, 3, 1, 2, 0, 1]] {
         let mut stream = TcpStream::connect(gateway.visitor_address()).await.unwrap();
         stream.write_all(start).await.unwrap();
@@ -1218,6 +1218,32 @@ async fn visitors_share_the_bandwidth_of_an_agent() {
     gateway.shutdown().await;
 }
 
+/// Returns when the gateway has this many visitors.
+async fn visitors_left(lab: &Lab, wanted: usize) {
+    let left = async {
+        while !matches!(ask(lab, "gateway.key").await, Ok(Report::Gateway(g)) if g.visitors == wanted)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let left = timeout(PATIENCE, left).await;
+    left.unwrap_or_else(|_| panic!("there are never {wanted} visitors"));
+}
+
+/// Reads until the end or an error, and counts. Only standing still takes too long: a slow machine needs more
+/// than a minute for [`LARGE`].
+async fn read_on(visitor: &mut TlsStream<TcpStream>) -> (usize, std::io::Result<()>) {
+    let (mut received, mut buffer) = (0, vec![0; 64 << 10]);
+    loop {
+        let read = timeout(PATIENCE, visitor.read(&mut buffer)).await;
+        match read.expect("nothing moves") {
+            Ok(0) => return (received, Ok(())),
+            Ok(length) => received += length,
+            Err(error) => return (received, Err(error)),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_visitor_that_stops_reading_is_cut_off() {
     let lab = Lab::new().await;
@@ -1233,13 +1259,11 @@ async fn a_visitor_that_stops_reading_is_cut_off() {
         .unwrap();
     let request = format!("GET /public/large HTTP/1.1\r\nhost: {SITE}\r\n\r\n");
     visitor.write_all(request.as_bytes()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let mut received = Vec::new();
-    let end = timeout(PATIENCE, visitor.read_to_end(&mut received))
-        .await
-        .unwrap();
+    // Reading before that would save it.
+    visitors_left(&lab, 0).await;
+    let (received, end) = read_on(&mut visitor).await;
     assert!(end.is_err(), "a cut must not look like a normal end");
-    assert!(received.len() < LARGE, "{} bytes", received.len());
+    assert!(received < LARGE, "{received} bytes");
 
     agent.stop().await;
     gateway.shutdown().await;
@@ -1266,23 +1290,15 @@ async fn the_longest_waiting_visitor_makes_room_for_the_next() {
         tokio::time::sleep(Duration::from_millis(2000)).await;
         visitors.push(visitor);
     }
-    // Reading before that would save the first one, and a slow machine needs a while.
-    let one_left = async {
-        while !matches!(ask(&lab, "gateway.key").await, Ok(Report::Gateway(g)) if g.visitors == 1) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    let one_left = timeout(PATIENCE, one_left).await;
-    one_left.expect("the second one takes the place of the first");
-    let mut received = Vec::new();
-    let end = timeout(PATIENCE, visitors[0].read_to_end(&mut received));
-    assert!(end.await.unwrap().is_err(), "the first one had to go");
-    assert!(received.len() < LARGE, "{} bytes", received.len());
+    // Reading before that would save the first one.
+    visitors_left(&lab, 1).await;
+    let (received, end) = read_on(&mut visitors[0]).await;
+    assert!(end.is_err(), "the first one had to go");
+    assert!(received < LARGE, "{received} bytes");
 
-    let mut received = Vec::new();
-    let end = timeout(PATIENCE, visitors[1].read_to_end(&mut received));
-    end.await.unwrap().expect("the second one may stay");
-    assert!(received.len() > LARGE, "{} bytes", received.len());
+    let (received, end) = read_on(&mut visitors[1]).await;
+    end.expect("the second one may stay");
+    assert!(received > LARGE, "{received} bytes");
 
     agent.stop().await;
     gateway.shutdown().await;
@@ -1303,8 +1319,7 @@ struct Upload {
 }
 
 impl Upload {
-    /// Returns when nothing of it has moved for a while. A fixed time is not enough: on a busy machine the
-    /// next upload could begin to wait before this one, and then it is the one that has to go.
+    /// Returns when nothing of it has moved for a while.
     async fn waits(&self) {
         let mut before = 0;
         timeout(PATIENCE, async {
@@ -1385,6 +1400,22 @@ async fn flood(lab: &Lab, gateway: SocketAddr, how: Flood) -> Upload {
     Upload { task, sent }
 }
 
+/// Returns the one that stays. Usually the first one goes, but on a busy machine it can begin to wait after the
+/// second. That the longest waiting one goes is tested in `limits.rs`, without a clock.
+async fn one_has_to_go(mut first: Upload, mut second: Upload, how: Flood) -> JoinHandle<()> {
+    let gone = async {
+        tokio::select! {
+            gone = &mut first.task => (gone, second.task),
+            gone = &mut second.task => (gone, first.task),
+        }
+    };
+    let gone = timeout(PATIENCE, gone).await;
+    let (gone, stays) = gone.unwrap_or_else(|_| panic!("{how:?}: one had to go"));
+    gone.unwrap();
+    assert!(!stays.is_finished(), "{how:?}: the other one may stay");
+    stays
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uploads_that_wait_for_a_slow_origin_make_room_for_the_next() {
     for how in [Flood::Http1, Flood::Http2, Flood::WebSocket] {
@@ -1401,17 +1432,11 @@ async fn uploads_that_wait_for_a_slow_origin_make_room_for_the_next() {
         first.waits().await;
         assert!(!first.task.is_finished(), "{how:?}: there was room for it");
         let second = flood(&lab, address, how).await;
-        let gone = timeout(PATIENCE, first.task).await;
-        gone.unwrap_or_else(|_| panic!("{how:?}: the first one had to go"))
-            .unwrap();
-        assert!(
-            !second.task.is_finished(),
-            "{how:?}: the second one may stay"
-        );
+        let stays = one_has_to_go(first, second, how).await;
 
         let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
         assert_eq!(status, StatusCode::OK);
-        second.task.abort();
+        stays.abort();
         agent.stop().await;
         gateway.shutdown().await;
     }
@@ -1433,11 +1458,7 @@ async fn uploads_that_nobody_takes_make_room_in_the_gateway_too() {
     first.waits().await;
     assert!(!first.task.is_finished(), "there was room for it");
     let second = flood(&lab, address, Flood::Http1).await;
-    let gone = timeout(PATIENCE, first.task).await;
-    gone.expect("the first one had to go").unwrap();
-    assert!(!second.task.is_finished(), "the second one may stay");
-
-    second.task.abort();
+    one_has_to_go(first, second, Flood::Http1).await.abort();
     agent.stop().await;
     gateway.shutdown().await;
 }
@@ -1598,48 +1619,6 @@ async fn a_newer_run_takes_the_places_of_an_older_one_and_keeps_them() {
     newer.stop().await;
     older.until(Status::Connected).await;
     older.stop().await;
-    gateway.shutdown().await;
-}
-
-/// An agent whose network blocks UDP has only the relay, and everybody there comes from no address.
-#[tokio::test(flavor = "multi_thread")]
-async fn one_agent_cannot_keep_the_others_from_the_relay() {
-    let lab = Lab::new().await;
-    let (gateway, config) = relay_only(&lab).await;
-    keys::create(&lab.path("hostile.key")).unwrap();
-    let key = keys::load(&lab.path("hostile.key")).unwrap();
-    let mut agents = lab.gateway_config().agents;
-    agents.push(AllowedAgent {
-        key: key.public(),
-        hostnames: vec!["hostile.example.com".into()],
-    });
-    gateway.allow(&agents).unwrap();
-
-    let url = config.gateway.relay_url.clone().unwrap();
-    let ca = config.gateway.relay_ca_file.clone().unwrap();
-    let relay = transport::Relay {
-        url: &url,
-        ca_file: Some(&ca),
-    };
-    let settings = TransportSettings::default();
-    let endpoint = Endpoint::dialing(key, Some(relay), &settings)
-        .await
-        .unwrap();
-    // It never says what it wants to serve. Each of these takes a place for ten seconds.
-    let connections = (0..64).map(|_| {
-        let (endpoint, url, gateway) = (endpoint.clone(), url.clone(), lab.gateway_id);
-        tokio::spawn(async move { endpoint.connect(gateway, [], Some(&url)).await })
-    });
-    let connections: Vec<_> = connections.collect();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    let mut agent = lab.run_agent(config);
-    let connected = agent.status.wait_for(|status| *status == Status::Connected);
-    let connected = timeout(Duration::from_secs(4), connected).await.is_ok();
-    assert!(connected, "there was no place left for the other agent");
-    drop(connections);
-    agent.stop().await;
-    endpoint.close().await;
     gateway.shutdown().await;
 }
 

@@ -56,9 +56,10 @@ fn most_per_visitor(stream_window: u32) -> u64 {
     u64::from(stream_window) + u64::from(H2_WINDOW) + 4 * CHUNK as u64
 }
 
-/// What a room must have for one upload to be able to wait.
+/// What a room must have for one upload to be able to wait. Over HTTP/2 it can count twice, once as a request
+/// and once as the stream that it came on. With less, a visitor would push itself out.
 pub fn least_room(stream_window: u32) -> u64 {
-    most_per_visitor(stream_window) + IN_THE_KERNEL
+    most_per_visitor(stream_window) + 2 * IN_THE_KERNEL
 }
 
 /// How long a request that came through `cloudflared` may wait without anything moving. The gateway of
@@ -429,7 +430,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// Over HTTP/2 the request waits and the stream that it came on, too.
+    #[test]
+    fn the_least_room_is_enough_for_one_upload() {
+        let room = WaitingRoom::new(least_room(0));
+        let (a, b) = (visitor(1, &room), visitor(2, &room));
+        let _stream = a.upload_waits(None);
+        let _request = a.upload_waits(None);
+        assert!(!is_cut(&a), "nobody else needed the memory");
+        let _b = b.upload_waits(None);
+        assert!(is_cut(&a) && !is_cut(&b));
+    }
+
+    /// The clock stands still while somebody works, so a slow machine keeps up as well.
+    #[tokio::test(start_paused = true)]
     async fn only_what_nobody_takes_counts_as_waiting() {
         let room = WaitingRoom::new(least_room(0));
         let (a, b) = (visitor(1, &room), visitor(2, &room));

@@ -779,7 +779,91 @@ impl Drop for Registration {
 
 #[cfg(test)]
 mod tests {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
     use super::*;
+    use crate::{
+        config::{CertificateConfig, CertificateFiles, GatewayRelayConfig, TransportSettings},
+        transport::{Relay, RelayUrl},
+    };
+
+    /// Everybody on the relay comes from no address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_agent_cannot_keep_the_others_from_the_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["gateway", "hostile", "other", "localhost"] {
+            crate::keys::create(&path(name)).unwrap();
+        }
+        let load = |name: &str| crate::keys::load(&path(name)).unwrap();
+        let (ca_key, key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+        let mut ca = CertificateParams::new([]).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        std::fs::write(path("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+        let certificate = CertificateParams::new(["localhost".to_owned()]).unwrap();
+        let certificate = certificate.signed_by(&key, &Issuer::new(ca, ca_key));
+        std::fs::write(path("localhost.pem"), certificate.unwrap().pem()).unwrap();
+        // The file is there already, so its rights stay as they are.
+        std::fs::write(path("localhost"), key.serialize_pem()).unwrap();
+
+        // The relay's URL is part of the configuration, so its port must be known first.
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let url: RelayUrl = format!("https://localhost:{}", listen.port())
+            .parse()
+            .unwrap();
+        let allowed = |name: &str| AllowedAgent {
+            key: load(name).public(),
+            hostnames: vec![format!("{name}.example.com")],
+        };
+        let gateway = Gateway::start(GatewayConfig {
+            listen,
+            quic_listen: "127.0.0.1:0".parse().unwrap(),
+            redirect_listen: None,
+            secret_key_file: path("gateway"),
+            status_socket: None,
+            relay: Some(GatewayRelayConfig {
+                url: url.clone(),
+                certificate: CertificateConfig::Files(CertificateFiles {
+                    cert_file: path("localhost.pem"),
+                    key_file: path("localhost"),
+                }),
+                ca_file: Some(path("ca.pem")),
+            }),
+            join: None,
+            limits: LimitsConfig::default(),
+            transport: TransportSettings::default(),
+            agents: vec![allowed("hostile"), allowed("other")],
+        });
+        let gateway = gateway.await.unwrap();
+        let settings = TransportSettings::default();
+        let ca_file = path("ca.pem");
+        let agent = async |name: &str| {
+            let (url, ca_file) = (&url, Some(&*ca_file));
+            let endpoint =
+                Endpoint::dialing_without_udp(load(name), Relay { url, ca_file }, &settings);
+            endpoint.await.unwrap()
+        };
+
+        // It never says what it wants to serve, so each of these keeps its place for a while.
+        let hostile = agent("hostile").await;
+        let connections =
+            (0..=MAX_HANDSHAKES_PER_ADDRESS).map(|_| hostile.connect(gateway.id(), [], Some(&url)));
+        let connections = futures_util::future::join_all(connections).await;
+        let held: Vec<_> = connections.into_iter().flatten().collect();
+        assert!(held.len() >= MAX_HANDSHAKES_PER_ADDRESS, "{}", held.len());
+        // One try and no clock. On a machine that needs longer for the above than a place is kept, places are
+        // free again. Then this shows nothing, but it does not fail either.
+        let other = agent("other").await;
+        let connected = other.connect(gateway.id(), [], Some(&url)).await;
+        connected.expect("there is a place left for the other agent");
+
+        drop(held);
+        other.close().await;
+        hostile.close().await;
+        gateway.shutdown().await;
+    }
 
     fn list(agents: &[(PeerKey, &[&str])]) -> anyhow::Result<AllowList> {
         let agents: Vec<_> = agents
