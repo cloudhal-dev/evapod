@@ -91,6 +91,9 @@ evapod status my-agent/agent.toml
 It ends with an error when something needs you, so [your machine can ask regularly](docs/service.md#being-told-when-something-is-wrong)
 and tell you.
 
+As a service, evapod can [read the rules and the sites again](docs/service.md#changing-the-configuration) while visitors are
+connected. `evapod check my-agent/agent.toml` says before that whether there is a mistake in the file.
+
 Visitors can use all of your internet connection, unless you set a limit. In `my-agent/agent.toml`, in
 megabits per second:
 

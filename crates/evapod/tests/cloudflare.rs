@@ -16,8 +16,11 @@ use std::{
 
 use evapod_core::{
     cloudflared::{self, Timing, reach::Reach},
-    config::{BandwidthConfig, CloudflareConfig, CloudflareSiteConfig, IngressConfig},
+    config::{
+        BandwidthConfig, CloudflareConfig, CloudflareSiteConfig, ConnectorConfig, IngressConfig,
+    },
     connector::Status,
+    reload::Reload,
     status::{self, CloudflareReport, Report},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -46,6 +49,9 @@ struct Run {
     stop: CancellationToken,
     status: watch::Receiver<Status>,
     task: JoinHandle<anyhow::Result<()>>,
+    /// What it finds when it reads its configuration again.
+    file: Arc<Mutex<CloudflareConfig>>,
+    reload: Reload,
 }
 
 fn write(path: &Path, text: &str, mode: u32) -> PathBuf {
@@ -103,12 +109,18 @@ fn start_with(script: &str, change: impl FnOnce(&mut CloudflareConfig)) -> Run {
     let (sender, status) = watch::channel(Status::Connecting);
     let stop = CancellationToken::new();
     let guard = env!("CARGO_BIN_EXE_evapod").into();
-    let task = cloudflared::run(config, guard, timing(), sender, stop.clone());
+    let file = Arc::new(Mutex::new(config.clone()));
+    let read = file.clone();
+    let reload = Reload::new(move || Ok(ConnectorConfig::Cloudflare(read.lock().unwrap().clone())));
+    let again = reload.clone();
+    let task = cloudflared::run(config, guard, timing(), sender, stop.clone(), again);
     Run {
         dir,
         stop,
         status,
         task: tokio::spawn(task),
+        file,
+        reload,
     }
 }
 
@@ -500,6 +512,119 @@ async fn visitors_from_cloudflare_get_the_rules_of_the_site() {
     assert!(other_name.starts_with("HTTP/1.1 404"), "{other_name}");
     assert_eq!(run.report().await.requests, 3);
     run.stop().await;
+}
+
+/// The names are in the DNS at Cloudflare, so `cloudflared` need not hear of a change.
+#[tokio::test]
+async fn sites_and_rules_change_while_cloudflared_runs_on() {
+    const NEW: &str = "new.example.com";
+    let origin = origin().await;
+    let run = start(WAIT);
+    let entrance = run.entrance().await;
+    let from = "cf-connecting-ip: 192.0.2.7\r\nx-forwarded-proto: https";
+    let status = async |host: &str, path: &str| {
+        let head = format!("GET {path} HTTP/1.1\r\nhost: {host}\r\n{from}");
+        let answer = ask(entrance, &head, b"").await;
+        answer[9..12].to_owned()
+    };
+    // Nothing listens there.
+    assert_eq!(status(SITE, "/").await, "502");
+    let head = format!(
+        "GET /socket HTTP/1.1\r\nhost: {SITE}\r\n{from}\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n"
+    );
+
+    let change = async |change: &dyn Fn(&mut CloudflareConfig)| {
+        change(&mut run.file.lock().unwrap());
+        run.reload.ask();
+    };
+    let mut rules = vec![IngressConfig {
+        path: "/".into(),
+        origin: format!("http://{origin}"),
+    }];
+    change(&|config| config.sites[0].rules = rules.clone()).await;
+    until(async || status(SITE, "/").await == "200").await;
+    let mut websocket = TcpStream::connect(entrance).await.unwrap();
+    websocket.write_all(head.as_bytes()).await.unwrap();
+    assert!(read_head(&mut websocket).await.contains(" 101 "));
+
+    // A mistake in one site, so the good change of the other is not made either.
+    change(&|config| {
+        config.sites[0].rules.clear();
+        config.sites.push(CloudflareSiteConfig {
+            hostname: NEW.into(),
+            certificate: None,
+            rules: vec![IngressConfig {
+                path: "/".into(),
+                origin: "nowhere".into(),
+            }],
+        });
+    })
+    .await;
+    until(async || run.report().await.health.refused_change.is_some()).await;
+    assert_eq!(status(SITE, "/").await, "200");
+    assert_eq!(status(NEW, "/").await, "404");
+
+    rules[0].path = "/new".into();
+    change(&|config| {
+        config.sites.remove(0);
+        config.sites[0].rules = rules.clone();
+    })
+    .await;
+    until(async || status(NEW, "/new").await == "200").await;
+    assert_eq!(status(SITE, "/").await, "404");
+    let report = run.report().await;
+    let names: Vec<_> = report.sites.iter().map(|site| &*site.hostname).collect();
+    assert_eq!((names, report.starts), (vec![NEW], 1));
+    until(async || run.report().await.health.refused_change.is_none()).await;
+    websocket.write_all(b"still here").await.unwrap();
+    let mut said = [0; 10];
+    let read = timeout(PATIENCE, websocket.read_exact(&mut said)).await;
+    read.unwrap().unwrap();
+    assert_eq!(&said, b"still here");
+    run.stop().await;
+}
+
+/// The whole program, as a service manager would do it.
+#[tokio::test]
+async fn sighup_makes_evapod_read_its_file_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), WAIT);
+    let write_file = |names: &[&str]| {
+        let mut text = format!(
+            "[connector]\nkind = \"cloudflare\"\nbinary = {:?}\ntoken_file = \"token\"\n\
+             listen = \"127.0.0.1:0\"\ncheck_address = \"127.0.0.1:1\"\n",
+            config.binary
+        );
+        for name in names {
+            text += &format!(
+                "[[connector.site]]\nhostname = \"{name}\"\ningress = [{{ origin = \"http://127.0.0.1:1\" }}]\n"
+            );
+        }
+        write(&dir.path().join("agent.toml"), &text, 0o600)
+    };
+    let file = write_file(&[SITE]);
+    let mut evapod = tokio::process::Command::new(env!("CARGO_BIN_EXE_evapod"))
+        .arg("run")
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pids = || fs::read_to_string(dir.path().join("pids")).unwrap_or_default();
+    until(async || !pids().is_empty()).await;
+    write_file(&[SITE, "new.example.com"]);
+    let hang_up = std::process::Command::new("/bin/kill")
+        .args(["-HUP", &evapod.id().unwrap().to_string()])
+        .status();
+    assert!(hang_up.unwrap().success());
+    let socket = status::socket(None, &dir.path().join("token"));
+    until(async || match status::ask(&socket).await {
+        Ok(Report::Cloudflare(report)) => report.sites.len() == 2,
+        _ => false,
+    })
+    .await;
+    assert!(evapod.try_wait().unwrap().is_none());
+    assert_eq!(pids().lines().count(), 1);
 }
 
 /// It must not reach the origin as if it came from this machine, which many origins trust.

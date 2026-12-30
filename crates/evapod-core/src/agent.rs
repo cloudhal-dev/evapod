@@ -2,14 +2,16 @@
 //! that arrive on it.
 
 use std::{
-    collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, ensure};
-use futures_util::{StreamExt, future::try_join_all};
+use anyhow::{Context, bail, ensure};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, try_join_all},
+};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
@@ -20,13 +22,14 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     bandwidth::Bandwidth,
-    config::{BandwidthConfig, EvapodConfig, GatewayAddress},
+    config::{ConnectorConfig, EvapodConfig},
     connector::{Status, Stop},
     inflow::{self, Reader, Visitor},
     keys,
     leaving::{Leaving, Stay},
     limits::{self, WaitingRoom},
-    proxy::{Proxy, TlsSite},
+    proxy::Proxy,
+    reload::{Change, Reload, TlsSites, refused, say_what_needs_a_restart},
     state::now,
     status::{self, AgentReport, Health, Report, SiteReport, plain},
     transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream, resolve},
@@ -43,6 +46,9 @@ const LEAVE: Duration = Duration::from_secs(30);
 const CONFIRM: Duration = Duration::from_secs(2);
 /// After that, a visitor may still be on the way here.
 const LAST_VISITORS: Duration = Duration::from_secs(1);
+/// How long the connections with new sites may take to come up before the ones before begin to leave.
+/// A second change waits until both times are over.
+const TAKE_OVER: Duration = Duration::from_secs(5);
 /// The same words for a key that was never known, so nobody learns more than that.
 const REFUSED: &str = "the gateway does not allow this agent's key. Its owner can allow it again, or give you a new code \
     for a new folder: \
@@ -54,15 +60,11 @@ pub async fn run(
     config: EvapodConfig,
     status: watch::Sender<Status>,
     stop: Stop,
+    reload: Reload,
 ) -> anyhow::Result<()> {
     let secret_key = keys::load(&config.secret_key_file)?;
-    ensure!(!config.sites.is_empty(), "the configuration names no site");
-    let mut sites = HashMap::new();
-    for site in &config.sites {
-        let site = TlsSite::new(site)?;
-        let previous = sites.insert(site.site.hostname.clone(), Arc::new(site));
-        ensure!(previous.is_none(), "a site is configured twice");
-    }
+    let none = TlsSites::new();
+    let sites = Change::of_tls_sites(&config.sites, &none)?;
     let relay = config.gateway.relay_url.as_ref().map(|url| Relay {
         url,
         ca_file: config.gateway.relay_ca_file.as_deref(),
@@ -74,34 +76,30 @@ pub async fn run(
     let least = inflow::least_room(config.transport.stream_window_bytes);
     let waiting_bytes = waiting_bytes.max(least);
     info!(waiting_bytes, "the memory for data that waits");
+    let first = Run::new(0, sites.apply(&none))?;
+    // Nothing is there that would have to leave first.
+    first.may_grow.cancel();
     let agent = Agent {
         waiting_room: WaitingRoom::new(waiting_bytes),
-        stream_window: config.transport.stream_window_bytes,
         endpoint: endpoint.clone(),
-        gateway: config.gateway,
-        sites: Arc::new(sites),
         proxy: Proxy::new(config.max_requests_per_address),
-        limits: config.bandwidth,
         bandwidth: Bandwidth::new(&config.bandwidth),
-        keep_trying: config.keep_trying,
         is_back: Notify::new(),
-        gateway_knows: CancellationToken::new(),
-        // A later start has a higher number, as far as the clock is right.
-        run: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
         state: Mutex::new(State {
+            run: Arc::new(first),
             links: Vec::new(),
             since: now(),
             problem: None,
             is_refused: false,
+            refused_change: None,
         }),
         status,
+        config,
     };
+    let config = &agent.config;
     let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
-    let connections = (0..config.connections.get()).map(|_| agent.keep_connected());
     let result = tokio::select! {
-        // An agent that leaves makes no new ones, so this ends when it has lost all.
-        result = try_join_all(connections) => result.map(|_| ()),
-        () = agent.leave(&stop) => Ok(()),
+        result = agent.work(&stop, &reload) => result,
         () = status::serve(socket, || Report::Agent(agent.tell())) => unreachable!("it never ends"),
     };
     // Sends the close, so the gateway stops choosing this agent at once.
@@ -111,31 +109,94 @@ pub async fn run(
 
 struct Agent {
     endpoint: Endpoint,
-    gateway: GatewayAddress,
-    sites: Arc<HashMap<String, Arc<TlsSite>>>,
+    /// As it was at the start. The sites in it may have changed since.
+    config: EvapodConfig,
     proxy: Proxy,
-    limits: BandwidthConfig,
     bandwidth: Bandwidth,
     waiting_room: Arc<WaitingRoom>,
-    stream_window: u32,
-    keep_trying: Option<Duration>,
     /// Tells the other connections when one comes up.
     is_back: Notify,
-    /// Cancelled when the gateway has confirmed that this agent leaves.
-    gateway_knows: CancellationToken,
-    run: u64,
     state: Mutex<State>,
     status: watch::Sender<Status>,
 }
 
 struct State {
-    /// The connections there are now, with the host names that the gateway accepted on each.
-    links: Vec<(Connection, Vec<String>)>,
+    /// The newest one.
+    run: Arc<Run>,
+    /// The connections there are now, of all runs.
+    links: Vec<Served>,
     /// When the first of them came or the last one went.
     since: u64,
     problem: Option<String>,
     /// The gateway has said that it does not allow the key, and no connection has come up since.
     is_refused: bool,
+    /// Why the configuration was not taken when it was read again.
+    refused_change: Option<String>,
+}
+
+struct Served {
+    run: u64,
+    connection: Connection,
+    /// The host names that the gateway accepted.
+    names: Vec<String>,
+}
+
+/// The connections that have registered the same names. A new or a removed site needs a new run, and the one before
+/// leaves. The gateway sees no difference to another start of the agent.
+struct Run {
+    number: u64,
+    sites: RwLock<Arc<TlsSites>>,
+    leaving: Leaving,
+    /// Cancelled when the gateway has confirmed that this run leaves.
+    gateway_knows: CancellationToken,
+    /// Cancelled when the first connection is up.
+    is_up: CancellationToken,
+    /// Cancelled when the gateway has room for more than the first connection. With many of them, the others would
+    /// push connections aside that do not leave yet.
+    may_grow: CancellationToken,
+}
+
+impl Run {
+    /// A later one has a higher number than `before`, also when the clock was set back.
+    fn new(before: u64, sites: TlsSites) -> anyhow::Result<Self> {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        Ok(Self {
+            number: clock.max(before + 1),
+            sites: RwLock::new(sites.into()),
+            leaving: Leaving::default(),
+            gateway_knows: CancellationToken::new(),
+            is_up: CancellationToken::new(),
+            may_grow: CancellationToken::new(),
+        })
+    }
+
+    fn sites(&self) -> Arc<TlsSites> {
+        self.sites.read().expect("no panic while held").clone()
+    }
+
+    async fn register(&self, connection: &Connection) -> anyhow::Result<(Registered, Line)> {
+        let (send, recv) = connection.open().await?;
+        let mut line = Line {
+            send,
+            recv,
+            is_over: false,
+        };
+        let request = Register {
+            hostnames: self.sites().keys().cloned().collect(),
+            run: self.number,
+        };
+        wire::write_message(&mut line.send, &request).await?;
+        let answer = wire::read_message(&mut line.recv).await?;
+        if !connection.knows_leaving() {
+            line.end();
+        }
+        Ok((answer, line))
+    }
+
+    /// Visitors that are here already keep what they have.
+    fn change(&self, sites: Arc<TlsSites>) {
+        *self.sites.write().expect("no panic while held") = sites;
+    }
 }
 
 impl Agent {
@@ -162,17 +223,18 @@ impl Agent {
             state
                 .links
                 .iter()
-                .any(|(_, names)| names.contains(hostname))
+                .any(|served| served.names.contains(hostname))
         };
-        let mut sites: Vec<_> = self
-            .sites
+        let mut sites: Vec<_> = state
+            .run
+            .sites()
             .values()
             .map(|site| SiteReport {
                 hostname: site.site.hostname.clone(),
                 served: served(&site.site.hostname),
                 certificate: site.certificate.state(),
                 caa: site.certificate.caa(),
-                origins_down: site.site.ingress.down(),
+                origins_down: site.site.ingress().down(),
             })
             .collect();
         sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));
@@ -181,60 +243,202 @@ impl Agent {
                 state: *self.status.borrow(),
                 since: state.since,
                 problem: state.problem.clone(),
+                refused_change: state.refused_change.clone(),
             },
-            gateway: self.gateway.id,
-            links: state.links.iter().map(|(link, _)| link.into()).collect(),
+            gateway: self.config.gateway.id,
+            links: state.links.iter().map(|s| (&s.connection).into()).collect(),
             sites,
             visitors: self.proxy.visitors(),
-            bandwidth: self.limits,
-            leaves_after: self
-                .leaving()
-                .has_begun()
-                .then(|| self.leaving().under_way().requests),
+            bandwidth: self.config.bandwidth,
+            leaves_after: {
+                let leaving = &state.run.leaving;
+                leaving.has_begun().then(|| leaving.under_way().requests)
+            },
         }
     }
 
-    fn leaving(&self) -> &Leaving {
-        self.proxy.leaving()
+    /// Keeps the agent connected until `stop`. Between, it changes what `reload` brings.
+    async fn work(&self, stop: &Stop, reload: &Reload) -> anyhow::Result<()> {
+        let mut run = self.state.lock().expect("no panic while held").run.clone();
+        let mut connections = self.keep(run.clone()).boxed();
+        // The run before this one, as long as it leaves.
+        let mut before: Option<BoxFuture<'_, ()>> = None;
+        let mut is_asked = false;
+        loop {
+            tokio::select! {
+                result = &mut connections => return result,
+                () = async { before.as_mut().expect("asked before").await }, if before.is_some() => before = None,
+                () = reload.asked() => is_asked = true,
+                () = stop.asked() => break,
+            }
+            if !is_asked {
+                continue;
+            }
+            match self.read_again(&run, reload, before.is_some()) {
+                Ok(Next::Goes(None)) => {}
+                Ok(Next::Goes(Some(next))) => {
+                    let old = std::mem::replace(&mut run, next.clone());
+                    let after = self.keep(next.clone()).boxed();
+                    let leaves = std::mem::replace(&mut connections, after);
+                    before = Some(self.hand_over(old, leaves, next, stop).boxed());
+                }
+                // Asked again when that one has left. The file is read again then.
+                Ok(Next::Waits) => {
+                    info!("the sites change when the connections of the change before have ended");
+                    continue;
+                }
+                Err(error) => {
+                    let problem = refused(&error);
+                    self.state
+                        .lock()
+                        .expect("no panic while held")
+                        .refused_change = Some(problem);
+                }
+            }
+            is_asked = false;
+        }
+
+        for site in run.sites().values() {
+            site.certificate.stop_orders();
+        }
+        let last = async {
+            tokio::select! {
+                // An agent that leaves makes no new ones, so this ends when it has lost all.
+                result = &mut connections => result,
+                () = self.leave(&run, stop) => Ok(()),
+            }
+        };
+        let before = async {
+            if let Some(before) = before {
+                before.await;
+            }
+        };
+        tokio::join!(last, before).0
     }
 
-    /// Waits for `stop`. Then it tells the gateway and returns when nothing is under way any more, or when the time
-    /// is up.
-    async fn leave(&self, stop: &Stop) {
-        stop.asked().await;
+    /// Takes the sites and the rules from the configuration as it is now, or nothing of it. With other names it
+    /// returns a new run, but not as long as another one `is_leaving`.
+    fn read_again(&self, run: &Run, reload: &Reload, is_leaving: bool) -> anyhow::Result<Next> {
+        let ConnectorConfig::Evapod(config) = reload.read()? else {
+            bail!("another connector needs a restart");
+        };
+        let now = run.sites();
+        let change = Change::of_tls_sites(&config.sites, &now)?;
+        let mut needs_restart = self.config.differs_in(&config);
+        if keys::load(&config.secret_key_file)?.public() != self.endpoint.key()
+            && !needs_restart.contains(&"secret_key_file")
+        {
+            needs_restart.push("secret_key_file");
+        }
+        let has_other_names = change.has_other_names();
+        if has_other_names && is_leaving {
+            return Ok(Next::Waits);
+        }
+        // From here on nothing can fail.
+        let (new, gone) = (change.new.join(", "), change.gone.join(", "));
+        let certificates = change.certificates.join(", ");
+        let next = match has_other_names {
+            true => Some(Arc::new(Run::new(run.number, TlsSites::new())?)),
+            false => None,
+        };
+        let sites = Arc::new(change.apply(&now));
+        // The old one as well: until it has left, the gateway can send visitors of a removed site there.
+        run.change(sites.clone());
+        info!(
+            new_sites = new,
+            removed_sites = gone,
+            new_certificates = certificates,
+            "read the configuration again; its rules are in force"
+        );
+        say_what_needs_a_restart(&needs_restart);
+        let mut state = self.state.lock().expect("no panic while held");
+        state.refused_change = None;
+        if let Some(next) = &next {
+            next.change(sites);
+            state.run = next.clone();
+        }
+        Ok(Next::Goes(next))
+    }
+
+    /// Lets the run `old` leave when `new` is there, so that visitors always find one of them.
+    async fn hand_over(
+        &self,
+        old: Arc<Run>,
+        mut connections: BoxFuture<'_, anyhow::Result<()>>,
+        new: Arc<Run>,
+        stop: &Stop,
+    ) {
+        let leaves = async {
+            tokio::select! {
+                () = new.is_up.cancelled() => {}
+                () = stop.asked() => {}
+                () = sleep(TAKE_OVER) => warn!("there is no connection with the new sites yet; the old ones end anyway"),
+            }
+            let leaves = async {
+                self.leave(&old, stop).await;
+            };
+            let room = async {
+                let _ = timeout(CONFIRM, old.gateway_knows.cancelled()).await;
+                new.may_grow.cancel();
+            };
+            tokio::join!(leaves, room);
+        };
+        tokio::select! {
+            _ = &mut connections => {}
+            () = leaves => {}
+        }
+        new.may_grow.cancel();
+        self.report(Status::Connecting, |state| {
+            state.links.retain(|served| {
+                let is_old = served.run == old.number;
+                if is_old {
+                    let reason = "the sites of this agent have changed";
+                    served.connection.close(close::SHUTDOWN, reason);
+                }
+                !is_old
+            });
+        });
+    }
+
+    /// Tells the gateway that `run` leaves, and returns when nothing of it is under way any more, or when the time is
+    /// up.
+    async fn leave(&self, run: &Run, stop: &Stop) {
         let knows = {
             let state = self.state.lock().expect("no panic while held");
-            state.links.iter().any(|(link, _)| link.knows_leaving())
+            let mut links = state.links.iter().filter(|link| link.run == run.number);
+            links.any(|link| link.connection.knows_leaving())
         };
         // Without a connection nothing can be finished. And a gateway of the version before would go on
         // sending every new visitor here.
         if !knows || stop.is_at_once() {
             return;
         }
-        for site in self.sites.values() {
-            site.certificate.stop_orders();
-        }
-        self.leaving().begin();
+        run.leaving.begin();
         let seconds = LEAVE.as_secs();
-        info!(
-            "leaving: finishing what is under way, for {seconds} seconds at most. A second signal ends it at once"
-        );
+        match stop.is_asked() {
+            true => info!(
+                "leaving: finishing what is under way, for {seconds} seconds at most. A second signal ends it at once"
+            ),
+            false => info!(
+                "the connections with the old sites finish what is under way, for {seconds} seconds at most"
+            ),
+        }
         let finished = async {
-            if timeout(CONFIRM, self.gateway_knows.cancelled())
+            if timeout(CONFIRM, run.gateway_knows.cancelled())
                 .await
                 .is_err()
             {
                 warn!("the gateway has not confirmed that this agent leaves");
             }
             sleep(LAST_VISITORS).await;
-            self.leaving().finished().await;
+            run.leaving.finished().await;
         };
         let why = tokio::select! {
             () = finished => return info!("everything under way is finished"),
             () = sleep(LEAVE) => "the time is up",
             () = stop.asked_at_once() => "asked to stop at once",
         };
-        let left = self.leaving().under_way();
+        let left = run.leaving.under_way();
         warn!(
             requests = left.requests,
             unconfirmed = left.unconfirmed,
@@ -242,25 +446,46 @@ impl Agent {
         );
     }
 
+    /// Keeps all connections of a run.
+    async fn keep(&self, run: Arc<Run>) -> anyhow::Result<()> {
+        let run = &run;
+        let connections = (0..self.config.connections.get()).map(|number| async move {
+            if number > 0 {
+                tokio::select! {
+                    () = run.may_grow.cancelled() => {}
+                    () = run.leaving.begun() => {}
+                }
+            }
+            self.keep_connected(run).await
+        });
+        try_join_all(connections).await.map(drop)
+    }
+
     /// Keeps one of the connections.
-    async fn keep_connected(&self) -> anyhow::Result<()> {
+    async fn keep_connected(&self, run: &Run) -> anyhow::Result<()> {
         let mut pause = FIRST_RETRY;
-        while !self.leaving().has_begun() {
+        while !run.leaving.has_begun() {
             self.report(Status::Connecting, |_| {});
-            let (is_refused, problem) = match self.connect().await {
+            let (is_refused, problem) = match self.connect(run).await {
                 Ok((connection, accepted, line)) => {
                     pause = FIRST_RETRY;
                     self.report(Status::Connected, |state| {
-                        state.links.push((connection.clone(), accepted));
+                        state.links.push(Served {
+                            run: run.number,
+                            connection: connection.clone(),
+                            names: accepted,
+                        });
                         state.problem = None;
                         state.is_refused = false;
                     });
+                    run.is_up.cancel();
                     self.is_back.notify_waiters();
-                    let reason = self.serve(&connection, line).await;
+                    let reason = self.serve(run, &connection, line).await;
                     self.report(Status::Waiting, |state| {
-                        state.links.retain(|(link, _)| link.id() != connection.id());
+                        let is_other = |link: &Served| link.connection.id() != connection.id();
+                        state.links.retain(is_other);
                     });
-                    if self.leaving().has_begun() {
+                    if run.leaving.has_begun() {
                         warn!(%reason, "lost a connection to the gateway while leaving");
                         break;
                     }
@@ -294,7 +519,7 @@ impl Agent {
             tokio::select! {
                 () = sleep(pause.min(longest)) => pause = (pause * 2).min(longest),
                 () = is_back => pause = FIRST_RETRY,
-                () = self.leaving().begun() => {}
+                () = run.leaving.begun() => {}
             }
         }
         Ok(())
@@ -305,7 +530,7 @@ impl Agent {
     fn note(&self, is_refused: bool, problem: &str) -> anyhow::Result<Duration> {
         let mut longest = LONGEST_RETRY;
         if is_refused {
-            self.keep_trying.context(REFUSED)?;
+            self.config.keep_trying.context(REFUSED)?;
         }
         self.report(Status::Waiting, |state| {
             // As long as another connection is up, the gateway may just have changed its mind.
@@ -315,7 +540,7 @@ impl Agent {
             }
             // Behind the relay it hears that only once: afterwards nothing answers a key without rights.
             // So this stays the reason until a connection comes up.
-            if let (true, Some(seldom)) = (state.is_refused, self.keep_trying) {
+            if let (true, Some(seldom)) = (state.is_refused, self.config.keep_trying) {
                 longest = seldom;
                 state.problem = Some(REFUSED.into());
             } else {
@@ -326,16 +551,17 @@ impl Agent {
     }
 
     /// Returns the host names that the gateway accepted, too.
-    async fn connect(&self) -> anyhow::Result<(Connection, Vec<String>, Line)> {
+    async fn connect(&self, run: &Run) -> anyhow::Result<(Connection, Vec<String>, Line)> {
+        let gateway = &self.config.gateway;
         // Resolved on every try, so a gateway that moved is found again.
-        let addresses = resolve(&self.gateway.addresses).await;
+        let addresses = resolve(&gateway.addresses).await;
         let connection = self
             .endpoint
-            .connect(self.gateway.id, addresses, self.gateway.relay_url.as_ref())
+            .connect(gateway.id, addresses, gateway.relay_url.as_ref())
             .await?;
         // Once it has registered, a visitor can be on the way here. So from then on it is finished.
-        ensure!(!self.leaving().has_begun(), "this agent is leaving");
-        let answer = timeout(REGISTER, self.register(&connection)).await;
+        ensure!(!run.leaving.has_begun(), "this agent is leaving");
+        let answer = timeout(REGISTER, run.register(&connection)).await;
         let (answer, line) = match answer.context("it takes too long").flatten() {
             Ok(answer) => answer,
             // The reason for a refusal is on the connection, not on the stream.
@@ -355,40 +581,21 @@ impl Agent {
         Ok((connection, answer.accepted, line))
     }
 
-    async fn register(&self, connection: &Connection) -> anyhow::Result<(Registered, Line)> {
-        let (send, recv) = connection.open().await?;
-        let mut line = Line {
-            send,
-            recv,
-            is_over: false,
-        };
-        let request = Register {
-            hostnames: self.sites.keys().cloned().collect(),
-            run: self.run,
-        };
-        wire::write_message(&mut line.send, &request).await?;
-        let answer = wire::read_message(&mut line.recv).await?;
-        if !connection.knows_leaving() {
-            line.end();
-        }
-        Ok((answer, line))
-    }
-
-    async fn serve(&self, connection: &Connection, mut line: Line) -> Closed {
+    async fn serve(&self, run: &Run, connection: &Connection, mut line: Line) -> Closed {
         let mut visitors = JoinSet::new();
         let mut ways = connection.ways();
         let mut current = None;
         let mut waits_for_gateway = false;
         loop {
             tokio::select! {
-                () = self.leaving().begun(), if !line.is_over => {
+                () = run.leaving.begun(), if !line.is_over => {
                     line.end();
                     waits_for_gateway = true;
                 }
                 heard = line.recv.read_chunk(1), if waits_for_gateway => {
                     waits_for_gateway = false;
                     if let Ok(None) = heard {
-                        self.gateway_knows.cancel();
+                        run.gateway_knows.cancel();
                     }
                 }
                 Some(way) = ways.next() => {
@@ -399,10 +606,10 @@ impl Agent {
                 }
                 accepted = connection.accept() => match accepted {
                     Ok((send, recv)) => {
-                        let (proxy, sites) = (self.proxy.clone(), self.sites.clone());
-                        let (room, window) = (self.waiting_room.clone(), self.stream_window);
+                        let (proxy, sites) = (self.proxy.clone(), run.sites());
+                        let (room, window) = (self.waiting_room.clone(), self.config.transport.stream_window_bytes);
                         let bandwidth = self.bandwidth.clone();
-                        let stay = self.leaving().arrives();
+                        let stay = run.leaving.arrives();
                         visitors.spawn(async move {
                             let visitor = |address| Visitor::new(address, room, window);
                             let served =
@@ -418,6 +625,14 @@ impl Agent {
             }
         }
     }
+}
+
+/// What reading the configuration again leads to.
+enum Next {
+    /// It is in force. With other names there is a new run.
+    Goes(Option<Arc<Run>>),
+    /// It has other names, and has to wait.
+    Waits,
 }
 
 /// The stream on which this agent has registered.
@@ -451,7 +666,7 @@ fn is_closed_with(reason: &Closed, wanted: u32) -> bool {
 
 async fn serve_visitor(
     proxy: Proxy,
-    sites: &HashMap<String, Arc<TlsSite>>,
+    sites: &TlsSites,
     visitor: impl FnOnce(IpAddr) -> Arc<Visitor>,
     bandwidth: Bandwidth,
     send: SendStream,
@@ -472,4 +687,18 @@ async fn serve_visitor(
     proxy.serve(io, visitor, site.clone(), stay).await?;
     stay.ends(confirmed).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gateway prefers the newest. It would send every new visitor to the one that leaves.
+    #[test]
+    fn the_next_run_is_newer_also_when_the_clock_was_set_back() {
+        let far = u64::MAX - 1;
+        assert_eq!(Run::new(far, TlsSites::new()).unwrap().number, far + 1);
+        let first = Run::new(0, TlsSites::new()).unwrap();
+        assert!(first.number > 1);
+    }
 }

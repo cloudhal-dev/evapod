@@ -131,7 +131,12 @@ fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64
     match report {
         Report::Gateway(report) => {
             if let Some(relay) = &report.relay {
-                found.extend(of_certificate(&relay.hostname, &relay.certificate, now));
+                found.extend(of_certificate(
+                    &relay.hostname,
+                    &relay.certificate,
+                    "start evapod again",
+                    now,
+                ));
             }
             let is_shared = |name: &String| {
                 let below = share_domain.and_then(|domain| name.strip_suffix(domain));
@@ -149,6 +154,7 @@ fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64
             }
         }
         Report::Agent(report) => {
+            found.extend(of_change(&report.health));
             found.extend(of_health("the agent is not connected", &report.health, now));
             for site in &report.sites {
                 let name = &site.hostname;
@@ -160,12 +166,18 @@ fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64
                 }
                 let is_its_own = matches!(site.certificate, CertificateState::Files { .. });
                 if is_its_own || !standby {
-                    found.extend(of_certificate(name, &site.certificate, now));
+                    found.extend(of_certificate(
+                        name,
+                        &site.certificate,
+                        "send evapod SIGHUP, or start it again",
+                        now,
+                    ));
                 }
                 found.extend(of_origins(name, &site.origins_down, now));
             }
         }
         Report::Cloudflare(report) => {
+            found.extend(of_change(&report.health));
             found.extend(of_health(
                 "cloudflared is not connected",
                 &report.health,
@@ -183,6 +195,14 @@ fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64
     found
 }
 
+fn of_change(health: &Health) -> Option<Problem> {
+    let problem = health.refused_change.as_ref()?;
+    let what = format!(
+        "the configuration was changed and is not valid, so evapod goes on with the one from before: {problem}"
+    );
+    Some(Problem { about: None, what })
+}
+
 fn of_health(what: &str, health: &Health, now: u64) -> Option<Problem> {
     if health.state == Status::Connected {
         return None;
@@ -194,11 +214,12 @@ fn of_health(what: &str, health: &Health, now: u64) -> Option<Problem> {
     Some(Problem { about: None, what })
 }
 
-fn of_certificate(name: &str, state: &CertificateState, now: u64) -> Option<Problem> {
+/// `how` says how evapod gets to know renewed files.
+fn of_certificate(name: &str, state: &CertificateState, how: &str, now: u64) -> Option<Problem> {
     let what = match state {
         CertificateState::Files { late_at, .. } if *late_at > now => return None,
         CertificateState::Files { until, .. } => format!(
-            "the certificate {}. Renew the files and start evapod again",
+            "the certificate {}. Renew the files and {how}",
             runs_out(*until, now)
         ),
         CertificateState::Issued { late_at, .. } if *late_at > now => return None,
@@ -401,6 +422,12 @@ fn health(text: &mut String, who: &str, health: &Health, now: u64) -> std::fmt::
     if let Some(problem) = &health.problem {
         writeln!(text, "The last problem: {problem}")?;
     }
+    if let Some(problem) = &health.refused_change {
+        writeln!(
+            text,
+            "It goes on with its configuration from before, because the new one is not valid: {problem}"
+        )?;
+    }
     if health.state != Status::Connected && now.saturating_sub(health.since) >= AWAY.as_secs() {
         writeln!(
             text,
@@ -551,6 +578,7 @@ mod tests {
                 state: Status::Waiting,
                 since: 100,
                 problem: Some("cannot reach the gateway in time".into()),
+                refused_change: Some("the site app.example.com: \"x\" is not a URL".into()),
             },
             gateway: KEY.parse().unwrap(),
             links: vec![],
@@ -577,6 +605,8 @@ mod tests {
             "\nIt is stopping, and finishes what is under way first. Requests: 3\n",
             "The agent is NOT connected, for 2 h 1 min.\n",
             "The last problem: cannot reach the gateway in time\n",
+            "It goes on with its configuration from before, because the new one is not valid: the site \
+             app.example.com: \"x\" is not a URL\n",
             "  no connection\n",
             "Bandwidth limit to visitors: 20 Mbit/s\n",
             "  the gateway does not send its visitors here\n",
@@ -594,6 +624,7 @@ mod tests {
                 state: Status::Waiting,
                 since: 100,
                 problem: Some("Unauthorized".into()),
+                refused_change: None,
             },
             version: "2026.5.0".into(),
             starts: 2,
@@ -697,6 +728,7 @@ mod tests {
                 state: Status::Connected,
                 since: 0,
                 problem: None,
+                refused_change: None,
             },
             gateway: KEY.parse().unwrap(),
             links: vec![link()],
@@ -858,6 +890,7 @@ mod tests {
                 state: Status::Connected,
                 since: 0,
                 problem: None,
+                refused_change: None,
             },
             version: "2026.5.0".into(),
             starts: 1,

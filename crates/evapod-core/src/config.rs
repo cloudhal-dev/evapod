@@ -111,7 +111,7 @@ pub fn load_either(path: &Path) -> anyhow::Result<Config> {
 }
 
 /// A certificate chain and its key, both PEM.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertificateFiles {
     pub cert_file: PathBuf,
@@ -119,7 +119,7 @@ pub struct CertificateFiles {
 }
 
 /// QUIC settings both sides share.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransportSettings {
     /// How much one visitor stream may buffer on the receiving side. One stalled visitor costs
@@ -290,6 +290,43 @@ pub struct EvapodConfig {
     pub keep_trying: Option<Duration>,
 }
 
+impl EvapodConfig {
+    /// The settings besides the sites that are different in `other`.
+    pub(crate) fn differs_in(&self, other: &Self) -> Vec<&'static str> {
+        // All are named here, so that a new one is not forgotten.
+        let Self {
+            secret_key_file,
+            status_socket,
+            gateway,
+            connections,
+            waiting_bytes,
+            max_requests_per_address,
+            bandwidth,
+            transport,
+            sites: _,
+            keep_trying: _,
+        } = self;
+        names_of(&[
+            ("secret_key_file", *secret_key_file != other.secret_key_file),
+            ("status_socket", *status_socket != other.status_socket),
+            ("gateway", *gateway != other.gateway),
+            ("connections", *connections != other.connections),
+            ("waiting_bytes", *waiting_bytes != other.waiting_bytes),
+            (
+                "max_requests_per_address",
+                *max_requests_per_address != other.max_requests_per_address,
+            ),
+            ("bandwidth", *bandwidth != other.bandwidth),
+            ("transport", *transport != other.transport),
+        ])
+    }
+}
+
+fn names_of(settings: &[(&'static str, bool)]) -> Vec<&'static str> {
+    let changed = settings.iter().filter(|(_, is_changed)| *is_changed);
+    changed.map(|(name, _)| *name).collect()
+}
+
 /// How many requests of one visitor address may be under way at once, WebSockets included. Each has a
 /// connection to the origin. IPv6 counts as in [`LimitsConfig::max_visitors_per_address`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -344,7 +381,7 @@ impl TryFrom<u8> for Connections {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAddress {
     /// The gateway's public key. The agent talks to nobody else.
@@ -370,14 +407,14 @@ pub struct SiteConfig {
     pub shared: Option<Shared>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "from", rename_all = "lowercase")]
 pub enum CertificateConfig {
     Files(CertificateFiles),
     Acme(AcmeConfig),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcmeConfig {
     /// Let's Encrypt, unless another authority is named.
@@ -401,7 +438,7 @@ pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 /// For trying things out: mistakes cost nothing, and browsers do not trust the certificates.
 pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngressConfig {
     /// A path prefix that ends at a `/`.
@@ -445,6 +482,38 @@ pub struct CloudflareConfig {
     pub sites: Vec<CloudflareSiteConfig>,
 }
 
+impl CloudflareConfig {
+    /// As [`EvapodConfig::differs_in`].
+    pub(crate) fn differs_in(&self, other: &Self) -> Vec<&'static str> {
+        let Self {
+            binary,
+            token_file,
+            status_socket,
+            listen,
+            waiting_bytes,
+            max_requests_per_address,
+            bandwidth,
+            check_address,
+            check_ca_file,
+            sites: _,
+        } = self;
+        names_of(&[
+            ("binary", *binary != other.binary),
+            ("token_file", *token_file != other.token_file),
+            ("status_socket", *status_socket != other.status_socket),
+            ("listen", *listen != other.listen),
+            ("waiting_bytes", *waiting_bytes != other.waiting_bytes),
+            (
+                "max_requests_per_address",
+                *max_requests_per_address != other.max_requests_per_address,
+            ),
+            ("bandwidth", *bandwidth != other.bandwidth),
+            ("check_address", *check_address != other.check_address),
+            ("check_ca_file", *check_ca_file != other.check_ca_file),
+        ])
+    }
+}
+
 /// The same as for the `evapod` connector, so that a site can move without a change.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -469,6 +538,71 @@ mod tests {
     use super::*;
 
     const KEY: &str = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+    /// Each is named once and none is missed.
+    #[test]
+    fn what_needs_a_restart_is_named() {
+        const EVAPOD: &str = r#"
+            [connector]
+            kind = "evapod"
+            secret_key_file = "a"
+            gateway = { id = "KEY", addresses = [] }
+            site = []
+            "#;
+        const CLOUDFLARE: &str = r#"
+            [connector]
+            kind = "cloudflare"
+            token_file = "a"
+            site = []
+            "#;
+        let read = |text: &str| {
+            let config: AgentConfig = toml::from_str(&text.replace("KEY", KEY)).unwrap();
+            config.connector
+        };
+        let differs = |text: &str, line: &str| {
+            let name = line.split(' ').next().unwrap();
+            let kept: Vec<_> = text
+                .lines()
+                .filter(|kept| !kept.trim().starts_with(name))
+                .collect();
+            let changed = kept.join("\n") + "\n" + line;
+            let names = match (read(text), read(&changed)) {
+                (ConnectorConfig::Evapod(one), ConnectorConfig::Evapod(other)) => {
+                    one.differs_in(&other)
+                }
+                (ConnectorConfig::Cloudflare(one), ConnectorConfig::Cloudflare(other)) => {
+                    one.differs_in(&other)
+                }
+                _ => panic!("two connectors"),
+            };
+            assert_eq!(names, [name]);
+        };
+        for line in [
+            r#"secret_key_file = "b""#,
+            r#"status_socket = "b""#,
+            r#"gateway = { id = "KEY", addresses = ["192.0.2.1:443"] }"#,
+            "connections = 2",
+            "waiting_bytes = 1",
+            "max_requests_per_address = 1",
+            "bandwidth = { to_visitors_mbit = 1 }",
+            "transport = { keep_alive_ms = 1 }",
+        ] {
+            differs(EVAPOD, line);
+        }
+        for line in [
+            r#"binary = "b""#,
+            r#"token_file = "b""#,
+            r#"status_socket = "b""#,
+            r#"listen = "127.0.0.1:1""#,
+            "waiting_bytes = 1",
+            "max_requests_per_address = 1",
+            "bandwidth = { to_visitors_mbit = 1 }",
+            r#"check_address = "127.0.0.1:1""#,
+            r#"check_ca_file = "b""#,
+        ] {
+            differs(CLOUDFLARE, line);
+        }
+    }
 
     /// Every path is here, so that none is forgotten.
     #[test]

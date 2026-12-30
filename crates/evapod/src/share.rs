@@ -15,6 +15,7 @@ use evapod_core::{
     ingress::Ingress,
     join,
     link::{LinkKey, Shared},
+    reload::Reload,
     status::{self, AgentReport, Report},
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -95,7 +96,13 @@ pub async fn share(
         stop.at_once();
         anyhow::Ok(())
     };
-    let ended = crate::run_until(AgentConfig { connector }, &stop, until_it_ends).await;
+    let ended = crate::run_until(
+        AgentConfig { connector },
+        &stop,
+        Reload::never(),
+        until_it_ends,
+    )
+    .await;
     ended.with_context(|| {
         format!(
             "not shared any more. If the gateway took this address back, move {} away and ask for \
@@ -275,6 +282,7 @@ mod tests {
                 state: Status::Connecting,
                 since: 0,
                 problem: None,
+                refused_change: None,
             },
             gateway: evapod_core::transport::SecretKey::generate().public(),
             links: vec![],

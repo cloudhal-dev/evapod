@@ -103,6 +103,9 @@ pub struct Health {
     pub since: u64,
     /// What went wrong last. It is forgotten when a connection works again.
     pub problem: Option<String>,
+    /// Why the configuration was not taken when it was read again. The one from before is in force.
+    #[serde(default)]
+    pub refused_change: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +288,7 @@ mod tests {
                 state: Status::Connected,
                 since: 1,
                 problem: None,
+                refused_change: None,
             },
             version: "2026.5.0".into(),
             starts,

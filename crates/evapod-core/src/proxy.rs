@@ -1,11 +1,10 @@
 //! Terminates a visitor's TLS and proxies its HTTP requests to the origin.
 
 use std::{
-    collections::HashMap,
     convert::Infallible,
     pin::{Pin, pin},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -45,7 +44,7 @@ use crate::{
     headers,
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
-    leaving::{self, Answer, Leaving, Stay, Watched},
+    leaving::{self, Answer, Stay, Watched},
     limits::{ConnectionCap, Place, WaitingRoom},
     link::{Shared, Visit, tell_nobody},
     origin,
@@ -75,7 +74,7 @@ pub const MAX_REQUESTS: usize = 4_096;
 #[derive(Debug)]
 pub struct Site {
     pub hostname: String,
-    pub ingress: Ingress,
+    ingress: RwLock<Arc<Ingress>>,
     /// Set when it is shown for a while only.
     pub shared: Option<Shared>,
 }
@@ -86,9 +85,19 @@ impl Site {
         let ingress = Ingress::new(rules).with_context(|| format!("the site {hostname}"))?;
         Ok(Self {
             hostname,
-            ingress,
+            ingress: RwLock::new(ingress.into()),
             shared: None,
         })
+    }
+
+    /// The rules now. A request keeps the ones it came with.
+    pub fn ingress(&self) -> Arc<Ingress> {
+        self.ingress.read().expect("no panic while held").clone()
+    }
+
+    /// Puts other rules in force for the next request.
+    pub fn change(&self, rules: Ingress) {
+        *self.ingress.write().expect("no panic while held") = rules.into();
     }
 }
 
@@ -96,7 +105,7 @@ impl Site {
 #[derive(Debug)]
 pub struct TlsSite {
     pub site: Arc<Site>,
-    pub certificate: HostCertificate,
+    pub certificate: Arc<HostCertificate>,
 }
 
 impl TlsSite {
@@ -107,7 +116,7 @@ impl TlsSite {
             .with_context(|| format!("the site {}", site.hostname))?;
         Ok(Self {
             site: Arc::new(site),
-            certificate,
+            certificate: certificate.into(),
         })
     }
 }
@@ -118,7 +127,6 @@ pub struct Proxy {
     origins: Client<HttpConnector, Body>,
     counts: Arc<Counts>,
     underway: Arc<ConnectionCap>,
-    leaving: Leaving,
 }
 
 /// Serves a connection until it ends, or says goodbye when nobody uses it or the agent leaves. `since` is when
@@ -203,12 +211,7 @@ impl Proxy {
                 .build(connector),
             counts: Arc::default(),
             underway: ConnectionCap::new(MAX_REQUESTS, limit.0.get()),
-            leaving: Leaving::default(),
         }
-    }
-
-    pub fn leaving(&self) -> &Leaving {
-        &self.leaving
     }
 
     pub fn visitors(&self) -> VisitorCounts {
@@ -221,7 +224,7 @@ impl Proxy {
     }
 
     /// Serves one visitor connection until it ends or is cut. The address of `visitor` must come
-    /// from the gateway or, in a direct setup, from the socket. `stay` comes from [`Leaving::arrives`].
+    /// from the gateway or, in a direct setup, from the socket. `stay` comes from [`leaving::Leaving::arrives`].
     pub async fn serve<IO>(
         &self,
         io: IO,
@@ -321,7 +324,7 @@ impl Proxy {
     pub async fn serve_cloudflared<IO>(
         &self,
         io: IO,
-        sites: &HashMap<String, Arc<Site>>,
+        find: impl Fn(&str) -> Option<Arc<Site>>,
         room: &Arc<WaitingRoom>,
         own: impl Fn(&Request<Incoming>) -> Option<String>,
     ) -> anyhow::Result<()>
@@ -332,7 +335,7 @@ impl Proxy {
         let service = service_fn(|request: Request<Incoming>| {
             let own = own(&request).map(|text| answer_with(StatusCode::OK, text));
             let host = request_host(request.uri(), request.headers());
-            let site = host.and_then(|host| sites.get(&host).cloned());
+            let site = host.and_then(|host| find(&host));
             let (proxy, room, out) = (self.clone(), room.clone(), out.clone());
             async move {
                 Ok::<_, Infallible>(match (own, site) {
@@ -422,7 +425,8 @@ impl Proxy {
             .uri()
             .path_and_query()
             .map_or("/", |path| path.as_str());
-        let Some(origin) = site.ingress.origin(request.uri().path()) else {
+        let ingress = site.ingress();
+        let Some(origin) = ingress.origin(request.uri().path()) else {
             return Ok(None);
         };
         *request.uri_mut() = http::Uri::builder()
@@ -593,7 +597,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{CertificateConfig, CertificateFiles},
-        leaving::{GOODBYE, IDLE},
+        leaving::{GOODBYE, IDLE, Leaving},
         transport::{self, crypto_provider},
     };
 
@@ -633,8 +637,8 @@ mod tests {
         let (near, far) = duplex(room);
         let visitor = Visitor::new([192, 0, 2, 1].into(), WaitingRoom::new(1 << 30), 1 << 20);
         let proxy = Proxy::new(RequestLimit::default());
-        let (stay, site) = (proxy.leaving().arrives(), site.unwrap().into());
-        let leaving = proxy.leaving().clone();
+        let leaving = Leaving::default();
+        let (stay, site) = (leaving.arrives(), site.unwrap().into());
         let served = tokio::spawn(async move { proxy.serve(far, visitor, site, &stay).await });
         let served = AbortOnDropHandle::new(served);
         let mut client = ClientConfig::builder_with_provider(crypto_provider())

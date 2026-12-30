@@ -26,6 +26,7 @@ pub mod link;
 pub mod origin;
 pub mod proxy;
 mod redirect;
+pub mod reload;
 mod splice;
 pub mod state;
 pub mod status;

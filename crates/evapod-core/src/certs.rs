@@ -1,11 +1,14 @@
 //! TLS server certificates, from files or from an authority.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Context;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    pki_types::{PrivateKeyDer, pem::PemObject},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::{Accepted, ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
@@ -67,6 +70,7 @@ fn dates(file: &Path) -> anyhow::Result<Source> {
     Ok(Source::Files {
         until,
         late_at: until - RENEW.min(until.saturating_sub(from) / 3),
+        chain,
     })
 }
 
@@ -87,7 +91,7 @@ pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CertificateState {
-    /// The owner has to renew it, and then evapod has to start again.
+    /// The owner has to renew it, and then evapod has to read its configuration again.
     Files {
         /// In seconds since 1970.
         until: u64,
@@ -112,13 +116,20 @@ pub enum CertificateState {
 /// The TLS settings of one host name: a site of an agent, or the gateway's relay.
 #[derive(Debug)]
 pub struct HostCertificate {
+    config: CertificateConfig,
     clients: Arc<ServerConfig>,
     source: Source,
+    /// What clients see until this one is there.
+    before: Option<Arc<ServerConfig>>,
 }
 
 #[derive(Debug)]
 enum Source {
-    Files { until: u64, late_at: u64 },
+    Files {
+        until: u64,
+        late_at: u64,
+        chain: Vec<CertificateDer<'static>>,
+    },
     Acme(Acme),
 }
 
@@ -127,12 +138,38 @@ struct Acme {
     /// Answers only the certificate authority's check.
     check: Arc<ServerConfig>,
     shown: Arc<acme::Shown>,
-    task: AbortHandle,
+    orders: Mutex<Orders>,
+}
+
+/// Whether somebody looks after the certificate.
+enum Orders {
+    NotYet(Box<acme::Keeper>),
+    Begun(AbortHandle),
+    Stopped,
+}
+
+impl std::fmt::Debug for Orders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotYet(_) => "NotYet",
+            Self::Begun(_) => "Begun",
+            Self::Stopped => "Stopped",
+        })
+    }
+}
+
+impl Acme {
+    fn stop_orders(&self) {
+        let mut orders = self.orders.lock().expect("no panic while held");
+        if let Orders::Begun(task) = std::mem::replace(&mut *orders, Orders::Stopped) {
+            task.abort();
+        }
+    }
 }
 
 impl Drop for Acme {
     fn drop(&mut self) {
-        self.task.abort();
+        self.stop_orders();
     }
 }
 
@@ -160,34 +197,80 @@ pub(crate) fn for_checks(shown: Arc<acme::Shown>) -> Arc<ServerConfig> {
 }
 
 impl HostCertificate {
-    /// `alpn` is what clients are offered. Must run inside a Tokio runtime: orders and renewals happen in
-    /// the background.
+    /// `alpn` is what clients are offered. An authority hears nothing before [`Self::begin_orders`].
     pub fn new(hostname: &str, config: &CertificateConfig, alpn: &[&[u8]]) -> anyhow::Result<Self> {
         match config {
             CertificateConfig::Files(files) => Ok(Self {
+                config: config.clone(),
                 clients: from_files(files, alpn)?,
                 source: dates(&files.cert_file)?,
+                before: None,
             }),
-            CertificateConfig::Acme(config) => {
+            CertificateConfig::Acme(acme) => {
                 let shown = Arc::new(acme::Shown::default());
-                let keeper = acme::Keeper::new(hostname, config, shown.clone())?;
+                let keeper = acme::Keeper::new(hostname, acme, shown.clone())?;
                 Ok(Self {
+                    config: config.clone(),
                     clients: with_resolver(Arc::new(ForClients(shown.clone())), alpn),
                     source: Source::Acme(Acme {
                         check: for_checks(shown.clone()),
                         shown,
-                        task: tokio::spawn(keeper.run()).abort_handle(),
+                        orders: Mutex::new(Orders::NotYet(keeper.into())),
                     }),
+                    before: None,
                 })
             }
+        }
+    }
+
+    /// Whether [`Self::new`] would take this. It leaves no trace, so it does not see whether an authority's certificate
+    /// could be kept.
+    pub fn check(hostname: &str, config: &CertificateConfig) -> anyhow::Result<()> {
+        match config {
+            CertificateConfig::Files(_) => Self::new(hostname, config, &[]).map(drop),
+            CertificateConfig::Acme(acme) => acme::check(hostname, acme).map(drop),
+        }
+    }
+
+    /// Shows the certificate that is kept, and orders one when it is time, in the background. Must run inside a
+    /// Tokio runtime.
+    pub fn begin_orders(&self) {
+        let Some(acme) = self.acme() else { return };
+        let mut orders = acme.orders.lock().expect("no panic while held");
+        if let Orders::NotYet(_) = *orders
+            && let Orders::NotYet(keeper) = std::mem::replace(&mut *orders, Orders::Stopped)
+        {
+            *orders = Orders::Begun(tokio::spawn(keeper.run()).abort_handle());
         }
     }
 
     /// Orders none and renews none from now on. What is there stays.
     pub fn stop_orders(&self) {
         if let Some(acme) = self.acme() {
-            acme.task.abort();
+            acme.stop_orders();
         }
+    }
+
+    /// What a change of the configuration to `config` means: `None` if this one can stay. Files are read
+    /// again, because the owner may have renewed what is in them.
+    pub fn changed(
+        &self,
+        hostname: &str,
+        config: &CertificateConfig,
+        alpn: &[&[u8]],
+    ) -> anyhow::Result<Option<Self>> {
+        let is_same = self.config == *config;
+        if is_same && self.acme().is_some() {
+            return Ok(None);
+        }
+        let mut new = Self::new(hostname, config, alpn)?;
+        if new.acme().is_some() {
+            new.before = Some(self.for_clients());
+        }
+        let is_same = is_same
+            && matches!((&self.source, &new.source),
+                (Source::Files { chain, .. }, Source::Files { chain: new, .. }) if chain == new);
+        Ok((!is_same).then_some(new))
     }
 
     fn acme(&self) -> Option<&Acme> {
@@ -200,7 +283,7 @@ impl HostCertificate {
     /// For `evapod status`.
     pub fn state(&self) -> CertificateState {
         let acme = match &self.source {
-            Source::Files { until, late_at } => {
+            Source::Files { until, late_at, .. } => {
                 return CertificateState::Files {
                     until: *until,
                     late_at: *late_at,
@@ -240,7 +323,10 @@ impl HostCertificate {
     }
 
     pub fn for_clients(&self) -> Arc<ServerConfig> {
-        self.clients.clone()
+        match &self.before {
+            Some(before) if !self.is_there() => before.clone(),
+            _ => self.clients.clone(),
+        }
     }
 
     /// `None` if the certificate does not come from an authority.
@@ -270,11 +356,60 @@ mod tests {
             check_address: None,
         });
         let certificate = HostCertificate::new("app.example.com", &config, HTTP_ALPN).unwrap();
-        let task = &certificate.acme().unwrap().task;
+        certificate.begin_orders();
+        let task = match &*certificate.acme().unwrap().orders.lock().unwrap() {
+            Orders::Begun(task) => task.clone(),
+            other => panic!("{other:?}"),
+        };
         assert!(!task.is_finished());
         certificate.stop_orders();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(task.is_finished());
+        // It does not begin again either: a certificate that was replaced has nothing to say any more.
+        certificate.begin_orders();
+        let orders = certificate.acme().unwrap().orders.lock().unwrap();
+        assert!(matches!(*orders, Orders::Stopped));
+    }
+
+    fn files(dir: &std::path::Path) -> CertificateConfig {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(["app.example.com".to_owned()]).unwrap();
+        let files = CertificateFiles {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        };
+        std::fs::write(&files.cert_file, params.self_signed(&key).unwrap().pem()).unwrap();
+        write_private(&files.key_file, &key.serialize_pem());
+        CertificateConfig::Files(files)
+    }
+
+    #[test]
+    fn visitors_see_the_certificate_from_before_until_the_new_one_is_there() {
+        const NAME: &str = "app.example.com";
+        let dir = tempfile::tempdir().unwrap();
+        let config = files(dir.path());
+        let first = HostCertificate::new(NAME, &config, HTTP_ALPN).unwrap();
+        let change = |from: &HostCertificate, to: &_| from.changed(NAME, to, HTTP_ALPN).unwrap();
+        assert!(change(&first, &config).is_none());
+
+        let acme = |folder: &str| {
+            CertificateConfig::Acme(crate::config::AcmeConfig {
+                directory_url: "https://127.0.0.1:1/dir".into(),
+                cache_dir: dir.path().join(folder),
+                ca_file: None,
+                check_address: None,
+            })
+        };
+        let ordered = change(&first, &acme("one")).unwrap();
+        assert!(!ordered.is_there());
+        assert!(Arc::ptr_eq(&ordered.for_clients(), &first.for_clients()));
+        assert!(change(&ordered, &acme("one")).is_none());
+        // Also after another change, when none of the two has come.
+        let again = change(&ordered, &acme("two")).unwrap();
+        assert!(Arc::ptr_eq(&again.for_clients(), &first.for_clients()));
+
+        let renewed = change(&first, &files(dir.path())).unwrap();
+        assert!(!Arc::ptr_eq(&renewed.for_clients(), &first.for_clients()));
     }
 
     fn write_private(path: &std::path::Path, text: &str) {
@@ -341,7 +476,7 @@ mod tests {
             let file = folder.path().join("a.pem");
             std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
             match super::dates(&file).unwrap() {
-                Source::Files { until, late_at } => (until as i64, late_at as i64),
+                Source::Files { until, late_at, .. } => (until as i64, late_at as i64),
                 Source::Acme(_) => panic!("not from files"),
             }
         };

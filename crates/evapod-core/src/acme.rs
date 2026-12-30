@@ -188,14 +188,20 @@ pub struct Keeper {
     pace: Pace,
 }
 
+/// What can be seen without a trace on the disk or at the authority.
+pub fn check(hostname: &str, config: &AcmeConfig) -> anyhow::Result<Http> {
+    // It becomes a file name, and it can come from somebody else's code.
+    ensure!(
+        matches!(ServerName::try_from(hostname), Ok(ServerName::DnsName(_))),
+        "{hostname:?} is not a host name"
+    );
+    Http::new(config.ca_file.as_deref())
+}
+
 impl Keeper {
     /// An error if the certificate could not be kept: then every start would order another one.
     pub fn new(hostname: &str, config: &AcmeConfig, shown: Arc<Shown>) -> anyhow::Result<Self> {
-        // It becomes a file name, and it can come from somebody else's code.
-        ensure!(
-            matches!(ServerName::try_from(hostname), Ok(ServerName::DnsName(_))),
-            "{hostname:?} is not a host name"
-        );
+        let http = check(hostname, config)?;
         let folder = config.cache_dir.join(folder_name(&config.directory_url));
         create_private_folders(&folder)?;
         write_private(&folder.join(format!("{hostname}.test")), b"")
@@ -205,7 +211,7 @@ impl Keeper {
             hostname: hostname.to_owned(),
             directory_url: config.directory_url.clone(),
             check_address: config.check_address,
-            http: Http::new(config.ca_file.as_deref())?,
+            http,
             folder,
             shown,
             pace: PACE,
@@ -694,7 +700,7 @@ struct Meta {
 }
 
 #[derive(Clone)]
-struct Http(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
+pub struct Http(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
 
 impl Http {
     fn new(ca_file: Option<&Path>) -> anyhow::Result<Self> {
@@ -1023,6 +1029,8 @@ mod tests {
             HostCertificate::new(NAME, &CertificateConfig::Acme(config.clone()), &[]).unwrap();
         config.directory_url = "https://127.0.0.1:1/other".into();
         let other = HostCertificate::new(NAME, &CertificateConfig::Acme(config), &[]).unwrap();
+        site.begin_orders();
+        other.begin_orders();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let expected = crate::certs::CertificateState::Issued {
             until: now as u64 + 8000,

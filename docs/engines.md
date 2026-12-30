@@ -49,7 +49,7 @@ connected gets anything. Each also needs a certificate, and only the one that se
 
 | | `evapod` | `cloudflare` |
 |---|---|---|
-| Changing rules | needs a restart of the agent | needs a restart too: evapod keeps the rules in the file and not at Cloudflare |
+| Changing rules and sites | [without a restart](service.md#changing-the-configuration). A new or a removed site cuts WebSockets | without a restart, and nobody is cut. The rules are in evapod's file and not at Cloudflare |
 | Starting with the machine | [services](service.md) for Linux and the Mac | the same ones; not tried with `cloudflared` yet |
 | Where your web server listens | `http://`, at a host and a port | the same |
 | Watching it | `evapod status`, also as JSON, [ends with an error when something needs a person](service.md#being-told-when-something-is-wrong); no metrics for Prometheus yet | the same, and Cloudflare's dashboard |

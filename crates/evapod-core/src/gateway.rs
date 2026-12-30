@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    certs::HostCertificate,
+    certs::{self, HostCertificate},
     config::{AllowedAgent, GatewayConfig, LimitsConfig},
     hello, keys,
     limits::{self, ArrivalRate, ConnectionCap, Place, WaitingRoom},
@@ -275,6 +275,21 @@ fn allow_list(
     Ok((AllowList::new(&agents)?, joined.problems))
 }
 
+/// Whether a gateway could start with this, as far as the files say. It changes nothing and asks nobody.
+pub fn check(config: &GatewayConfig) -> anyhow::Result<()> {
+    keys::load(&config.secret_key_file)?;
+    // Opening it would create it.
+    let state = config.join.as_ref().filter(|join| join.state_dir.exists());
+    let state = state.map(|join| State::open(&join.state_dir)).transpose()?;
+    allow_list(&config.agents, state.as_ref())?;
+    if let Some(relay) = &config.relay {
+        let host = relay.url.host().context("the relay URL has no host")?;
+        HostCertificate::check(host, &relay.certificate).context("the relay's certificate")?;
+        certs::for_asking(relay.ca_file.as_deref())?;
+    }
+    Ok(())
+}
+
 /// A running gateway.
 pub struct Gateway {
     endpoint: Endpoint,
@@ -303,6 +318,7 @@ impl Gateway {
                 let host = relay.url.host().context("the relay URL has no host")?;
                 let certificate = HostCertificate::new(host, &relay.certificate, &[])
                     .context("the relay's certificate")?;
+                certificate.begin_orders();
                 let (gateway, agents, state) = (key.public(), agents.clone(), state.clone());
                 let known = move |key: &PeerKey| {
                     let is_agent = |key| {
@@ -961,6 +977,7 @@ mod tests {
     use crate::{
         config::{CertificateConfig, CertificateFiles, GatewayRelayConfig, TransportSettings},
         connector::{Status, Stop},
+        reload::Reload,
         transport::{Relay, RelayUrl},
     };
 
@@ -1054,7 +1071,12 @@ mod tests {
         let config = serde_json::from_value(config).unwrap();
         let (sender, mut status) = tokio::sync::watch::channel(Status::Connecting);
         let stop = Stop::default();
-        let agent = tokio::spawn(crate::agent::run(config, sender, stop.clone()));
+        let agent = tokio::spawn(crate::agent::run(
+            config,
+            sender,
+            stop.clone(),
+            Reload::never(),
+        ));
         let connected = status.wait_for(|status| *status == Status::Connected);
         timeout(Duration::from_secs(10), connected)
             .await
