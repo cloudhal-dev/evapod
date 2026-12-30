@@ -67,6 +67,22 @@ jobs:
         if: runner.os == 'macOS'
       - run: cargo test --workspace --locked --no-fail-fast
 
+  # What would go to crates.io builds from what is in it, and cargo-binstall checks what it fetches. Nothing is published.
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - run: cargo package --workspace --locked
+      - name: cargo-binstall 1.31.0
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/binstall.tgz" https://github.com/cargo-bins/cargo-binstall/releases/download/v1.31.0/cargo-binstall-x86_64-unknown-linux-musl.tgz
+          echo "de50c507b1af1c336d4d2f509af572a432a635d5555168d9990648a537ad4e1a  $RUNNER_TEMP/binstall.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/binstall.tgz" -C "$RUNNER_TEMP" cargo-binstall
+      - run: release/try-binstall.sh "$RUNNER_TEMP/cargo-binstall"
+
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
