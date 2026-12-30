@@ -6,7 +6,8 @@ start is an issue, not a large pull request.
 - **A defect:** open an issue with the shortest way to see it. Take out keys, tokens and real host names first.
 - **A vulnerability:** never in an issue. See [SECURITY.md](SECURITY.md).
 - **An idea:** look at the [roadmap](docs/roadmap.md) and at [RFC 0001](docs/rfcs/0001-evapod.md) first. A change to
-  the protocol, the promise, the limits or the list of connectors needs an agreed RFC before code.
+  the protocol, the promise, the limits or the list of connectors needs an agreed RFC before code. Other lasting decisions get
+  an [ADR](docs/adr/README.md).
 
 ## How work comes about
 

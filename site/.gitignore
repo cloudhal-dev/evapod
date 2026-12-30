@@ -1,0 +1,7 @@
+/node_modules
+/dist
+/.astro
+# pages.mjs makes these from the documents of the repository.
+/src/generated
+/src/content/docs/*
+!/src/content/docs/index.mdx

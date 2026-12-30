@@ -1,0 +1,36 @@
+---
+title: Your web server, on a public name
+description: Put a web server that runs on your own machine on a public host name, through a gateway that you run yourself.
+template: splash
+editUrl: false
+hero:
+  tagline: evapod puts what runs on your own machine on the internet, through a gateway that you run yourself. No port opened at home, no account with us, and no service of ours in between.
+  actions:
+    - text: Install evapod
+      link: /start/installing/
+      icon: right-arrow
+    - text: Set up a site
+      link: /start/setting-up-a-site/
+      variant: minimal
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import Way from '../../components/Way.astro';
+import { Content as Status } from '../../generated/status.md';
+
+<Way />
+
+<Aside type="caution" title="How far it is">
+  <Status />
+</Aside>
+
+## Where to go
+
+<CardGrid>
+  <LinkCard title="Two ways out" description="Your own gateway, or Cloudflare with cloudflared. You choose, and you can move." href="/start/two-ways-out-and-you-choose/" />
+  <LinkCard title="Show a page for an hour" description="A link to what runs on your machine, until you press Ctrl-C." href="/start/showing-a-page-for-an-hour/" />
+  <LinkCard title="Running for good" description="Services for Linux and the Mac, backups, and being told when something is wrong." href="/guides/service/" />
+  <LinkCard title="Moving" description="What to do on the day on which one way out does not work any more." href="/guides/moving/" />
+  <LinkCard title="Evidence" description="What we measured and attacked ourselves, with what failed." href="/evidence/" />
+  <LinkCard title="Proposals and decisions" description="Why evapod is as it is, and what is left out on purpose." href="/rfcs/" />
+</CardGrid>

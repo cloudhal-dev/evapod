@@ -1,5 +1,7 @@
 # evapod
 
+[Documents](https://evapod.cloudhal.dev) · [Changes](CHANGELOG.md) · [Security](SECURITY.md)
+
 Put a web server that runs on your own machine on a public host name, without opening a port at home.
 
 > **Status: early. Try it, but do not depend on it yet.** Nobody has reviewed its security from outside, and until 0.1 its
@@ -306,7 +308,8 @@ two more that type the commands of a person. Some scripts in `lab/` need macOS, 
 | `crates/evapod` | the command |
 | [`release/`](docs/releasing.md) | how a release is built, signed and checked |
 | `crates/evapod-lab`, `lab/` | test server, load client and measurements; never shipped |
-| [`docs/rfcs`](docs/rfcs/0001-evapod.md) | the design |
+| [`docs/rfcs`](docs/rfcs/README.md), [`docs/adr`](docs/adr/README.md) | the design, and smaller decisions |
+| `site/` | makes [evapod.cloudhal.dev](https://evapod.cloudhal.dev) from the documents |
 | [`docs/spike-2026-12.md`](docs/spike-2026-12.md) | what was measured, and what failed |
 | [`docs/security-review-2026-12.md`](docs/security-review-2026-12.md) | what we found when we attacked it ourselves |
 

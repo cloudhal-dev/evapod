@@ -1,0 +1,15 @@
+/* The colours of the Cloudhal family. */
+:root {
+  --sl-color-accent-low: #3b1a0e;
+  --sl-color-accent: #d0643e;
+  --sl-color-accent-high: #f6c3ad;
+}
+:root[data-theme='light'] {
+  --sl-color-accent-low: #f8dccf;
+  --sl-color-accent: #b4441f;
+  --sl-color-accent-high: #5a200c;
+}
+/* Addresses and keys in a table must not make the page wider than a phone. */
+.sl-markdown-content :is(td, li, p) code {
+  overflow-wrap: anywhere;
+}

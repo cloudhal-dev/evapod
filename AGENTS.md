@@ -13,6 +13,7 @@ cargo test --workspace --locked
 cargo test -p evapod-core --lib acme::                # one module
 cargo test -p evapod-core --test end_to_end <name>    # one test through a real gateway and agent
 cargo deny check                                      # licences, advisories, sources
+(cd site && npm ci --ignore-scripts && npm test && npm run build)   # the site, after a change to a document
 ```
 
 A release build needs 8 minutes and several GB of memory on a small laptop. Use `CARGO_BUILD_JOBS=2` there, one heavy job at a
@@ -28,6 +29,8 @@ time. `cargo build --profile quick` is faster, but never measure with it.
 | `crates/evapod` | the command: arguments, `status`, `share`, `verify` |
 | `crates/evapod-lab`, `lab/` | tools and scripts that try and measure evapod on one machine |
 | `docs/rfcs/` | what was decided and why. RFC 0001 has the promise, the limits and what is left out on purpose |
+| `docs/adr/` | smaller decisions, one page each. Its README says when it is an ADR and when an RFC |
+| `site/` | makes [evapod.cloudhal.dev](https://evapod.cloudhal.dev) from these documents. A new file in `docs/` appears there by itself |
 | `docs/roadmap.md` | the order until 0.1. Single pieces of work are [issues](https://github.com/cloudhal-dev/evapod/issues) |
 
 ## Always
@@ -36,6 +39,7 @@ time. `cargo build --profile quick` is faster, but never measure with it.
 - A fix brings a test that fails without it. See it fail once, by taking the fix away for a moment.
 - Every limit and every refusal has a test.
 - Say what was not tried. A number names the script and the kind of machine that gave it.
+- A decision that somebody would ask about again in a year gets an ADR in the same pull request.
 - Change the documents in the same pull request, and add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md) when somebody who
   uses evapod notices the change.
 - Let somebody who did not write it attack a change to keys, rights, certificates, request parsing or limits
