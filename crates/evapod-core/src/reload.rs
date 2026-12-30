@@ -3,11 +3,17 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    path::Path,
     sync::Arc,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, bail, ensure};
-use tokio::sync::Notify;
+use tokio::{
+    sync::{Notify, oneshot},
+    time::timeout,
+};
 use tracing::{error, warn};
 
 use crate::{
@@ -18,6 +24,7 @@ use crate::{
     keys,
     proxy::{Site, TlsSite},
     status::plain,
+    transport,
 };
 
 type Read = dyn Fn() -> anyhow::Result<ConnectorConfig> + Send + Sync;
@@ -114,7 +121,7 @@ pub(crate) fn refused(error: &anyhow::Error) -> String {
     let problem = plain(&format!("{error:#}"));
     error!(
         problem,
-        "the configuration is not valid, so nothing has changed"
+        "the configuration was not taken, so nothing has changed"
     );
     problem
 }
@@ -129,12 +136,42 @@ pub(crate) fn say_what_needs_a_restart(settings: &[&str]) {
     }
 }
 
+/// How long reading may take. A disk that sleeps needs some seconds.
+const READ: Duration = Duration::from_secs(10);
+
+/// Does something that reads files on a thread of its own. When a disk does not answer, that must stop neither the
+/// visitors nor the end of evapod.
+pub async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (send, done) = oneshot::channel();
+    // Tokio would wait at the end for a thread of its own.
+    thread::Builder::new()
+        .name("files".into())
+        .spawn(move || send.send(work()).ok())
+        .context("cannot start a thread")?;
+    match timeout(READ, done).await {
+        Ok(done) => done.context("reading the configuration has failed")?,
+        Err(_) => bail!(
+            "reading it takes too long: look whether each file that it names is a real file, on a disk that answers"
+        ),
+    }
+}
+
+/// To see later whether a file has changed. A file that cannot be read is like none.
+pub(crate) fn contents(file: Option<&Path>) -> Option<Vec<u8>> {
+    std::fs::read(file?).ok()
+}
+
 /// Whether an agent could start with this, as far as the files say. It changes nothing and asks nobody.
 pub fn check(config: &ConnectorConfig) -> anyhow::Result<()> {
     match config {
         ConnectorConfig::Evapod(config) => {
             keys::load(&config.secret_key_file)?;
-            certs::for_asking(config.gateway.relay_ca_file.as_deref())?;
+            transport::check(&config.transport)?;
+            if config.gateway.relay_url.is_some() {
+                certs::for_asking(config.gateway.relay_ca_file.as_deref())?;
+            }
             let names = names(config.sites.iter().map(|site| &site.hostname))?;
             for (hostname, site) in names.iter().zip(&config.sites) {
                 Site::new(hostname, &site.rules)?;
@@ -243,5 +280,48 @@ impl Change<Site> {
 
     pub fn apply(self) -> Sites {
         self.swap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AcmeConfig, CertificateConfig};
+
+    #[tokio::test]
+    async fn only_sites_that_are_there_order_certificates() {
+        let folder = tempfile::tempdir().unwrap();
+        let site = |name: &str, cache: &str| SiteConfig {
+            hostname: name.into(),
+            certificate: CertificateConfig::Acme(AcmeConfig {
+                directory_url: "https://127.0.0.1:1/dir".into(),
+                cache_dir: folder.path().join(cache),
+                ca_file: None,
+                check_address: None,
+            }),
+            rules: Vec::new(),
+            shared: None,
+        };
+        let first = [
+            site("stays.example", "a"),
+            site("moves.example", "a"),
+            site("goes.example", "a"),
+        ];
+        let change = Change::of_tls_sites(&first, &TlsSites::new()).unwrap();
+        let order = |sites: &TlsSites, name| sites[name].certificate.is_ordering();
+        assert!(!order(&change.sites, "goes.example"));
+        // Visitors that are still here can hold on to it, so nothing depends on when it is dropped.
+        let before = change.apply(&TlsSites::new());
+        assert!(before.keys().all(|name| order(&before, name)));
+
+        let next = [site("stays.example", "a"), site("moves.example", "b")];
+        let change = Change::of_tls_sites(&next, &before).unwrap();
+        assert_eq!(change.gone, ["goes.example"]);
+        assert_eq!(change.certificates, ["moves.example"]);
+        assert!(before.keys().all(|name| order(&before, name)));
+        let after = change.apply(&before);
+        assert!(after.keys().all(|name| order(&after, name)));
+        assert!(order(&before, "stays.example"));
+        assert!(!order(&before, "moves.example") && !order(&before, "goes.example"));
     }
 }

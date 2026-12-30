@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     config::AllowedAgent,
-    files::{create_private_folders, remove, sync_folder, write_public},
+    files::{can_be_folder, create_private_folders, remove, sync_folder, write_public},
     transport::PeerKey,
 };
 
@@ -48,12 +48,32 @@ pub struct Loaded {
 }
 
 impl State {
-    pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        let state = Self {
+    fn at(dir: &Path) -> Self {
+        Self {
             agents: dir.join("agents"),
             invitations: dir.join("invitations"),
             lock: dir.join("lock"),
-        };
+        }
+    }
+
+    /// What [`State::load`] would give, without a trace: whoever only looks can be another user than the gateway,
+    /// and what that one creates would be in the gateway's way.
+    pub fn look(dir: &Path) -> anyhow::Result<Loaded> {
+        let state = Self::at(dir);
+        for folder in [dir, &state.agents, &state.invitations] {
+            can_be_folder(folder)?;
+            if folder.exists() {
+                require_only_ours(folder)?;
+            }
+        }
+        match state.agents.exists() {
+            true => state.load(),
+            false => Ok(Loaded::default()),
+        }
+    }
+
+    pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        let state = Self::at(dir);
         for folder in [&state.agents, &state.invitations] {
             create_private_folders(folder)?;
         }

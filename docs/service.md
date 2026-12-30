@@ -101,35 +101,47 @@ after each restart first. A Mac that sleeps serves nobody.
 
 ## Changing the configuration
 
-An agent reads its file again when somebody asks for it. Nobody is cut when a path or a web server changes: the next request goes by the
-new rules, and what is under way ends by the old ones, WebSockets too.
+An agent reads the sites and their rules in its file again when somebody asks for it. A changed path or another web server cuts nobody: the next
+request goes by the new rules, and what is under way ends by the old ones, WebSockets too. On Linux:
 
 ```bash
 sudo systemctl reload evapod-agent@my-agent
 ```
 
-On a Mac there is nothing that looks at the file first, so do that yourself:
+This looks at the file first. With a mistake in it the command fails, evapod goes on as before, and this says what is wrong:
 
 ```bash
-evapod check /usr/local/var/evapod/my-agent/agent.toml && sudo launchctl kill HUP system/io.github.cloudhal-dev.evapod
+sudo -u evapod evapod check /var/lib/evapod/my-agent/agent.toml
 ```
 
-- **A mistake changes nothing.** The whole file is read first, with the certificates that it names. With a mistake in it `systemctl reload` fails, evapod
-  goes on as before, and `evapod status` says what is wrong until it has read a good one.
-- **A site that is new or gone** makes the agent connect to the gateway again. Visitors do not notice that, but what is under way on the connections from
-  before gets 30 seconds, and WebSockets on them are cut, also those of the other sites. A second change of this kind waits until the first is
-  over. A new name also needs the gateway's permission and a record in the DNS.
-- **A certificate from files** that you have renewed is shown to the next visitor, and nobody is cut. So the program that renews it can end with this command.
-- **A site that is gone** is not served any more and its certificate is not renewed. Both stay in the folder, in case the name comes back.
-- **Everything else needs a restart:** the gateway, the key, limits, bandwidth, the engine. The log names what has changed and is not in force yet.
+On a Mac nothing looks at the file first, so do both:
+
+```bash
+evapod check /usr/local/var/evapod/my-agent/agent.toml && sudo launchctl kill SIGHUP system/io.github.cloudhal-dev.evapod
+```
+
+- **All or nothing.** evapod reads the whole file, with the certificates that it names, before it changes anything. When it does not take a file that
+  it was told to read, `evapod status` says why until it has taken a good one.
+- **A site that is new or gone** makes the agent connect to the gateway again. New visitors normally notice nothing. What is under way gets 30
+  seconds at most, and WebSockets and streams of events are cut, also those of the other sites. A gateway of an older version cuts everything that is under way. A
+  second change of this kind waits until the first is over.
+  When the agent cannot connect with the new sites, the connections from before stay, and `evapod status` says why.
+- **For a new name** make its record in the DNS first. Then let the gateway allow it; for an agent that is connected, that cuts all its connections for a
+  moment. Then reload the agent.
+- **A certificate from files** that you have renewed is shown to the next visitor, and nobody is cut. The program that renews it can do this by
+  itself, but the files have to be where the agent can read them: copy both into its folder, owned by `evapod`, the key with `chmod 600`, and
+  then reload.
+- **A site that is gone** is not served any more. Its certificate is not renewed, but it stays in the folder together with its key, in case the name comes back.
+- **Everything else needs a restart:** the gateway, the key, limits, bandwidth. The log names what has changed and is not in force yet. With another engine
+  in the file, evapod takes nothing from it before a restart.
 
 With `cloudflare` all of this works too, and no change of the sites cuts anybody. A new name needs its entry in the settings of the tunnel.
 
-`evapod run` in a terminal ends when it gets `SIGHUP`, because a terminal sends that when somebody closes the window. The gateway reads only its
-`[[agent]]` sections again.
+An `evapod run` whose standard input is a terminal ends when it gets `SIGHUP`, because a terminal sends that when somebody closes the window. The gateway
+reads only its `[[agent]]` sections again.
 
 `evapod check` reads a file without changing anything, for an agent and for a gateway. It asks nobody. So it does not see whether the gateway
-allows a name, whether an authority gives a certificate for it, or whether `cloudflared` is installed.
+allows a name, whether an authority gives a certificate for it, whether evapod can write that into its folder, or whether `cloudflared` is installed.
 
 ## Stopping an agent
 

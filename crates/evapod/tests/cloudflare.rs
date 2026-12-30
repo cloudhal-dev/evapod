@@ -563,9 +563,24 @@ async fn sites_and_rules_change_while_cloudflared_runs_on() {
     until(async || run.report().await.health.refused_change.is_some()).await;
     assert_eq!(status(SITE, "/").await, "200");
     assert_eq!(status(NEW, "/").await, "404");
+    let refused = async |words: &str| {
+        until(async || {
+            let refused = run.report().await.health.refused_change;
+            refused.is_some_and(|why| why.contains(words))
+        })
+        .await;
+    };
+    change(&|config| {
+        config.sites[1].rules = rules.clone();
+        config.listen = "0.0.0.0:0".parse().unwrap();
+    })
+    .await;
+    refused("only this machine reaches").await;
+    assert_eq!(status(NEW, "/").await, "404");
 
     rules[0].path = "/new".into();
     change(&|config| {
+        config.listen = "127.0.0.1:0".parse().unwrap();
         config.sites.remove(0);
         config.sites[0].rules = rules.clone();
     })
@@ -607,11 +622,14 @@ async fn sighup_makes_evapod_read_its_file_again() {
         .arg("run")
         .arg(file)
         .stdin(std::process::Stdio::null())
+        .stdout(fs::File::create(dir.path().join("log")).unwrap())
+        .stderr(fs::File::create(dir.path().join("errors")).unwrap())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let pids = || fs::read_to_string(dir.path().join("pids")).unwrap_or_default();
     until(async || !pids().is_empty()).await;
+    write(&dir.path().join("token"), "another-token", 0o600);
     write_file(&[SITE, "new.example.com"]);
     let hang_up = std::process::Command::new("/bin/kill")
         .args(["-HUP", &evapod.id().unwrap().to_string()])
@@ -625,6 +643,13 @@ async fn sighup_makes_evapod_read_its_file_again() {
     .await;
     assert!(evapod.try_wait().unwrap().is_none());
     assert_eq!(pids().lines().count(), 1);
+    // The file has the same name, but the token in it is another one.
+    until(async || {
+        let said = ["log", "errors"].map(|file| fs::read_to_string(dir.path().join(file)).unwrap());
+        let mut lines = said.iter().flat_map(|said| said.lines());
+        lines.any(|line| line.contains("needs a restart") && line.contains("token_file"))
+    })
+    .await;
 }
 
 /// It must not reach the origin as if it came from this machine, which many origins trust.

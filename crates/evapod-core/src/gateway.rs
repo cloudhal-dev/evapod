@@ -34,8 +34,8 @@ use crate::{
     state::{State, now},
     status::{self, GatewayReport, RelayReport, Report, ServingAgent},
     transport::{
-        Closed, Connection, Endpoint, Incoming, PeerKey, RecvStream, Relay, RelayServer, SecretKey,
-        SendStream, Way,
+        self, Closed, Connection, Endpoint, Incoming, PeerKey, RecvStream, Relay, RelayServer,
+        SecretKey, SendStream, Way,
     },
     wire::{
         self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close, reset,
@@ -278,10 +278,11 @@ fn allow_list(
 /// Whether a gateway could start with this, as far as the files say. It changes nothing and asks nobody.
 pub fn check(config: &GatewayConfig) -> anyhow::Result<()> {
     keys::load(&config.secret_key_file)?;
-    // Opening it would create it.
-    let state = config.join.as_ref().filter(|join| join.state_dir.exists());
-    let state = state.map(|join| State::open(&join.state_dir)).transpose()?;
-    allow_list(&config.agents, state.as_ref())?;
+    transport::check(&config.transport)?;
+    let joined = config.join.as_ref();
+    let joined = joined.map(|join| State::look(&join.state_dir));
+    let joined = joined.transpose()?.unwrap_or_default();
+    AllowList::new(&[config.agents.clone(), joined.agents].concat())?;
     if let Some(relay) = &config.relay {
         let host = relay.url.host().context("the relay URL has no host")?;
         HostCertificate::check(host, &relay.certificate).context("the relay's certificate")?;
@@ -867,7 +868,7 @@ impl Registration {
         if leaves.is_none() && same_key.iter().any(|other| !other.is_leaving()) {
             warn!(
                 agent = %connection.peer().short(),
-                "this key is connected twice: a restart looks like this for a moment, a stolen key too"
+                "this key is connected twice: a restart or a change of its sites looks like this for a moment, a stolen key too"
             );
         }
         let leaves = leaves.unwrap_or_default();

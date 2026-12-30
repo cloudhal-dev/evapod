@@ -169,7 +169,7 @@ fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64
                     found.extend(of_certificate(
                         name,
                         &site.certificate,
-                        "send evapod SIGHUP, or start it again",
+                        "reload its service or start evapod again",
                         now,
                     ));
                 }
@@ -198,7 +198,7 @@ fn problems(report: &Report, share_domain: Option<&str>, standby: bool, now: u64
 fn of_change(health: &Health) -> Option<Problem> {
     let problem = health.refused_change.as_ref()?;
     let what = format!(
-        "the configuration was changed and is not valid, so evapod goes on with the one from before: {problem}"
+        "the changed configuration was not taken, so evapod goes on with the one from before: {problem}"
     );
     Some(Problem { about: None, what })
 }
@@ -228,7 +228,7 @@ fn of_certificate(name: &str, state: &CertificateState, how: &str, now: u64) -> 
             runs_out(*until, now),
             problem.as_deref().unwrap_or("nobody knows why")
         ),
-        CertificateState::Ordered => "there is no certificate yet".into(),
+        CertificateState::Ordered => "there is no certificate from the authority yet".into(),
         CertificateState::Problem(problem) => format!("there is no certificate: {problem}"),
     };
     Some(Problem::of(name, what))
@@ -425,7 +425,7 @@ fn health(text: &mut String, who: &str, health: &Health, now: u64) -> std::fmt::
     if let Some(problem) = &health.refused_change {
         writeln!(
             text,
-            "It goes on with its configuration from before, because the new one is not valid: {problem}"
+            "It goes on with its configuration from before, because the new one was not taken: {problem}"
         )?;
     }
     if health.state != Status::Connected && now.saturating_sub(health.since) >= AWAY.as_secs() {
@@ -605,7 +605,7 @@ mod tests {
             "\nIt is stopping, and finishes what is under way first. Requests: 3\n",
             "The agent is NOT connected, for 2 h 1 min.\n",
             "The last problem: cannot reach the gateway in time\n",
-            "It goes on with its configuration from before, because the new one is not valid: the site \
+            "It goes on with its configuration from before, because the new one was not taken: the site \
              app.example.com: \"x\" is not a URL\n",
             "  no connection\n",
             "Bandwidth limit to visitors: 20 Mbit/s\n",
@@ -917,7 +917,10 @@ mod tests {
         assert_eq!(json["role"], "agent");
         assert_eq!(json["sites"][0]["hostname"], "app.example.com");
         assert_eq!(json["problems"][0]["about"], "app.example.com");
-        assert_eq!(json["problems"][0]["what"], "there is no certificate yet");
+        assert_eq!(
+            json["problems"][0]["what"],
+            "there is no certificate from the authority yet"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use tokio::task::AbortHandle;
 
 use crate::{
     acme,
-    config::{CertificateConfig, CertificateFiles},
+    config::{AcmeConfig, CertificateConfig, CertificateFiles},
     keys,
     state::now,
     transport::{self, crypto_provider},
@@ -36,7 +36,11 @@ fn with_resolver(resolver: Arc<dyn ResolvesServerCert>, alpn: &[&[u8]]) -> Arc<S
     Arc::new(config)
 }
 
-pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Arc<ServerConfig>> {
+/// Returns the certificates too. A file that is read twice can have been renewed in between.
+fn from_files(
+    files: &CertificateFiles,
+    alpn: &[&[u8]],
+) -> anyhow::Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
     keys::require_private(&files.key_file)?;
     let chain = transport::read_certificates(&files.cert_file)?;
     let key = PrivateKeyDer::from_pem_file(&files.key_file)
@@ -44,9 +48,9 @@ pub fn from_files(files: &CertificateFiles, alpn: &[&[u8]]) -> anyhow::Result<Ar
     let mut config = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(chain, key)?;
+        .with_single_cert(chain.clone(), key)?;
     config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), chain))
 }
 
 /// From when and until when a certificate is valid, in seconds since 1970.
@@ -62,8 +66,7 @@ pub(crate) fn validity(certificate: &[u8]) -> anyhow::Result<(u64, u64)> {
 const RENEW: u64 = 14 * 24 * 60 * 60;
 
 /// Of the first certificate, which is the site's own.
-fn dates(file: &Path) -> anyhow::Result<Source> {
-    let chain = transport::read_certificates(file)?;
+fn dates(file: &Path, chain: Vec<CertificateDer<'static>>) -> anyhow::Result<Source> {
     let first = chain.first().context("no certificate")?;
     let (from, until) =
         validity(first).with_context(|| format!("cannot read the dates in {}", file.display()))?;
@@ -85,6 +88,14 @@ pub(crate) fn for_asking(ca_file: Option<&Path>) -> anyhow::Result<ClientConfig>
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth())
+}
+
+fn read_authority(config: &AcmeConfig) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let file = config.ca_file.as_deref();
+    Ok(file
+        .map(transport::read_certificates)
+        .transpose()?
+        .unwrap_or_default())
 }
 
 /// How the certificate of a host name is doing.
@@ -119,7 +130,7 @@ pub struct HostCertificate {
     config: CertificateConfig,
     clients: Arc<ServerConfig>,
     source: Source,
-    /// What clients see until this one is there.
+    /// What clients see until this one is there and valid.
     before: Option<Arc<ServerConfig>>,
 }
 
@@ -138,6 +149,8 @@ struct Acme {
     /// Answers only the certificate authority's check.
     check: Arc<ServerConfig>,
     shown: Arc<acme::Shown>,
+    /// What was in `ca_file`.
+    authority: Vec<CertificateDer<'static>>,
     orders: Mutex<Orders>,
 }
 
@@ -200,12 +213,15 @@ impl HostCertificate {
     /// `alpn` is what clients are offered. An authority hears nothing before [`Self::begin_orders`].
     pub fn new(hostname: &str, config: &CertificateConfig, alpn: &[&[u8]]) -> anyhow::Result<Self> {
         match config {
-            CertificateConfig::Files(files) => Ok(Self {
-                config: config.clone(),
-                clients: from_files(files, alpn)?,
-                source: dates(&files.cert_file)?,
-                before: None,
-            }),
+            CertificateConfig::Files(files) => {
+                let (clients, chain) = from_files(files, alpn)?;
+                Ok(Self {
+                    config: config.clone(),
+                    clients,
+                    source: dates(&files.cert_file, chain)?,
+                    before: None,
+                })
+            }
             CertificateConfig::Acme(acme) => {
                 let shown = Arc::new(acme::Shown::default());
                 let keeper = acme::Keeper::new(hostname, acme, shown.clone())?;
@@ -215,6 +231,7 @@ impl HostCertificate {
                     source: Source::Acme(Acme {
                         check: for_checks(shown.clone()),
                         shown,
+                        authority: read_authority(acme)?,
                         orders: Mutex::new(Orders::NotYet(keeper.into())),
                     }),
                     before: None,
@@ -251,6 +268,12 @@ impl HostCertificate {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_ordering(&self) -> bool {
+        let orders = self.acme().map(|acme| acme.orders.lock().unwrap());
+        orders.is_some_and(|orders| matches!(*orders, Orders::Begun(_)))
+    }
+
     /// What a change of the configuration to `config` means: `None` if this one can stay. Files are read
     /// again, because the owner may have renewed what is in them.
     pub fn changed(
@@ -260,7 +283,9 @@ impl HostCertificate {
         alpn: &[&[u8]],
     ) -> anyhow::Result<Option<Self>> {
         let is_same = self.config == *config;
-        if is_same && self.acme().is_some() {
+        if let (true, Some(known), CertificateConfig::Acme(acme)) = (is_same, self.acme(), config)
+            && known.authority == read_authority(acme)?
+        {
             return Ok(None);
         }
         let mut new = Self::new(hostname, config, alpn)?;
@@ -323,8 +348,14 @@ impl HostCertificate {
     }
 
     pub fn for_clients(&self) -> Arc<ServerConfig> {
+        // One that was kept in the folder can have run out long ago.
+        let is_valid = || {
+            self.acme()
+                .and_then(|acme| acme.shown.progress().0)
+                .is_some_and(|(until, _)| until > now())
+        };
         match &self.before {
-            Some(before) if !self.is_there() => before.clone(),
+            Some(before) if !is_valid() => before.clone(),
             _ => self.clients.clone(),
         }
     }
@@ -433,7 +464,7 @@ mod tests {
         };
         std::fs::write(&files.cert_file, cert.pem()).unwrap();
         write_private(&files.key_file, &key.serialize_pem());
-        let mut server = ServerConnection::new(from_files(&files, HTTP_ALPN).unwrap()).unwrap();
+        let mut server = ServerConnection::new(from_files(&files, HTTP_ALPN).unwrap().0).unwrap();
 
         let known = crypto_provider();
         let find = |name: &NamedGroup| known.kx_groups.iter().find(|group| group.name() == *name);
@@ -475,7 +506,7 @@ mod tests {
             let key = rcgen::KeyPair::generate().unwrap();
             let file = folder.path().join("a.pem");
             std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
-            match super::dates(&file).unwrap() {
+            match super::dates(&file, transport::read_certificates(&file).unwrap()).unwrap() {
                 Source::Files { until, late_at, .. } => (until as i64, late_at as i64),
                 Source::Acme(_) => panic!("not from files"),
             }

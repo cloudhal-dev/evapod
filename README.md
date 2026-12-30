@@ -78,7 +78,7 @@ The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and r
 account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
 for you. It orders only when the name leads to it, because failed orders count against limits.
 
-Both end with the terminal. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
+Ctrl-C stops them, and neither starts again with the machine. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
 back when a machine restarts, and says what to keep a copy of. [In containers](docs/container.md) says how it goes with Docker.
 
 Is something wrong? Both sides can tell how they are doing. On your machine this also shows whether the DNS

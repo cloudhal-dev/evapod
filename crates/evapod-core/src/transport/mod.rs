@@ -528,24 +528,7 @@ fn builder(
     settings: &TransportSettings,
     streams_from_peer: u32,
 ) -> anyhow::Result<Builder> {
-    let idle = Duration::from_millis(settings.idle_timeout_ms);
-    let congestion: Arc<dyn ControllerFactory + Send + Sync> = match settings.congestion {
-        Congestion::Cubic => Arc::new(CubicConfig::default()),
-        Congestion::Bbr => Arc::new(Bbr3Config::default()),
-    };
-    let transport = QuicTransportConfig::builder()
-        .congestion_controller_factory(congestion)
-        // The default of 100 would make the 101st visitor of a connection wait.
-        .max_concurrent_bidi_streams(streams_from_peer.into())
-        .max_concurrent_uni_streams(0u32.into())
-        .stream_receive_window(settings.stream_window_bytes.into())
-        // No limit for the whole connection: with one, a few visitors that stop reading would
-        // use it up and block everybody else. `limits::WaitingRoom` bounds the total instead.
-        .receive_window(VarInt::MAX)
-        .max_idle_timeout(Some(idle.try_into()?))
-        .default_path_max_idle_timeout(idle)
-        .default_path_keep_alive_interval(Duration::from_millis(settings.keep_alive_ms))
-        .build();
+    let transport = quic(settings, streams_from_peer)?;
 
     let mut net_report = NetReportConfig::default();
     // It would ask the relay's port 80, which the gateway does not serve.
@@ -576,6 +559,37 @@ fn builder(
         }
     }
     Ok(builder)
+}
+
+/// Whether an endpoint would take these.
+pub fn check(settings: &TransportSettings) -> anyhow::Result<()> {
+    quic(settings, MAX_AGENT_STREAMS).map(drop)
+}
+
+fn quic(
+    settings: &TransportSettings,
+    streams_from_peer: u32,
+) -> anyhow::Result<QuicTransportConfig> {
+    let idle = Duration::from_millis(settings.idle_timeout_ms);
+    let congestion: Arc<dyn ControllerFactory + Send + Sync> = match settings.congestion {
+        Congestion::Cubic => Arc::new(CubicConfig::default()),
+        Congestion::Bbr => Arc::new(Bbr3Config::default()),
+    };
+    Ok(QuicTransportConfig::builder()
+        .congestion_controller_factory(congestion)
+        // The default of 100 would make the 101st visitor of a connection wait.
+        .max_concurrent_bidi_streams(streams_from_peer.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window(settings.stream_window_bytes.into())
+        // No limit for the whole connection: with one, a few visitors that stop reading would
+        // use it up and block everybody else. `limits::WaitingRoom` bounds the total instead.
+        .receive_window(VarInt::MAX)
+        .max_idle_timeout(Some(
+            idle.try_into().context("idle_timeout_ms is too long")?,
+        ))
+        .default_path_max_idle_timeout(idle)
+        .default_path_keep_alive_interval(Duration::from_millis(settings.keep_alive_ms))
+        .build())
 }
 
 pub fn read_certificates(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {

@@ -65,8 +65,8 @@ enum Command {
     },
     /// On your machine: serve the sites in the configuration
     ///
-    /// SIGHUP makes it read the sites and their rules in its configuration again. When it was started in a terminal,
-    /// SIGHUP ends it.
+    /// SIGHUP makes it read the sites and their rules in its configuration again. When its standard input is a
+    /// terminal, SIGHUP ends it.
     Run {
         /// When the gateway does not allow this agent any more, go on asking instead of ending: soon at first, then every five minutes. For services.
         /// It changes nothing for the engine cloudflare
@@ -224,7 +224,8 @@ fn main() -> anyhow::Result<()> {
             finish(status::show(&config, json, expected))?;
         }
         Command::Check { config } => {
-            check(&config)?;
+            let file = config.clone();
+            runtime()?.block_on(reload::aside(move || check(&file)))?;
             writeln!(io::stdout(), "{} is valid", config.display()).or_else(stdout_error)?;
         }
         Command::Keygen { file } => println!("{}", keys::create(&file)?),

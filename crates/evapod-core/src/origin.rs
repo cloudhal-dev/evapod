@@ -90,6 +90,11 @@ pub fn connector() -> HttpConnector {
 
 impl Origin {
     pub fn parse(origin: &str) -> anyhow::Result<Self> {
+        // First, because the other messages repeat what is there.
+        ensure!(
+            !origin.contains('@'),
+            "the origin must not carry credentials"
+        );
         let uri: Uri = origin
             .parse()
             .with_context(|| format!("the origin {origin:?} is not a URL"))?;
@@ -104,10 +109,6 @@ impl Origin {
             .into_parts()
             .authority
             .context("the origin has no host")?;
-        ensure!(
-            !authority.as_str().contains('@'),
-            "the origin must not carry credentials"
-        );
         Ok(Self {
             authority,
             seen: Mutex::default(),

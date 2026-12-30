@@ -2468,6 +2468,23 @@ async fn a_configuration_with_a_mistake_changes_nothing() {
     no_site.sites.clear();
     let mut no_key = changed();
     no_key.secret_key_file = lab.path("nothing");
+    // What it needs only at the next start counts too.
+    let mut too_long = changed();
+    too_long.transport.idle_timeout_ms = u64::MAX;
+    let mut no_folder = changed();
+    let new_folder = lab.path("new-folder");
+    no_folder.sites[0].certificate = CertificateConfig::Acme(AcmeConfig {
+        directory_url: "https://127.0.0.1:1/dir".into(),
+        cache_dir: new_folder.clone(),
+        ca_file: None,
+        check_address: None,
+    });
+    no_folder.sites[1].certificate = CertificateConfig::Acme(AcmeConfig {
+        directory_url: "https://127.0.0.1:1/dir".into(),
+        cache_dir: lab.path("agent.key"),
+        ca_file: None,
+        check_address: None,
+    });
     for (config, reason) in [
         (None, "agent.toml is not valid"),
         (Some(bad_rule), "must start with http://"),
@@ -2475,6 +2492,8 @@ async fn a_configuration_with_a_mistake_changes_nothing() {
         (Some(twice), "the site app.example.com is configured twice"),
         (Some(no_site), "names no site"),
         (Some(no_key), "nothing"),
+        (Some(too_long), "idle_timeout_ms is too long"),
+        (Some(no_folder), "is not a folder"),
     ] {
         agent.change(config);
         until_agent_says(&lab, |report| {
@@ -2486,6 +2505,7 @@ async fn a_configuration_with_a_mistake_changes_nothing() {
         assert_eq!(status, StatusCode::OK, "{reason}");
         assert_eq!(gateway.served(), [SITE]);
     }
+    assert!(!new_folder.exists());
 
     agent.change(Some(changed()));
     until_served(&lab, address, OTHER).await;
@@ -2548,29 +2568,74 @@ async fn a_new_site_is_served_and_a_removed_one_is_not() {
     gateway.shutdown().await;
 }
 
-/// With as many connections as the gateway takes from one key.
+/// The gateway takes 16 connections of one key, and would close some to make room for more.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_with_all_connections_can_change_its_sites() {
+async fn an_agent_with_many_connections_changes_its_sites_and_cuts_nobody() {
+    const DOWNLOAD: usize = 6 << 20;
     let (lab, gateway) = lab_with_three_names().await;
-    let all: Connections = wire::MAX_CONNECTIONS.try_into().unwrap();
-    let config = |names| EvapodConfig {
-        connections: all,
+    let address = gateway.visitor_address();
+    let config = |connections: u8, names| EvapodConfig {
+        connections: connections.try_into().unwrap(),
         ..with_sites(&lab, &gateway, names)
     };
-    let mut agent = lab.run_agent(config(&[SITE]));
-    agent.until(Status::Connected).await;
-    let until_all = async |name: &str| {
+    let until_all = async |name: &str, connections| {
         let there = async {
-            while gateway.connections(name) != usize::from(all.get()) || runs(&lab).await != (1, 0)
-            {
+            while gateway.connections(name) != connections || runs(&lab).await != (1, 0) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         timeout(PATIENCE, there).await.unwrap();
     };
-    until_all(SITE).await;
+    let mut agent = lab.run_agent(config(12, &[SITE]));
+    agent.until(Status::Connected).await;
+    until_all(SITE, 12).await;
+    // One on each connection.
+    let mut downloads = Vec::new();
+    for _ in 0..12 {
+        let request = format!("GET /public/sized/{DOWNLOAD} HTTP/1.1\r\n");
+        downloads.push(begin(&lab, address, &request).await.0);
+    }
+    agent.change(Some(config(12, &[SITE, OTHER])));
+    until_served(&lab, address, OTHER).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for mut download in downloads {
+        let (received, end) = timeout(PATIENCE, read_on(&mut download)).await.unwrap();
+        end.unwrap();
+        assert!(received > DOWNLOAD - 1024, "{received} bytes");
+    }
+    until_all(OTHER, 12).await;
+    agent.stop().await;
+
+    let all = wire::MAX_CONNECTIONS;
+    let mut agent = lab.run_agent(config(all, &[SITE]));
+    agent.until(Status::Connected).await;
+    until_all(SITE, all.into()).await;
+    agent.change(Some(config(all, &[SITE, OTHER])));
+    until_all(OTHER, all.into()).await;
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// The new connections need some round trips, and by then nothing is under way on the old ones any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_is_not_away_while_the_new_connections_are_made() {
+    let (lab, gateway) = lab_with_three_names().await;
+    let line = bad_line(gateway.quic_addresses()[0], Duration::from_millis(400), 0).await;
+    let config = |names| {
+        let mut config = with_sites(&lab, &gateway, names);
+        config.gateway.addresses = vec![line.to_string()];
+        config
+    };
+    let mut agent = lab.run_agent(config(&[SITE]));
+    agent.until(Status::Connected).await;
     agent.change(Some(config(&[SITE, OTHER])));
-    until_all(OTHER).await;
+    let changed = async {
+        while gateway.connections(OTHER) == 0 {
+            assert!(gateway.connections(SITE) > 0, "nobody serves the site");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, changed).await.unwrap();
     agent.stop().await;
     gateway.shutdown().await;
 }
@@ -2587,7 +2652,11 @@ async fn there_are_never_more_than_two_sets_of_connections() {
     agent.change(Some(with_sites(&lab, &gateway, &[SITE, OTHER])));
     until_served(&lab, address, OTHER).await;
 
+    agent.change(None);
+    until_agent_says(&lab, |report| report.health.refused_change.is_some()).await;
     agent.change(Some(with_sites(&lab, &gateway, &[SITE, THIRD])));
+    // It has to wait, but there is nothing wrong with it.
+    until_agent_says(&lab, |report| report.health.refused_change.is_none()).await;
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         assert_eq!(runs(&lab).await, (1, 1));
@@ -2629,6 +2698,95 @@ async fn an_agent_that_stops_during_a_change_finishes_what_is_under_way() {
     gateway.shutdown().await;
 }
 
+/// The gateway sends new visitors to the connections with the new sites, although those have nothing to finish.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_stops_during_a_change_still_takes_visitors() {
+    let (lab, gateway) = lab_with_three_names().await;
+    let address = gateway.visitor_address();
+    let mut agent = lab.run_agent(with_sites(&lab, &gateway, &[SITE]));
+    agent.until(Status::Connected).await;
+    let stuck = begin(&lab, address, "GET /public/large HTTP/1.1\r\n").await;
+    agent.change(Some(with_sites(&lab, &gateway, &[SITE, OTHER])));
+    until_an_agent_leaves(&lab).await;
+    until_served(&lab, address, OTHER).await;
+    until_agent_says(&lab, |report| report.leaves_after.is_none()).await;
+
+    agent.stop.gently();
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let visit = lab.visit(address, SITE, get_from(SITE));
+        let visit = timeout(Duration::from_secs(2), visit).await;
+        assert_eq!(visit.expect("nobody answers").unwrap().0, StatusCode::OK);
+        until_agent_says(&lab, |report| report.leaves_after == Some(1)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(stuck);
+    timeout(Duration::from_secs(5), agent.ended())
+        .await
+        .expect("nothing is under way any more");
+    gateway.shutdown().await;
+}
+
+/// Here the gateway lets it serve none of the new sites, so no connection with them comes up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connections_stay_until_there_is_one_with_the_new_sites() {
+    const UNKNOWN: &str = "unknown.test";
+    let (lab, gateway) = lab_with_three_names().await;
+    write_certificates(lab.dir.path(), &[SITE, OTHER, THIRD, UNKNOWN]);
+    let address = gateway.visitor_address();
+    let agent = lab.run_agent(with_sites(&lab, &gateway, &[UNKNOWN]));
+    let is_refused = |report: &AgentReport| {
+        let problem = report.health.problem.as_deref();
+        problem.is_some_and(|problem| problem.contains("accepted no host name"))
+    };
+    until_agent_says(&lab, is_refused).await;
+    // Nobody has to leave first.
+    agent.change(Some(with_sites(&lab, &gateway, &[SITE])));
+    until_served(&lab, address, SITE).await;
+
+    agent.change(Some(with_sites(&lab, &gateway, &[UNKNOWN])));
+    until_agent_says(&lab, is_refused).await;
+    let stays = async |time| {
+        let start = std::time::Instant::now();
+        while start.elapsed() < time {
+            assert!(gateway.connections(SITE) > 0, "the agent has left");
+            assert_eq!(runs(&lab).await.1, 0);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    stays(Duration::from_secs(7)).await;
+    // The next change does not wait for the one that cannot be made.
+    agent.change(Some(with_sites(&lab, &gateway, &[SITE, OTHER])));
+    until_served(&lab, address, OTHER).await;
+    until_served(&lab, address, SITE).await;
+    let is_over = async {
+        while runs(&lab).await != (1, 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, is_over).await.unwrap();
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_is_told_to_stop_at_once_does_so_during_a_change_too() {
+    const UNKNOWN: &str = "unknown.test";
+    let (lab, gateway) = lab_with_three_names().await;
+    write_certificates(lab.dir.path(), &[SITE, OTHER, THIRD, UNKNOWN]);
+    let mut agent = lab.run_agent(with_sites(&lab, &gateway, &[SITE]));
+    agent.until(Status::Connected).await;
+    // This change cannot be made, so it is under way for good.
+    agent.change(Some(with_sites(&lab, &gateway, &[UNKNOWN])));
+    until_agent_says(&lab, |report| report.health.problem.is_some()).await;
+    agent.stop.at_once();
+    // A connection that is just being made takes up to 3 seconds to end, as it does without a change.
+    timeout(Duration::from_secs(4), agent.ended())
+        .await
+        .expect("it waits for the change");
+    gateway.shutdown().await;
+}
+
 /// The gateway does not see certificates, so it need not hear of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn renewed_certificate_files_are_shown_and_nobody_is_cut() {
@@ -2654,6 +2812,36 @@ async fn renewed_certificate_files_are_shown_and_nobody_is_cut() {
     assert_eq!(h2_get(&mut open, "/public").await.status(), StatusCode::OK);
     assert_eq!(runs(&lab).await, (1, 0));
     agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// As on a disk that is away: whoever opens this file waits for somebody to write into it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_answer_stops_nobody() {
+    let (lab, gateway) = lab_with_three_names().await;
+    let address = gateway.visitor_address();
+    let mut agent = lab.run_agent(with_sites(&lab, &gateway, &[SITE]));
+    agent.until(Status::Connected).await;
+    let blocks = lab.path("blocks");
+    let made = std::process::Command::new("mkfifo").arg(&blocks).status();
+    assert!(made.unwrap().success());
+    let mut config = with_sites(&lab, &gateway, &[SITE]);
+    let CertificateConfig::Files(files) = &mut config.sites[0].certificate else {
+        panic!("it has files");
+    };
+    files.cert_file = blocks;
+    agent.change(Some(config));
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        let visit = lab.visit(address, SITE, get_from(SITE));
+        let visit = timeout(Duration::from_secs(2), visit).await;
+        assert_eq!(visit.expect("nobody answers").unwrap().0, StatusCode::OK);
+    }
+    agent.stop.at_once();
+    timeout(Duration::from_secs(2), agent.ended())
+        .await
+        .expect("it waits for the file");
     gateway.shutdown().await;
 }
 

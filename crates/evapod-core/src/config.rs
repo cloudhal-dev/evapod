@@ -29,7 +29,21 @@ pub fn load<T: DeserializeOwned + Paths>(path: &Path) -> anyhow::Result<T> {
 fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))
+    toml::from_str(&text)
+        .map_err(|error| without_text(&error, &text))
+        .with_context(|| format!("{} is not valid", path.display()))
+}
+
+/// Where the mistake is and what it is. The error itself quotes the whole line, and this goes into the log and the
+/// status: somebody may have named a file with a key.
+fn without_text(error: &toml::de::Error, text: &str) -> anyhow::Error {
+    let message = error.message();
+    let before = error.span().and_then(|span| text.get(..span.start));
+    // For a field it may only know the section.
+    match before.map(|before| before.matches('\n').count() + 1) {
+        Some(line) => anyhow::anyhow!("from line {line} on: {message}"),
+        None => anyhow::anyhow!("{message}"),
+    }
 }
 
 /// A configuration that names files and folders.

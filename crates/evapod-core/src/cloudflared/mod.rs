@@ -43,7 +43,7 @@ use crate::{
     keys,
     limits::{self, WaitingRoom},
     proxy::Proxy,
-    reload::{Change, Reload, Sites, refused, say_what_needs_a_restart},
+    reload::{self, Change, Reload, Sites, refused, say_what_needs_a_restart},
     state::now,
     status::{self, CloudflareReport, CloudflareSite, Health, Report},
 };
@@ -152,8 +152,23 @@ struct Engine {
     check: Check,
     /// Where `cloudflared` brings the visitors.
     entrance: SocketAddr,
+    /// What was in the files at the start.
+    contents: Contents,
     /// The status page of the child that runs now.
     page: Mutex<Option<SocketAddr>>,
+}
+
+/// What is in the files that need a restart, with the names of their settings.
+type Contents = [(&'static str, Option<Vec<u8>>); 2];
+
+fn contents(config: &CloudflareConfig) -> Contents {
+    [
+        ("token_file", reload::contents(Some(&config.token_file))),
+        (
+            "check_ca_file",
+            reload::contents(config.check_ca_file.as_deref()),
+        ),
+    ]
 }
 
 /// What can be seen without starting anything.
@@ -226,6 +241,7 @@ pub async fn run(
         bandwidth: Bandwidth::new(&config.bandwidth),
         check: Check::new(&config)?,
         entrance,
+        contents: contents(&config),
         page: Mutex::default(),
         config,
         guard,
@@ -262,7 +278,8 @@ impl Engine {
     async fn change_sites(&self, reload: &Reload) {
         loop {
             reload.asked().await;
-            let refused = self.read_again(reload).err().map(|error| refused(&error));
+            let error = self.read_again(reload).await.err();
+            let refused = error.map(|error| refused(&error));
             let mut report = self.report.lock().expect("no panic while held");
             report.health.refused_change = refused;
         }
@@ -270,12 +287,19 @@ impl Engine {
 
     /// Takes the sites and the rules from the configuration as it is now, or nothing of it. `cloudflared` runs on:
     /// it brings the visitors of all names to the same place.
-    fn read_again(&self, reload: &Reload) -> anyhow::Result<()> {
-        let ConnectorConfig::Cloudflare(config) = reload.read()? else {
-            bail!("another connector needs a restart");
-        };
-        check(&config)?;
-        let change = Change::of_sites(&config.sites, &self.sites())?;
+    async fn read_again(&self, reload: &Reload) -> anyhow::Result<()> {
+        let (reload, now) = (reload.clone(), self.sites());
+        let (config, change, contents) = reload::aside(move || {
+            let config = reload.read()?;
+            reload::check(&config)?;
+            let ConnectorConfig::Cloudflare(config) = config else {
+                bail!("another connector needs a restart");
+            };
+            let change = Change::of_sites(&config.sites, &now)?;
+            let contents = contents(&config);
+            Ok((config, change, contents))
+        })
+        .await?;
         // From here on nothing can fail.
         let service = {
             let mut report = self.report.lock().expect("no panic while held");
@@ -301,7 +325,13 @@ impl Engine {
                 "in the settings of the tunnel at Cloudflare, each new site needs an entry with this service"
             );
         }
-        say_what_needs_a_restart(&self.config.differs_in(&config));
+        let mut needs_restart = self.config.differs_in(&config);
+        for ((name, new), (_, known)) in contents.iter().zip(&self.contents) {
+            if new != known && !needs_restart.contains(name) {
+                needs_restart.push(name);
+            }
+        }
+        say_what_needs_a_restart(&needs_restart);
         Ok(())
     }
 

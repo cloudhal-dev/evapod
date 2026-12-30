@@ -94,8 +94,78 @@ fn a_mistake_in_the_file_of_an_agent_is_found() {
             ("new.example.com", "App.example.com", "configured twice"),
             ("new.example.com", "not a name", "is not a host name"),
             ("ingress = []", "ingres = []", "ingres"),
+            (
+                "cache_dir = \"acme\"",
+                "cache_dir = \"key\"",
+                "is not a folder",
+            ),
+            (
+                "gateway = {",
+                "transport = { idle_timeout_ms = 9000000000000000000 }\ngateway = {",
+                "idle_timeout_ms is too long",
+            ),
+            (
+                "gateway = {",
+                "gateway = { relay_url = \"https://192.0.2.1\", relay_ca_file = \"nothing\",",
+                "nothing",
+            ),
         ],
     );
+    // Nobody reads it without a relay, and `evapod run` does not either.
+    let unused = "gateway = { relay_ca_file = \"nothing\",";
+    is_valid(folder.path(), &good.replace("gateway = {", unused));
+}
+
+/// They go into the log and into the status, and people send those to others.
+#[test]
+fn no_message_repeats_a_secret() {
+    let folder = folder();
+    let id = SecretKey::generate().public();
+    let good = format!(
+        r#"
+        [connector]
+        kind = "evapod"
+        secret_key_file = "key"
+        gateway = {{ id = "{id}", addresses = [] }}
+        [[connector.site]]
+        hostname = "app.example.com"
+        certificate = {{ from = "files", cert_file = "cert.pem", key_file = "key.pem" }}
+        ingress = [{{ origin = "http://127.0.0.1:3000" }}]
+        "#
+    );
+    is_valid(folder.path(), &good);
+    let with = |line: &str| good.replace("kind =", &format!("{line}\nkind ="));
+    for text in [
+        SecretKey::generate().to_hex(),
+        good.replace("http://", "https://somebody:a-secret@"),
+        good.replace("http://", "http://somebody:a-secret@"),
+        with("token = \"a-secret\""),
+        with("a-secret"),
+    ] {
+        let (is_valid, said) = check(folder.path(), &text);
+        assert!(!is_valid);
+        let is_told = said.contains("a-secret") || said.contains(text.trim());
+        assert!(!is_told, "{said}");
+    }
+    let (_, said) = check(folder.path(), &with("token = 1"));
+    assert!(said.contains("from line 2 on: unknown field `token`"), "{said}");
+}
+
+/// A disk that is away answers as little as this.
+#[test]
+fn a_file_that_does_not_answer_ends_with_an_error() {
+    let folder = folder();
+    let file = folder.path().join("blocks");
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_evapod"))
+        .arg("check")
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("takes too long"), "{said}");
 }
 
 #[test]
@@ -136,6 +206,7 @@ fn a_mistake_in_the_file_of_a_gateway_is_found() {
         join = {{ state_dir = "state", addresses = ["gateway.example.com:443"] }}
         [relay]
         url = "https://gateway.example.com"
+        ca_file = "cert.pem"
         certificate = {{ from = "files", cert_file = "cert.pem", key_file = "key.pem" }}
         [[agent]]
         key = "{one}"
@@ -152,7 +223,23 @@ fn a_mistake_in_the_file_of_a_gateway_is_found() {
             ("\"key\"", "\"nothing\"", "nothing"),
             ("new.example.com", "app.example.com", "given to two keys"),
             ("new.example.com", "New.example.com", "lower case"),
-            ("\"cert.pem\"", "\"nothing\"", "the relay's certificate"),
+            (
+                "cert_file = \"cert.pem\"",
+                "cert_file = \"nothing\"",
+                "the relay's certificate",
+            ),
+            ("ca_file = \"cert.pem\"", "ca_file = \"nothing\"", "nothing"),
+            ("\"state\"", "\"key\"", "is not a folder"),
+            (
+                "secret_key_file",
+                "transport = { idle_timeout_ms = 9000000000000000000 }\nsecret_key_file",
+                "idle_timeout_ms is too long",
+            ),
         ],
     );
+    // Whoever checks can be another user, and what that one makes would be in the gateway's way.
+    let state = folder.path().join("state");
+    fs::create_dir(&state).unwrap();
+    is_valid(folder.path(), &good);
+    assert!(names(&state).is_empty());
 }

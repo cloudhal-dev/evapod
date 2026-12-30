@@ -69,7 +69,7 @@ From this comparison, in the order of what harms somebody most who depends on ev
    log when a web server fails. *[Done](service.md#being-told-when-something-is-wrong).*
 5. A clear sentence when UDP is blocked and the gateway has no relay. *Done; it names both possible causes.*
 6. An agent that lets requests finish when it stops. *[Done](service.md#stopping-an-agent).*
-7. An agent that reads its rules again without a pause.
+7. An agent that reads its rules again without a pause. *[Done](service.md#changing-the-configuration).*
 
 After it: a link or a login for permanent sites, web servers with `https://`, one agent at two gateways, and getting the
 certificate before the name moves.

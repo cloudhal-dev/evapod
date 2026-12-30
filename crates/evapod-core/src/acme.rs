@@ -49,7 +49,7 @@ use tracing::{info, warn};
 use crate::{
     certs,
     config::AcmeConfig,
-    files::{create_private_folders, write_private},
+    files::{can_be_folder, create_private_folders, write_private},
     keys,
     state::now,
     status::plain,
@@ -195,6 +195,12 @@ pub fn check(hostname: &str, config: &AcmeConfig) -> anyhow::Result<Http> {
         matches!(ServerName::try_from(hostname), Ok(ServerName::DnsName(_))),
         "{hostname:?} is not a host name"
     );
+    can_be_folder(&config.cache_dir).with_context(|| {
+        format!(
+            "no certificate can be kept in {}",
+            config.cache_dir.display()
+        )
+    })?;
     Http::new(config.ca_file.as_deref())
 }
 
@@ -1039,6 +1045,39 @@ mod tests {
         };
         assert_eq!(site.state(), expected);
         assert_ne!(other.state(), expected);
+    }
+
+    /// The folder can be from long ago, when the site was served from there before.
+    #[tokio::test]
+    async fn a_kept_certificate_that_has_run_out_does_not_replace_a_good_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let keep = |file: &Path, from, until| {
+            let pem = pem(from, until);
+            write_private(file, pem.as_bytes()).unwrap();
+        };
+        let now = now() as i64;
+        let good = folder.path().join("good.pem");
+        keep(&good, now - 100, now + 8000);
+        let files = CertificateConfig::Files(crate::config::CertificateFiles {
+            cert_file: good.clone(),
+            key_file: good,
+        });
+        let good = HostCertificate::new(NAME, &files, &[]).unwrap();
+        for (until, is_shown) in [(now - 50, false), (now + 8000, true)] {
+            let kept = keeper(folder.path(), None).certificate_file();
+            keep(&kept, now - 100, until);
+            let config = CertificateConfig::Acme(config(folder.path(), None));
+            let site = good.changed(NAME, &config, &[]).unwrap().unwrap();
+            site.begin_orders();
+            let there = async {
+                while !site.is_there() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), there).await.unwrap();
+            let shows_the_good_one = Arc::ptr_eq(&site.for_clients(), &good.for_clients());
+            assert_eq!(shows_the_good_one, !is_shown);
+        }
     }
 
     #[test]
