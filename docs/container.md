@@ -1,11 +1,14 @@
 # In containers
 
 For a server on which everything else runs in containers too. Without that, [the service](service.md) is simpler, and it shuts evapod
-in better than Docker does by itself. **There is no release yet, so there is no image to fetch.**
+in better than Docker does by itself. **evapod is still for trying only**, see the [README](../README.md).
 
-The image is `ghcr.io/cloudhal-dev/evapod`. `0.1.0` is one version and never changes; `0.1` gets the repairs. There is no `latest`,
-because a new minor version can need a hand. It holds evapod on Debian's C library, without a shell and without OpenSSL. It does not hold
+The image is `ghcr.io/cloudhal-dev/evapod`. `0.0.1` is one version and never changes. Name the whole version: `0.0` is always the newest of
+the early ones, and each of them can need a hand. For the same reason there is no `latest`. It holds evapod on Debian's C library, without a shell and without OpenSSL. It does not hold
 `cloudflared`: for the engine `cloudflare`, use the service.
+
+Debian's packages in it are unchanged and have their own licences, among them LGPL, GPL-3 with GCC's exception, and MPL. The image names
+each package, and [`IMAGE-SOURCES`](../release/IMAGE-SOURCES) says where its source is.
 
 ## The gateway
 
@@ -15,7 +18,7 @@ Make a folder `gateway` with `gateway.toml` from the [README](../README.md#setti
 ```yaml
 services:
   gateway:
-    image: ghcr.io/cloudhal-dev/evapod:0.1
+    image: ghcr.io/cloudhal-dev/evapod:0.0.1
     command: gateway gateway.toml
     user: "1000:1000"
     ports: ["443:443", "443:443/udp", "80:80"]
@@ -55,7 +58,7 @@ belongs to root.
 ```yaml
 services:
   evapod:
-    image: ghcr.io/cloudhal-dev/evapod:0.1
+    image: ghcr.io/cloudhal-dev/evapod:0.0.1
     command: run --keep-trying my-agent/agent.toml
     user: "1000:1000"
     volumes: ["./evapod:/var/lib/evapod"]
@@ -126,11 +129,11 @@ The compose files and the line for cron we tried by hand. All of it with Docker 
 ## Checking the image
 
 Docker believes the registry, and the registry believes our GitHub account. Our own signature is on a file of the release, with the same
-image in it. So fetch `evapod-0.1.0-container.tar`, `SHA256SUMS` and `SHA256SUMS.sig` from the release and [check the
+image in it. So fetch `evapod-0.0.1-container.tar`, `SHA256SUMS` and `SHA256SUMS.sig` from the release and [check the
 file](releasing.md#checking-a-release). Then read the image's digest out of it:
 
 ```bash
-tar -xOf evapod-0.1.0-container.tar index.json
+tar -xOf evapod-0.0.1-container.tar index.json
 ```
 
 Write that digest into `compose.yaml` instead of the version, and Docker runs this image and no other:
@@ -142,5 +145,5 @@ Write that digest into `compose.yaml` instead of the version, and Docker runs th
 GitHub's attestation can be checked without the file:
 
 ```bash
-gh attestation verify oci://ghcr.io/cloudhal-dev/evapod:0.1.0 -R cloudhal-dev/evapod
+gh attestation verify oci://ghcr.io/cloudhal-dev/evapod:0.0.1 -R cloudhal-dev/evapod
 ```

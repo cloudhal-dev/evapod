@@ -3,6 +3,9 @@
 What it takes so that your sites come back by themselves when a machine restarts, and so that you can set up a lost machine
 again. In the guide in the [README](../README.md#setting-up-a-site), evapod ends with the terminal.
 
+`install.sh` has put the program into `/usr/local/bin` already; then leave out the line that does it here. It does not bring the files in
+`service/`. They are in the [archive of the release](releasing.md#checking-a-release), so fetch and unpack that one, and copy them from its folder.
+
 ## The gateway, on Linux with systemd
 
 Stop the gateway in your terminal. Put the program where the service looks for it, and make a user that can do nothing else:
@@ -128,6 +131,16 @@ evapod check /usr/local/var/evapod/my-agent/agent.toml && sudo launchctl kill SI
   When the agent cannot connect with the new sites, the connections from before stay, and `evapod status` says why.
 - **For a new name** make its record in the DNS first. Then let the gateway allow it; for an agent that is connected, that cuts all its connections for a
   moment. Then reload the agent.
+
+  The gateway allows it with a section in `gateway.toml`, next to what the agent may do since it joined. `evapod gateway agents` shows the key:
+
+  ```toml
+  [[agent]]
+  key = "<the 64 characters of the agent's key>"
+  hostnames = ["two.example.com"]
+  ```
+
+  Then `sudo systemctl reload evapod-gateway`, and after that the agent.
 - **A certificate from files** that you have renewed is shown to the next visitor, and nobody is cut. The program that renews it can do this by
   itself, but the files have to be where the agent can read them: copy both into its folder, owned by `evapod`, the key with `chmod 600`, and
   then reload.
@@ -321,6 +334,9 @@ the disk, and everything was as they had said.
 
 On a Mac we started the service without `UserName`, for one user and not for the system, and killed evapod: it came back
 within 14 seconds.
+
+On 2026-12-30, an AI agent that had only these pages set up both services from an archive of 0.0.1, in containers with systemd. `systemctl reload` took
+a good file and refused a bad one, on both sides and during a download.
 
 **Not tried:** a restart of a Mac, a Raspberry Pi, `cloudflared` inside the service for Linux, and a move to a server with
 another address, including the change in the DNS.

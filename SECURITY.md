@@ -1,21 +1,21 @@
 # Security
 
-evapod puts a machine on the internet, so a defect here can hurt people. Reports are welcome, also while there is
-no release.
+evapod puts a machine on the internet, so a defect here can hurt people. Reports are welcome, also for
+these early versions.
 
 ## Report a vulnerability
 
 **Do not open a public issue.** Use GitHub's private form:
 https://github.com/cloudhal-dev/evapod/security/advisories/new
 
-Say which commit you looked at, how to repeat it, what an attacker gains, and whether anybody else knows.
+Say which version or commit you looked at, how to repeat it, what an attacker gains, and whether anybody else knows.
 
 You get an answer that the report has arrived, then an assessment, and credit in the advisory if you want it.
 Please leave us time for a fix before you publish. Test only on machines that are yours.
 
 ## Which versions get fixes
 
-There is no release yet, so fixes go to `main`. From the first release on, the newest one gets them.
+Only the newest release gets them.
 
 ## What counts
 

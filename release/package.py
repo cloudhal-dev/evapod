@@ -73,7 +73,7 @@ def notices(linked):
     for package in linked:
         for text in licences(package):
             users.setdefault(text, []).append(f"{package['name']} {package['version']} ({package['license']})")
-    parts = ["evapod contains the work of others, under these licences.\n"]
+    parts = ["evapod contains the work of others, under these licences. Those of Rust's own library are in COPYRIGHT-library.html.\n"]
     for text, names in users.items():
         parts.append("=" * 80 + "\n" + "\n".join(names) + "\n" + "-" * 80 + "\n" + text)
     return "\n".join(parts).encode()
@@ -87,6 +87,10 @@ def main():
     for path, mode in ((f"target/{target}/release/evapod", 0o755), ("LICENSE", 0o644), ("README.md", 0o644)):
         with open(path, "rb") as file:
             contents[os.path.basename(path)] = (file.read(), mode)
+    # Rust's own library is linked in as well, and is no package that cargo knows.
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    with open(f"{sysroot}/share/doc/rust/COPYRIGHT-library.html", "rb") as file:
+        contents["COPYRIGHT-library.html"] = (file.read(), 0o644)
     for service in sorted(name for name in os.listdir("service") if name.endswith((".service", ".plist"))):
         with open(f"service/{service}", "rb") as file:
             contents[f"service/{service}"] = (file.read(), 0o644)

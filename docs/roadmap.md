@@ -1,7 +1,7 @@
 # Roadmap
 
 The steps come from [RFC 0001](rfcs/0001-evapod.md), "Order of work". A step is done when its condition holds,
-not on a date. There is no release before all of them are done.
+not on a date. 0.1 comes when all of them are done. Until then there are versions 0.0.x [for trying](releasing.md#versions).
 
 | Step | Done when | State |
 |---|---|---|
@@ -12,7 +12,7 @@ not on a date. There is no release before all of them are done.
 | 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | done: both work over the internet, and a shared page opens only with its link ([results](internet-2026-12.md)) |
 | 6. The `cloudflare` connector | tested with the real `cloudflared` | done ([results](cloudflare-2026-12.md)) |
 | 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | our own review is done ([results](security-review-2026-12.md)); somebody else's is left. Releases can be [built, signed and checked](releasing.md) |
-| 8. First public release, 0.1 | steps 1 to 7 | |
+| 8. 0.1, the first release to depend on | steps 1 to 7 | |
 
 [What the two engines can do](engines.md) compares both area by area and ends with what is left before 0.1.
 

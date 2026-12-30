@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/evapod-core", "crates/evapod", "crates/evapod-lab"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ repository = "https://github.com/cloudhal-dev/evapod"
 
 [workspace.dependencies]
 # Exactly this one: it promises nothing to an evapod of another version.
-evapod-core = { path = "crates/evapod-core", version = "=0.0.0" }
+evapod-core = { path = "crates/evapod-core", version = "=0.0.1" }
 
 anyhow = "1"
 bytes = "1"

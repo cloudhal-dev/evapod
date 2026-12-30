@@ -2,7 +2,7 @@
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
   connector means for the rules and for the promise. Section 14 was accepted on 2026-12-30
-  and is built, and so was section 15. Nothing is released.
+  and is built, and so was section 15.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -249,7 +249,7 @@ The usual tools do not know iroh's advisories (spike §7). So:
 ### 11. Protocol versions
 
 The application protocol name carries the version. A gateway speaks its own version and the one before it for
-at least six months, so a gateway can always be updated first. Until the first release, versions change
+at least six months, so a gateway can always be updated first. Until 0.1, versions change
 without that promise. The change in section 14 keeps it all the same, so that it is tried once before it counts.
 
 ### 12. A page for an hour
