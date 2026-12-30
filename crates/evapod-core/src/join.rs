@@ -177,8 +177,32 @@ fn invite_with(
     })
 }
 
+/// What became of a try to join that did not work.
+enum Failed {
+    /// The key has got no rights.
+    Refused(anyhow::Error),
+    /// The gateway may have given them. Its disk can be slow, or the answer was lost.
+    NoAnswer(anyhow::Error),
+}
+
 /// Uses the code to give its host names to `key`.
-pub async fn join(code: &Code, key: PeerKey, relay_ca_file: Option<&Path>) -> anyhow::Result<()> {
+async fn join(code: &Code, key: PeerKey, relay_ca_file: Option<&Path>) -> Result<(), Failed> {
+    let mut has_asked = false;
+    match ask(code, key, relay_ca_file, &mut has_asked).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(refused)) => Err(Failed::Refused(refused)),
+        Err(error) if has_asked => Err(Failed::NoAnswer(error)),
+        Err(error) => Err(Failed::Refused(error)),
+    }
+}
+
+/// The inner error is what the gateway answered. `has_asked` is set as soon as it can have heard the question.
+async fn ask(
+    code: &Code,
+    key: PeerKey,
+    relay_ca_file: Option<&Path>,
+    has_asked: &mut bool,
+) -> anyhow::Result<anyhow::Result<()>> {
     let addresses = resolve(&code.details.addresses).await;
     let relay_url = code.details.relay_url.as_ref();
     let relay = relay_url.map(|url| Relay {
@@ -191,17 +215,25 @@ pub async fn join(code: &Code, key: PeerKey, relay_ca_file: Option<&Path>) -> an
         let connection = endpoint.connect(code.gateway, addresses, relay_url).await?;
         let answer = async {
             let (mut send, mut recv) = connection.open().await?;
+            *has_asked = true;
             wire::write_message(&mut send, &Join { key }).await?;
             let Joined {} = wire::read_message(&mut recv).await?;
             anyhow::Ok(())
         };
         match (answer.await, connection.close_reason()) {
-            (Ok(()), _) => Ok(()),
+            (Ok(()), _) => Ok(Ok(())),
             // The reason for a refusal is on the connection, not on the stream.
             (Err(_), Some(Closed::ByPeer { code, .. }))
                 if code == u64::from(close::UNKNOWN_KEY) =>
             {
-                bail!("the gateway does not know this code; it works once, and for ten minutes")
+                Ok(Err(anyhow::anyhow!(
+                    "the gateway does not know this code; it works once, and for ten minutes"
+                )))
+            }
+            (Err(_), Some(reason @ Closed::ByPeer { code, .. }))
+                if code == u64::from(close::NOT_JOINED) =>
+            {
+                Ok(Err(reason.into()))
             }
             (Err(_), Some(reason)) => Err(reason.into()),
             (Err(error), None) => Err(error),
@@ -241,17 +273,26 @@ pub async fn set_up(
         let key = keys::create(&key_file)?;
         let text = agent_file(&code, origin, relay_ca_file)?;
         files::create_private(&folder.join("agent.toml"), text.as_bytes())?;
-        join(&code, key, relay_ca_file).await
+        anyhow::Ok(join(&code, key, relay_ca_file).await)
     };
-    if let Err(error) = result.await {
-        // Only what was made here a moment ago.
-        for file in ["agent.key", "agent.toml"] {
-            let _ = fs::remove_file(folder.join(file));
+    let error = match result.await {
+        Ok(Ok(())) => return Ok(code.details.hostnames),
+        Ok(Err(Failed::NoAnswer(error))) => {
+            return Err(error.context(format!(
+                "the gateway has heard the code, but its answer did not come. It may have let this agent in all the \
+                 same, so {} stays. Go on as if it had worked. If the gateway does not allow this agent then, remove \
+                 that folder and ask for a new code",
+                folder.display()
+            )));
         }
-        let _ = fs::remove_dir(folder);
-        return Err(error);
+        Ok(Err(Failed::Refused(error))) | Err(error) => error,
+    };
+    // Only what was made here a moment ago.
+    for file in ["agent.key", "agent.toml"] {
+        let _ = fs::remove_file(folder.join(file));
     }
-    Ok(code.details.hostnames)
+    let _ = fs::remove_dir(folder);
+    Err(error)
 }
 
 fn agent_file(code: &Code, origin: &str, relay_ca_file: Option<&Path>) -> anyhow::Result<String> {

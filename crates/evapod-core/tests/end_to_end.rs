@@ -27,6 +27,7 @@ use evapod_core::{
         TransportSettings,
     },
     connector::{Status, Stop},
+    files,
     gateway::Gateway,
     join, keys,
     link::{LinkKey, Shared},
@@ -523,12 +524,12 @@ async fn a_revoked_agent_that_keeps_trying_comes_back_with_its_right() {
     let mut agent = lab.run_agent(config);
     agent.until(Status::Connected).await;
 
-    gateway.allow(&[]).unwrap();
+    gateway.allow(&[]).await.unwrap();
     until_agent_says(&lab, |report| {
         report.links.is_empty() && report.health.problem.as_deref().is_some_and(is_refusal)
     })
     .await;
-    gateway.allow(&lab.gateway_config().agents).unwrap();
+    gateway.allow(&lab.gateway_config().agents).await.unwrap();
     until_agent_says(&lab, |report| {
         report.links.len() == 4 && report.health.problem.is_none()
     })
@@ -584,24 +585,24 @@ async fn rights_change_without_a_restart() {
     // An invalid list changes nothing, and neither does the same one again.
     let mut invalid = allowed.clone();
     invalid[0].hostnames.push("Not.Lower.Case".into());
-    assert!(gateway.allow(&invalid).is_err());
-    gateway.allow(&allowed).unwrap();
+    assert!(gateway.allow(&invalid).await.is_err());
+    gateway.allow(&allowed).await.unwrap();
     let request = format!("GET /public HTTP/1.1\r\nhost: {SITE}\r\n\r\n");
     visitor.write_all(request.as_bytes()).await.unwrap();
     assert!(visitor.read(&mut [0; 1024]).await.unwrap() > 0);
 
     // The name goes away at once, and comes back without anybody touching the agent.
-    gateway.allow(&other_names).unwrap();
+    gateway.allow(&other_names).await.unwrap();
     assert!(gateway.served().is_empty());
     let cut = timeout(PATIENCE, visitor.read(&mut [0; 1024])).await;
     assert!(!matches!(cut.unwrap(), Ok(length) if length > 0));
-    gateway.allow(&allowed).unwrap();
+    gateway.allow(&allowed).await.unwrap();
     served(&[SITE]).await;
     let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
     assert_eq!(visit.await.unwrap().0, StatusCode::OK);
 
     // A revoked key is cut off for good.
-    gateway.allow(&[]).unwrap();
+    gateway.allow(&[]).await.unwrap();
     assert!(gateway.served().is_empty());
     let result = timeout(PATIENCE, agent.task).await.unwrap().unwrap();
     assert!(result.unwrap_err().to_string().contains("does not allow"));
@@ -920,7 +921,7 @@ async fn a_revoked_agent_behind_the_relay_remembers_the_reason() {
     config.keep_trying = Some(Duration::from_secs(1));
     let mut agent = lab.run_agent(config);
     agent.until(Status::Connected).await;
-    gateway.allow(&[]).unwrap();
+    gateway.allow(&[]).await.unwrap();
     until_agent_says(&lab, |report| {
         report.links.is_empty() && report.health.problem.as_deref().is_some_and(is_refusal)
     })
@@ -935,7 +936,7 @@ async fn a_revoked_agent_behind_the_relay_remembers_the_reason() {
         assert!(is_refusal(&problem), "{problem}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    gateway.allow(&lab.gateway_config().agents).unwrap();
+    gateway.allow(&lab.gateway_config().agents).await.unwrap();
     agent.until(Status::Connected).await;
     agent.stop().await;
     gateway.shutdown().await;
@@ -948,14 +949,14 @@ async fn a_revoked_key_loses_the_relay_too() {
     let mut agent = lab.run_agent(config.clone());
     agent.until(Status::Connected).await;
     let allowed = lab.gateway_config().agents;
-    gateway.allow(&[]).unwrap();
+    gateway.allow(&[]).await.unwrap();
     // A lost connection shows after ten seconds. This is sooner, so it was told over the relay.
     let end = timeout(Duration::from_secs(8), agent.task).await;
     let error = end.unwrap().unwrap().unwrap_err().to_string();
     assert!(error.contains("does not allow"), "{error}");
 
     // Somebody with the key who does not go away when told to.
-    gateway.allow(&allowed).unwrap();
+    gateway.allow(&allowed).await.unwrap();
     let url = config.gateway.relay_url.unwrap();
     let ca = config.gateway.relay_ca_file.unwrap();
     let relay = transport::Relay {
@@ -973,7 +974,7 @@ async fn a_revoked_key_loses_the_relay_too() {
     };
     assert!(connect().await.is_some());
 
-    gateway.allow(&[]).unwrap();
+    gateway.allow(&[]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     // While it was connected it may have learnt the gateway's own address. There it is let in just far
     // enough to be told that its key is unknown, and that says nothing about the relay.
@@ -1153,16 +1154,21 @@ async fn a_web_server_that_takes_no_connections_is_in_the_status() {
 }
 
 /// Joins like the command does. The certificate is ours, so no authority is asked.
-async fn joined(lab: &Lab, code: &str, folder: &str) -> anyhow::Result<EvapodConfig> {
-    let (folder, ca) = (lab.path(folder), lab.path("ca.pem"));
+async fn joined(lab: &Lab, code: &str, name: &str) -> anyhow::Result<EvapodConfig> {
+    let (folder, ca) = (lab.path(name), lab.path("ca.pem"));
     let origin = format!("http://{}", lab.origin);
     join::set_up(code, &origin, &folder, Some(&ca)).await?;
-    let config: AgentConfig = evapod_core::config::load(&folder.join("agent.toml"))?;
+    Ok(config_in(lab, name))
+}
+
+fn config_in(lab: &Lab, folder: &str) -> EvapodConfig {
+    let file = lab.path(folder).join("agent.toml");
+    let config: AgentConfig = evapod_core::config::load(&file).unwrap();
     let ConnectorConfig::Evapod(mut config) = config.connector else {
         panic!("the wrong connector");
     };
     config.sites[0].certificate = CertificateConfig::Files(lab.certificate(SITE));
-    Ok(config)
+    config
 }
 
 /// Nobody is in the configuration, and agents can join.
@@ -1254,7 +1260,7 @@ async fn an_agent_joins_with_a_code_that_works_once() {
     assert!(format!("{error:#}").contains("two keys"), "{error:#}");
 
     // Rights that were given with a code survive a new list in the configuration, and a restart.
-    gateway.allow(&[]).unwrap();
+    gateway.allow(&[]).await.unwrap();
     assert_eq!(gateway.served(), [SITE]);
     agent.stop().await;
     gateway.shutdown().await;
@@ -1269,6 +1275,86 @@ async fn an_agent_joins_with_a_code_that_works_once() {
     assert_eq!(state.revoke(SITE).unwrap().len(), 1);
     let result = timeout(PATIENCE, agent.task).await.unwrap().unwrap();
     assert!(result.unwrap_err().to_string().contains("does not allow"));
+    gateway.shutdown().await;
+}
+
+/// Holds what the gateway needs before it can write down a right, like a disk that does not answer.
+fn slow_disk(lab: &Lab) -> fs::File {
+    let disk = fs::File::create(lab.path("state/lock")).unwrap();
+    disk.lock().unwrap();
+    disk
+}
+
+/// With two threads, so that it shows when one of them waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_that_does_not_answer_stops_nobody_but_the_agent_that_joins() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.join = join_config(&lab).join;
+    config.transport.keep_alive_ms = 300;
+    config.transport.idle_timeout_ms = 2_000;
+    let gateway = Gateway::start(config.clone()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let addresses = gateway.quic_addresses();
+    let addresses = addresses.iter().map(ToString::to_string).collect();
+    config.join.as_mut().unwrap().addresses = addresses;
+    let code = join::invite(&config, vec![OTHER.into()]).unwrap();
+    let code = code.to_string();
+
+    let disk = slow_disk(&lab);
+    let visits = async {
+        // Twice as long as a connection lives without a word.
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(4) {
+            let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+            let answer = timeout(PATIENCE, visit)
+                .await
+                .expect("the gateway stands still");
+            assert_eq!(answer.unwrap().0, StatusCode::OK);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(disk);
+    };
+    let (joined, ()) = tokio::join!(joined(&lab, &code, "a"), visits);
+    joined.expect("the disk answered in the end");
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// It starts while the gateway is still writing down its right, and meanwhile the owner takes another one away.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_joined_without_hearing_it_can_go_on() {
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.join = join_config(&lab).join;
+    let gateway = Gateway::start(config.clone()).await.unwrap();
+    let addresses = gateway.quic_addresses();
+    let addresses = addresses.iter().map(ToString::to_string).collect();
+    config.join.as_mut().unwrap().addresses = addresses;
+    let code = join::invite(&config, vec![OTHER.into()]).unwrap();
+
+    let disk = slow_disk(&lab);
+    let error = joined(&lab, &code.to_string(), "a").await.unwrap_err();
+    assert!(
+        error.to_string().contains("Go on as if it had worked"),
+        "{error:#}"
+    );
+    // So the program does not end before it is done.
+    assert!(!files::wait_for_writes(Duration::ZERO));
+    let mut agent = lab.run_agent(config_in(&lab, "a"));
+    let answers = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(disk);
+    };
+    let (allowed, ()) = tokio::join!(gateway.allow(&[]), answers);
+    allowed.unwrap();
+    agent.until(Status::Connected).await;
+    assert_eq!(gateway.served(), [OTHER]);
+    let mut other = lab.run_agent(lab.agent_config(&gateway));
+    let ended = timeout(PATIENCE, &mut other.task).await.unwrap().unwrap();
+    assert!(ended.unwrap_err().to_string().contains("does not allow"));
+    agent.stop().await;
     gateway.shutdown().await;
 }
 
@@ -2258,7 +2344,7 @@ async fn an_agent_that_leaves_ends_at_once_when_it_is_asked_again_or_loses_its_r
         until_an_agent_leaves(&lab).await;
         match asked_again {
             true => agent.stop.at_once(),
-            false => gateway.allow(&[]).unwrap(),
+            false => gateway.allow(&[]).await.unwrap(),
         }
         let took = agent.ended().await;
         assert!(took < Duration::from_secs(3), "{asked_again}: {took:?}");
@@ -2345,7 +2431,7 @@ async fn an_agent_that_leaves_does_not_come_back() {
     until_an_agent_leaves(&lab).await;
     let mut allowed = lab.gateway_config().agents;
     allowed[0].hostnames.push("new.example.com".into());
-    gateway.allow(&allowed).unwrap();
+    gateway.allow(&allowed).await.unwrap();
     let ended = tokio::spawn(agent.ended());
     while !ended.is_finished() {
         assert!(gateway.served().is_empty());

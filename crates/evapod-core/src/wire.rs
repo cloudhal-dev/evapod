@@ -9,7 +9,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::transport::PeerKey;
+use crate::{status::plain, transport::PeerKey};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -100,7 +100,9 @@ pub async fn read_message<T: DeserializeOwned>(
     anyhow::ensure!(len <= MAX_MESSAGE, "the message is too large");
     let mut body = vec![0; len];
     stream.read_exact(&mut body).await?;
-    Ok(serde_json::from_slice(&body)?)
+    // The error repeats words of the other side, and people see it in a terminal.
+    serde_json::from_slice(&body)
+        .map_err(|error| anyhow::anyhow!("not a message: {}", plain(&error.to_string())))
 }
 
 /// Who a visitor is, as the gateway saw it.
@@ -168,6 +170,19 @@ mod tests {
         VisitorHeader::read(&mut header.encode().as_slice())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_error_repeats_nothing_that_a_terminal_obeys() {
+        let body = b"{\"\\u001b[2Jgone\":1}";
+        let mut message = (body.len() as u32).to_be_bytes().to_vec();
+        message.extend(body);
+        let error = read_message::<Joined>(&mut message.as_slice()).await;
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(
+            error.contains("[2Jgone") && !error.contains('\u{1b}'),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

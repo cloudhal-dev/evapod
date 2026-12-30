@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::error;
 
 use crate::{
     config::AllowedAgent,
@@ -148,6 +149,15 @@ impl State {
 
     /// Uses up an invitation and gives its host names to `key`.
     pub fn join(&self, invited: &PeerKey, key: PeerKey) -> anyhow::Result<()> {
+        self.join_with(invited, key, |key, joined| write(&self.agents, key, joined))
+    }
+
+    fn join_with(
+        &self,
+        invited: &PeerKey,
+        key: PeerKey,
+        write_agent: impl FnOnce(PeerKey, &Joined) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let _alone = self.lock()?;
         let invitation = self.invitation(invited).context("no such invitation")?;
         // Only one can remove it. If the gateway stops right after this, the invitation is lost, and
@@ -155,7 +165,19 @@ impl State {
         let first = remove(&file(&self.invitations, invited))?;
         ensure!(first, "the invitation has been used");
         let hostnames = invitation.hostnames;
-        write(&self.agents, key, &Joined { hostnames })
+        let written = write_agent(key, &Joined { hostnames });
+        // It may be there although the disk has not confirmed it. The agent hears that it got no right, and throws its
+        // key away.
+        if written.is_err()
+            && let Err(error) = remove(&file(&self.agents, &key))
+        {
+            error!(
+                %key,
+                error = format!("{error:#}"),
+                "this agent could not join, but its right may be there; revoke it"
+            );
+        }
+        written
     }
 
     /// Takes away the rights of the agent with this key or host name, and invitations for that name.
@@ -254,6 +276,22 @@ mod tests {
             hostnames: vec!["app.example.com".into()],
             until,
         }
+    }
+
+    /// A disk can fail after the file is there and before that is certain.
+    #[test]
+    fn who_could_not_join_has_no_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        let (invited, agent) = (key(), key());
+        state.invite(invited, &invitation(now() + 60)).unwrap();
+        let joined = state.join_with(&invited, agent, |key, joined| {
+            write(&state.agents, key, joined).unwrap();
+            assert_eq!(state.load().unwrap().agents.len(), 1);
+            anyhow::bail!("the disk has failed")
+        });
+        assert!(joined.is_err());
+        assert_eq!(state.load().unwrap(), Loaded::default());
     }
 
     #[test]

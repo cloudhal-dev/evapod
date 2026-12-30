@@ -18,6 +18,7 @@ use evapod_core::{
     cloudflared::guard,
     config::{self, AgentConfig, Config, ConnectorConfig, GatewayConfig},
     connector::{Connector, Status, Stop},
+    files,
     gateway::{self, Gateway},
     join, keys,
     limits::raise_open_files,
@@ -32,6 +33,9 @@ use tracing_subscriber::EnvFilter;
 
 /// Often enough for somebody who gives a right back, and seldom enough for the log and the gateway.
 const LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// How long the end of the program waits for a slow disk. An agent can need 30 seconds before that, and the system kills
+/// a service after 45.
+const WRITES: Duration = Duration::from_secs(5);
 
 /// A tunnel with your own gateway (an early version, for trying).
 #[derive(Parser)]
@@ -193,7 +197,11 @@ fn main() -> anyhow::Result<()> {
     match command {
         Command::Gateway(GatewayArguments { command, config }) => match (command, config) {
             (Some(command), _) => change_gateway(command)?,
-            (None, Some(config)) => runtime()?.block_on(gateway(&config))?,
+            (None, Some(config)) => {
+                let result = runtime()?.block_on(gateway(&config));
+                wait_for_writes();
+                result?;
+            }
             (None, None) => unreachable!("clap asks for one of them"),
         },
         Command::Join {
@@ -417,13 +425,21 @@ async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
 }
 
 /// Runs `work` to its end. What it leaves behind gets a moment to stop and no more: the system can take 20 seconds
-/// for a name when no DNS server answers, and dropping the runtime would wait for that. A write that takes longer is
-/// lost, so this is not for the commands that store rights and invitations.
+/// for a name when no DNS server answers, and dropping the runtime would wait for that. Only what
+/// [`files::Writing`] counts gets longer, so this is not for the commands that store rights and invitations.
 fn finish<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     let runtime = runtime()?;
     let result = runtime.block_on(work);
     runtime.shutdown_timeout(Duration::from_secs(2));
+    wait_for_writes();
     result
+}
+
+/// A certificate or the right of an agent that joins may be on its way to a slow disk.
+fn wait_for_writes() {
+    if !files::wait_for_writes(WRITES) {
+        error!("the disk does not answer, so a file that was being written may be lost");
+    }
 }
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
@@ -454,7 +470,11 @@ async fn reload_on_signal(file: &Path, gateway: &Gateway) -> anyhow::Result<()> 
         while hangup.recv().await.is_some() {
             let file = file.to_owned();
             let config = reload::aside(move |_| config::load::<GatewayConfig>(&file)).await;
-            match config.and_then(|config| gateway.allow(&config.agents)) {
+            let changed = match config {
+                Ok(config) => gateway.allow(&config.agents).await,
+                Err(error) => Err(error),
+            };
+            match changed {
                 Ok(()) => info!("read the list of agents again; everything else needs a restart"),
                 Err(error) => error!(
                     error = format!("{error:#}"),
@@ -593,5 +613,29 @@ mod tests {
         ended.unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         drop(go_on);
+    }
+
+    /// Nobody waits for the work itself, as when a gateway or an agent is stopped.
+    #[test]
+    fn the_program_does_not_end_before_a_file_is_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("right");
+        let slow = file.clone();
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let ended = finish(async move {
+            let writing = files::Writing::begin();
+            let work = files::aside(move |_| {
+                let _writing = writing;
+                waits.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                files::write_private(&slow, b"written").unwrap();
+            });
+            let nobody_waits = tokio::time::timeout(Duration::from_millis(100), work).await;
+            assert!(nobody_waits.is_err());
+            go_on.send(())?;
+            Ok(())
+        });
+        ended.unwrap();
+        assert!(file.exists());
     }
 }

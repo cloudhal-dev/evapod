@@ -5,21 +5,18 @@ use std::{
     fmt,
     path::Path,
     sync::Arc,
-    thread,
     time::Duration,
 };
 
 use anyhow::{Context, bail, ensure};
-use tokio::{
-    sync::{Notify, oneshot},
-    time::timeout,
-};
+use tokio::{sync::Notify, time::timeout};
 use tracing::{error, warn};
 
 use crate::{
     certs::{self, HTTP_ALPN, HostCertificate},
     cloudflared,
     config::{CloudflareSiteConfig, ConnectorConfig, IngressConfig, SiteConfig},
+    files,
     ingress::Ingress,
     keys,
     proxy::{Site, TlsSite},
@@ -144,17 +141,8 @@ const READ: Duration = Duration::from_secs(10);
 pub async fn aside<T: Send + 'static>(
     work: impl FnOnce(&dyn Fn() -> bool) -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    let (send, done) = oneshot::channel();
-    // Tokio would wait at the end for a thread of its own.
-    thread::Builder::new()
-        .name("files".into())
-        .spawn(move || {
-            let result = work(&|| !send.is_closed());
-            send.send(result).ok()
-        })
-        .context("cannot start a thread")?;
-    match timeout(READ, done).await {
-        Ok(done) => done.context("reading the configuration has failed")?,
+    match timeout(READ, files::aside(work)).await {
+        Ok(done) => done?,
         Err(_) => bail!(
             "reading it takes too long: look whether each file that it names is a real file, on a disk that answers"
         ),
