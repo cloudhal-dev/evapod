@@ -35,7 +35,7 @@ release() {
 release 0.1.0; release 0.2.0; release 0.10.0
 cat > "$work/server.py" <<'P'
 """Serves a folder. `latest` has the version that is the latest. `how` has a file and what is wrong with it."""
-import http.server, os, sys, time
+import http.server, os, socketserver, sys, time
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         self.path = self.path.replace("/latest/download/", f"/download/v{open('latest').read().strip()}/")
@@ -60,13 +60,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except OSError: pass
     def log_message(self, *_): pass
 os.chdir(sys.argv[1])
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+# Not HTTPServer: it asks the DNS for its own name first, and some machines wait long for that.
+class Server(socketserver.ThreadingTCPServer): daemon_threads = True
+server = Server(("127.0.0.1", 0), Handler)
 print(server.server_port, flush=True)
 server.serve_forever()
 P
 www=$work/www; echo 0.2.0 > "$www/latest"; : > "$www/how"
 python3 "$work/server.py" "$www" > "$work/port" & server=$!
 for _ in $(seq 100); do [ -s "$work/port" ] && break; sleep 0.1; done
+[ -s "$work/port" ] || { echo "FAILED  the server of the trial does not start"; exit 1; }
 
 # The script has no switch for another address or key, so that nobody can be talked into using it. So the trial makes copies.
 python3 - release "$work" "$(cat "$work/port")" <<'P'
