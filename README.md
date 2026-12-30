@@ -105,9 +105,11 @@ from_visitors_mbit = 50    # what visitors upload: your download
 
 ### Networks that block UDP
 
-Agents connect over UDP, and some offices and hotels let none out. For them the gateway can carry the same
-connection over TCP on port 443. Its own name is enough, so this needs no other DNS record. Add this to
-`gateway.toml` and start the gateway again:
+Agents connect over UDP, and some offices and hotels let none out. Then `evapod join` and `evapod status` say that there
+is no answer over UDP. They cannot know whether that comes from the network or from the gateway. If agents elsewhere are
+connected to it, it is probably the network. For such networks the gateway can carry the same connection over TCP on
+port 443. Its own name is enough, so this needs no other DNS record. Add this to `gateway.toml` and start the gateway
+again:
 
 ```toml
 [relay]

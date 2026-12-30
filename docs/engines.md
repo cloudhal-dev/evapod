@@ -66,7 +66,7 @@ From this comparison, in the order of what harms somebody most who depends on ev
 3. What to copy to be able to set up a lost gateway again. *Done and tried, but not yet with a new address.*
 4. `evapod status` as an alarm: an error when a certificate runs out, a site has no agent, or the DNS leads elsewhere. A line in the
    log when a web server fails. *[Done](service.md#being-told-when-something-is-wrong).*
-5. A clear sentence when UDP is blocked and the gateway has no relay.
+5. A clear sentence when UDP is blocked and the gateway has no relay. *Done; it names both possible causes.*
 6. An agent that lets requests finish when it stops, and that reads its rules again without a pause.
 
 After it: a link or a login for permanent sites, web servers with `https://`, one agent at two gateways, and getting the
