@@ -31,7 +31,7 @@ use evapod_core::{
     join, keys,
     link::{LinkKey, Shared},
     state::State,
-    status::{self, Report},
+    status::{self, AgentReport, Report},
     transport::{self, Endpoint, PeerKey, RelayUrl, Way},
     wire,
 };
@@ -247,7 +247,7 @@ impl Lab {
                 }],
                 shared: None,
             }],
-            ask_again_after: None,
+            keep_trying: None,
         }
     }
 
@@ -462,50 +462,50 @@ async fn an_unknown_key_is_refused_for_good() {
     gateway.shutdown().await;
 }
 
-/// A service would start it again and again, so there it stays and asks now and then.
+/// A service would start it again and again, so there it stays and goes on asking.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoked_agent_that_keeps_trying_comes_back_with_its_right() {
     let lab = Lab::new().await;
-    let config = lab.gateway_config();
-    let allowed = config.agents.clone();
-    let gateway = Gateway::start(config).await.unwrap();
-    let run = async |ask_again_after| {
-        let mut config = lab.agent_config(&gateway);
-        config.ask_again_after = Some(ask_again_after);
-        // Another one could still be on its way when the right is back.
-        config.connections = Connections::try_from(1).unwrap();
-        let mut agent = lab.run_agent(config);
-        agent.until(Status::Connected).await;
-        gateway.allow(&[]).unwrap();
-        let told = async {
-            loop {
-                if let Ok(Report::Agent(report)) = ask(&lab, "agent.key").await
-                    && report.links.is_empty()
-                    && let Some(problem) = report.health.problem
-                    && problem.contains("a new code")
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        timeout(PATIENCE, told).await.unwrap();
-        gateway.allow(&allowed).unwrap();
-        agent
-    };
-
-    // It does not ask before its time.
-    let agent = run(Duration::from_secs(3600)).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(gateway.served().is_empty());
-    agent.stop().await;
-
-    let mut agent = run(Duration::from_millis(300)).await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    // It begins with much shorter pauses, so a short mistake at the gateway does not cost an hour.
+    config.keep_trying = Some(Duration::from_secs(3600));
+    let mut agent = lab.run_agent(config);
     agent.until(Status::Connected).await;
+
+    gateway.allow(&[]).unwrap();
+    until_agent_says(&lab, |report| {
+        report.links.is_empty() && report.health.problem.as_deref().is_some_and(is_refusal)
+    })
+    .await;
+    gateway.allow(&lab.gateway_config().agents).unwrap();
+    until_agent_says(&lab, |report| {
+        report.links.len() == 4 && report.health.problem.is_none()
+    })
+    .await;
     let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
     assert_eq!(visit.await.unwrap().0, StatusCode::OK);
     agent.stop().await;
     gateway.shutdown().await;
+}
+
+fn is_refusal(problem: &str) -> bool {
+    problem.contains("does not allow") && problem.contains("a new code")
+}
+
+/// Asks as `evapod status` does.
+async fn until_agent_says(lab: &Lab, wanted: impl Fn(&AgentReport) -> bool) {
+    let says = async {
+        loop {
+            if let Ok(Report::Agent(report)) = ask(lab, "agent.key").await
+                && wanted(&report)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, says).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -850,6 +850,35 @@ async fn the_relay_serves_no_strangers() {
     // It is not even told that its key is unknown: the relay carries none of its packets, so the
     // gateway behind it never answers.
     assert!(!agent.task.is_finished());
+    agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// The relay carries nothing for a key without rights, so afterwards it only sees that nothing answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_agent_behind_the_relay_remembers_the_reason() {
+    let lab = Lab::new().await;
+    let (gateway, mut config) = relay_only(&lab).await;
+    config.keep_trying = Some(Duration::from_secs(1));
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    gateway.allow(&[]).unwrap();
+    until_agent_says(&lab, |report| {
+        report.links.is_empty() && report.health.problem.as_deref().is_some_and(is_refusal)
+    })
+    .await;
+    // Longer than a try takes until it gives up.
+    let end = tokio::time::Instant::now() + Duration::from_secs(13);
+    while tokio::time::Instant::now() < end {
+        let Report::Agent(report) = ask(&lab, "agent.key").await.unwrap() else {
+            panic!("not an agent");
+        };
+        let problem = report.health.problem.unwrap();
+        assert!(is_refusal(&problem), "{problem}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    gateway.allow(&lab.gateway_config().agents).unwrap();
+    agent.until(Status::Connected).await;
     agent.stop().await;
     gateway.shutdown().await;
 }

@@ -284,10 +284,10 @@ pub struct EvapodConfig {
     pub transport: TransportSettings,
     #[serde(rename = "site")]
     pub sites: Vec<SiteConfig>,
-    /// How long to wait before asking again when the gateway does not allow this agent's key. Without a
+    /// The longest pause before asking again when the gateway does not allow this agent's key. Without a
     /// value the agent ends. Who starts evapod decides that, not the file.
     #[serde(skip)]
-    pub ask_again_after: Option<Duration>,
+    pub keep_trying: Option<Duration>,
 }
 
 /// How many requests of one visitor address may be under way at once, WebSockets included. Each has a

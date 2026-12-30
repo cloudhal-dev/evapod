@@ -101,13 +101,13 @@ after each restart first. A Mac that sleeps serves nobody.
 
 ## When the gateway does not allow an agent any more
 
-After `evapod gateway revoke`, `evapod run` in a terminal ends and says why. The services go on: they ask the gateway again every
-five minutes, and `evapod status` says what is wrong. There are two ways back.
+After `evapod gateway revoke`, `evapod run` in a terminal ends and says why. The services go on: they ask the gateway again,
+soon at first and then every five minutes, and `evapod status` says what is wrong. There are two ways back.
 
 - **The owner of the gateway allows the same key again,** with an `[[agent]]` section in `gateway.toml` and `sudo systemctl reload
   evapod-gateway`. Then the agent is back within five minutes, or at once if you restart its service.
 - **The owner makes a new code.** It works with a new folder, because the agent gets a new key. On Linux, stop the service, put the old folder
-  aside and join. The certificate and its CAA record stay as they are if you copy `acme`:
+  aside and join:
 
   ```bash
   sudo systemctl stop evapod-agent@my-agent && sudo mv /var/lib/evapod/my-agent /var/lib/evapod/my-agent-old
@@ -117,17 +117,26 @@ five minutes, and `evapod status` says what is wrong. There are two ways back.
   sudo -u evapod evapod join - http://127.0.0.1:3000 /var/lib/evapod/my-agent
   ```
 
+  If evapod had ordered the certificate, copy `acme`. Then the certificate and its CAA record stay as they are:
+
   ```bash
   sudo cp -a /var/lib/evapod/my-agent-old/acme /var/lib/evapod/my-agent/
   ```
 
-  If you had changed the rules in `agent.toml`, copy them too. Then start the service:
+  Whatever you had changed in `agent.toml`, such as rules, the bandwidth or a certificate of your own, change it in the new one too.
+  `secret_key_file` and `[connector.gateway]` stay as `evapod join` has written them. Then start the service:
 
   ```bash
   sudo systemctl start evapod-agent@my-agent
   ```
 
+  On a Mac it is the same in the folder that the service uses. Stop it with
+  `sudo launchctl bootout system/io.github.cloudhal-dev.evapod`, and start it as above.
+
   For [`evapod share`](../README.md#showing-a-page-for-an-hour) it is the same: move its folder away and use the new code.
+
+If the network of the agent blocks UDP, and it is started after it was revoked, it cannot tell the reason: the relay lets nobody
+through who has no rights, so all it sees is that nothing answers.
 
 If the folder was stolen, do not copy `acme`: see [below](#what-to-keep-a-copy-of).
 

@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Often enough for somebody who gives a right back, and seldom enough for the log and the gateway.
-const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
 
 /// A tunnel with your own gateway (early development, not for use).
 #[derive(Parser)]
@@ -65,7 +65,7 @@ enum Command {
     },
     /// On your machine: serve the sites in the configuration
     Run {
-        /// When the gateway does not allow this agent any more, ask again every five minutes instead of ending. For services.
+        /// When the gateway does not allow this agent any more, go on asking instead of ending: soon at first, then every five minutes. For services.
         /// It changes nothing for the engine cloudflare
         #[arg(long)]
         keep_trying: bool,
@@ -196,7 +196,7 @@ fn main() -> anyhow::Result<()> {
         } => {
             let mut config: AgentConfig = config::load(&config)?;
             if keep_trying && let ConnectorConfig::Evapod(config) = &mut config.connector {
-                config.ask_again_after = Some(ASK_AGAIN);
+                config.keep_trying = Some(LONGEST_PAUSE);
             }
             runtime()?.block_on(run(config, std::future::pending()))?;
         }
