@@ -2715,7 +2715,8 @@ async fn an_agent_that_stops_during_a_change_still_takes_visitors() {
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
         let visit = lab.visit(address, SITE, get_from(SITE));
-        let visit = timeout(Duration::from_secs(2), visit).await;
+        // Without an answer it would wait until the agent has gone.
+        let visit = timeout(PATIENCE, visit).await;
         assert_eq!(visit.expect("nobody answers").unwrap().0, StatusCode::OK);
         until_agent_says(&lab, |report| report.leaves_after == Some(1)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2835,7 +2836,8 @@ async fn a_file_that_does_not_answer_stops_nobody() {
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(1) {
         let visit = lab.visit(address, SITE, get_from(SITE));
-        let visit = timeout(Duration::from_secs(2), visit).await;
+        // Without an answer it would wait for the file.
+        let visit = timeout(PATIENCE, visit).await;
         assert_eq!(visit.expect("nobody answers").unwrap().0, StatusCode::OK);
     }
     agent.stop.at_once();
