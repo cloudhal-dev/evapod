@@ -1,7 +1,8 @@
 # RFC 0001: evapod
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
-  connector means for the rules and for the promise. Nothing is released.
+  connector means for the rules and for the promise. **Section 14 is proposed** and not built.
+  Nothing is released.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -102,7 +103,7 @@ what it does to other uploads stayed unclear, so [Cubic stays the default](../in
 
 The gateway gives each new visitor to the next connection of the agent's **newest run**. An older run is used
 only when the newest one takes nobody, because an agent that was killed looks alive until its timeout. The run
-number is part of the registration.
+number is part of the registration. A run that is leaving comes after all others (section 14, proposed).
 
 ### 4. Names, keys and joining
 
@@ -193,6 +194,7 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | Connections to the relay per key | 4 |
 | Open files | raised at the start as far as the system lets us, and a warning when that is too few |
 | Time until a silent peer counts as gone | 10 s |
+| Requests under way when an agent stops | up to 30 s, then they are cut (section 14, proposed) |
 
 The total is new. In the spike memory is bounded only per visitor, and 4,096 stalled ones could take about
 10 GB (spike §3). With a total, a paused video no longer has to be cut off after two minutes. Nobody can see how
@@ -247,7 +249,7 @@ The usual tools do not know iroh's advisories (spike §7). So:
 
 The application protocol name carries the version. A gateway speaks its own version and the one before it for
 at least six months, so a gateway can always be updated first. Until the first release, versions change
-without that promise.
+without that promise. The change in section 14 keeps it all the same, so that it is tried once before it counts.
 
 ### 12. A page for an hour
 
@@ -299,6 +301,81 @@ certificates are signed the way authorities sign them today. That does not weake
 pretend to be somebody, an attacker needs the quantum computer at the moment of the connection. iroh plans
 other identities for its version 2, and Let's Encrypt plans post-quantum certificates for 2027. evapod follows
 when they are there.
+
+### 14. An agent that stops
+
+*Proposed on 2026-12-30.* Until now an agent that stops cuts every download and upload under way, also when another agent stands by
+and takes the new visitors. So somebody notices every update of evapod. This section is about the `evapod` connector: `cloudflared` has a
+way of its own, and evapod waits for it already.
+
+1. On `SIGTERM` or Ctrl-C, `evapod run` tells the gateway: **I am leaving**.
+2. The gateway notes that for the whole run, whichever connection it hears it on. From then on this run comes last for new visitors: first the
+   newest run that is not leaving, then the other ones. So another agent that stands by gets them at once. After it has
+   opened a stream for a visitor the gateway looks again, and takes the next agent if this one has begun to leave.
+3. The agent finishes what is under way and says goodbye to its visitors, so that they come back on a new connection.
+4. It ends when nothing is under way, but not within a second of the gateway's confirmation, because a visitor may still be on the way to it. At the
+   latest it ends 30 seconds after the signal. What is left then is cut, and the log says how many requests
+   that were. When it has no connection to the gateway any more, it ends at once, because nothing can be finished.
+
+**The only agent goes on taking visitors while it leaves.** Otherwise a restart would take the site away for up to 30 seconds because one
+person has a large download, and that would be worse than today. The price: somebody with a slow download or upload, by accident or on purpose, makes such
+a restart take the whole 30 seconds, and whoever came last is cut at the end, as today.
+
+**What is under way:**
+
+- A request, until the gateway has confirmed the last byte of its answer. When the agent has only written it, much can still be waiting on
+  a slow line. The gateway passes on what it has, also when the agent is gone by then.
+- A new visitor, until the first answer. Browsers do not always try again when a new connection closes without one. This has its limit in the
+  time for the TLS handshake and 5 seconds after it, because browsers also open connections that they do not use.
+- A goodbye, until it is over: for HTTP/2 one round trip, and at most 5 seconds.
+- **Not** a WebSocket, and not a stream of events that a browser's `EventSource` has asked for (`GET` with `Accept: text/event-stream`). They have
+  no end to wait for, so one open page would make every stop take 30 seconds. When nothing else is left on a connection, the agent ends them. Browsers
+  open such a stream again by themselves, and a page with a WebSocket has to be able to. Other answers without an end do count, such as a
+  camera's picture.
+
+**The goodbye.** HTTP/2 has one, and no request gets lost by it if the agent waits for its end. HTTP/1.1 can only say it together with an answer that has not begun. A quiet
+connection is just closed, and a request that a browser sends in that very moment is lost, as with every web server that closes quiet connections. That moment is as
+long as one round trip to the visitor.
+
+**What ends without waiting:**
+
+- **`evapod share`.** Whoever presses Ctrl-C there wants the page to be gone.
+- **A key without rights.** Revoking cuts a leaving agent as fast as any other. Its connections stay in the list of the key and count among the 16. When a
+  place is needed, those of a leaving run go first, also for an older run. That is the one exception to section 4.
+- **A second signal,** for somebody who does not want to wait.
+
+An agent that leaves makes no new connections to the gateway, also when the names of its key change, and orders no certificates. Leaving cannot be
+taken back: the same key comes back as a new run. `evapod status` shows it on both sides, and does not end with an error because of it.
+
+**The protocol becomes `evapod/4`.** The change is small: the agent keeps its half of the stream open on which it has registered. When it ends that
+half, it is leaving, and the gateway ends its own to confirm. There is no new message to read, and it can happen only once.
+Whenever an agent gives up a connection for another reason, it resets that half instead, and the gateway never takes a reset or a lost
+connection for leaving. Anything else that an agent sends there, or on another stream, closes its connection.
+
+Both sides also speak `evapod/3` for as long as section 11 says, and take the newer one when both know it. An agent of that version stops as it does today, and a newer
+agent does the same when its gateway only knows that version. So it does not matter which one is updated first.
+
+The agent waits 2 seconds at most for the confirmation, within the 30. There is no setting for the time. The service files and the examples
+for containers already allow 45 seconds. **Without them it can be too short:** `docker stop` gives 10 seconds on its own. Then the agent is killed, and the gateway
+notices that only after 10 more.
+
+What this does not solve:
+
+- **A gateway that stops** still cuts everybody. It has nobody to pass them to.
+- **An update by starting a second agent first, over the relay.** There only the agent that connected last gets anything, so the older one
+  loses its visitors before it is told to stop.
+- **Standing by needs a certificate** (section 5). A visitor who is sent to an agent without one gets an error, as today.
+- **A machine that shuts down** stops the web server too, and nothing says which one goes first.
+
+Other ways we looked at:
+
+- **A message of its own on a second stream.** It needs a limit, a parser and an answer for more than one, and says nothing more.
+- **No message; the agent allows no more streams.** QUIC cannot take back what was allowed before, and the gateway could not tell it from a slow agent.
+- **No new visitors for the only agent either.** It would come to an end sooner. But then a restart takes the site away for as long as the
+  slowest download.
+
+It is done when a test shows, with delay on the line, that a long download, an upload and a slow HTTP/2 visitor get everything while new visitors go to
+the other agent.
 
 ## Order of work
 
