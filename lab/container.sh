@@ -33,7 +33,7 @@ docker network create --ipv6 "$NAME" >/dev/null || exit 1
 mkdir -m 700 "$RUN/gateway"
 cat > "$RUN/gateway/gateway.toml" <<END
 listen = "[::]:443"
-quic_listen = "0.0.0.0:443"
+quic_listen = "[::]:443"
 redirect_listen = "[::]:80"
 secret_key_file = "gateway.key"
 

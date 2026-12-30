@@ -11,7 +11,7 @@ mod stream;
 
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     str::FromStr,
     sync::Arc,
@@ -196,20 +196,28 @@ impl Endpoint {
         Ok(Self(builder.bind().await?))
     }
 
-    /// For a gateway.
+    /// For a gateway. `[::]` means every address, over IPv4 too, as it does for TCP.
     pub async fn listening(
         key: SecretKey,
         address: SocketAddr,
         relay: Option<Relay<'_>>,
         settings: &TransportSettings,
     ) -> anyhow::Result<Self> {
-        let endpoint = builder(key, relay, settings, MAX_AGENT_STREAMS)?
+        let mut builder = builder(key, relay, settings, MAX_AGENT_STREAMS)?
             .alpns(vec![wire::ALPN.to_vec()])
             .clear_ip_transports()
-            .bind_addr(address)?
+            .bind_addr(address)?;
+        let mut addresses = address.to_string();
+        // iroh opens a socket for IPv6 that takes nothing else, so IPv4 needs one of its own.
+        if address.ip() == Ipv6Addr::UNSPECIFIED {
+            let ipv4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, address.port()));
+            builder = builder.bind_addr(ipv4)?;
+            addresses = format!("{address} and {ipv4}");
+        }
+        let endpoint = builder
             .bind()
             .await
-            .with_context(|| format!("cannot listen on {address} (UDP)"))?;
+            .with_context(|| format!("cannot listen on {addresses} (UDP)"))?;
         Ok(Self(endpoint))
     }
 
@@ -505,6 +513,23 @@ mod tests {
         let agent = builder(SecretKey::generate(), None, &settings, 1).unwrap();
         let agent = agent.crypto_provider(Arc::new(classical));
         assert!(connect(agent).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn every_address_means_one_port_for_ipv4_and_ipv6_or_an_error() {
+        let settings = TransportSettings::default();
+        let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        let listen = || Endpoint::listening(SecretKey::generate(), address, None, &settings);
+        // Without IPv4 it would look healthy and lose every agent that comes that way.
+        let error = listen().await.unwrap_err().to_string();
+        let both = format!("cannot listen on [::]:{port} and 0.0.0.0:{port} (UDP)");
+        assert_eq!(error, both);
+        drop(taken);
+        let mut bound = listen().await.unwrap().bound_addresses();
+        bound.sort();
+        assert_eq!(bound, [(Ipv4Addr::UNSPECIFIED, port).into(), address]);
     }
 
     #[tokio::test]

@@ -158,7 +158,7 @@ impl Default for TransportSettings {
 pub struct GatewayConfig {
     /// Where visitors and agents that cannot use UDP connect (TCP).
     pub listen: SocketAddr,
-    /// Where agents connect (UDP).
+    /// Where agents connect (UDP). As for `listen`, `[::]` takes IPv4 too.
     pub quic_listen: SocketAddr,
     /// Where browsers arrive that ask for `http://`, usually port 80. They are sent to HTTPS. Without
     /// a value nobody listens there.
