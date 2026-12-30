@@ -143,9 +143,10 @@ version becomes the text of its release, where only whole addresses work as link
    release/sign.sh v0.1.0 ~/.ssh/evapod-release
    ```
 
-5. Read the draft, and publish it with the command that the script printed.
+5. Read the draft, and publish it with the command that the script printed. Afterwards nobody can exchange a file, we neither: "Immutable releases" is
+   switched on. A mistake needs a new version.
 6. That starts [`image.yml`](../.github/workflows/image.yml), which copies the container image from the release to `ghcr.io`. If it fails, run it
-   again; it builds nothing, and an old version that comes again does not take the place of a newer one. The first time, the package is private: make it public in its settings on GitHub.
+   again; it builds nothing, and an old version that comes again does not take the place of a newer one.
 7. Make the formula for Homebrew, and open a pull request with it in [homebrew-tap](https://github.com/cloudhal-dev/homebrew-tap). The script
    looks at our signature first:
 
@@ -215,15 +216,18 @@ The list has one key now, with the fingerprint `SHA256:OpOzzw9BfkpOr9CiBP2xY3yB0
 
 ## What the first releases have to show
 
-- The part of the workflow that makes the draft, and the one that copies the container image to `ghcr.io`, first run with 0.0.1, because only a tag and
-  a published release start them. Look at the first draft closely.
-- `cargo binstall` was tried with made-up releases on one machine (`release/try-binstall.sh`), so without GitHub's attestation, which exists only for a
-  real one. The names `evapod` and `evapod-core` on crates.io belong to nobody yet.
+0.0.1 went the whole way on 2026-12-30: the draft, the signature, publishing, the copy of the image, and the formula. Afterwards an AI agent installed it from
+GitHub as anybody would: with `install.sh` as root in containers with Debian 12 and Ubuntu 24.04 and without `sudo` on a Mac with Apple's processor, with Homebrew on that Mac,
+and as an image on a server with Intel's processor.
 
-Left before 0.1:
+Not tried yet:
 
-- A second key in `release/signers`, for the day on which the first one is lost.
-- "Immutable releases" in the settings of the repository. Then nobody can exchange the files of a published release.
+- Installing on Linux with an ARM processor and, from GitHub, on a Mac with Intel's. The programs themselves were started there: the first in the job
+  that built it, the second on a Mac with Apple's processor, which translates it.
+- `cargo binstall` with a real release. It was tried with made-up ones on one machine (`release/try-binstall.sh`), so without GitHub's attestation.
+  The names `evapod` and `evapod-core` on crates.io belong to nobody yet.
+
+Left before 0.1: a second key in `release/signers`, for the day on which the first one is lost.
 
 The programs for macOS are not notarized by Apple. A browser marks what it downloads, and macOS then refuses to
 start it. [RFC 0002](rfcs/0002-installing.md) has ways to install that do not go through a browser.

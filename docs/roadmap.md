@@ -11,7 +11,7 @@ not on a date. 0.1 comes when all of them are done. Until then there are version
 | 4. Certificates from a real authority | issued and renewed in its staging environment; the CAA record tested | done, and a real one issued as well ([results](internet-2026-12.md)) |
 | 5. `evapod share`, and the redirect on port 80 | a local port can be shown to somebody for an hour | done: both work over the internet, and a shared page opens only with its link ([results](internet-2026-12.md)) |
 | 6. The `cloudflare` connector | tested with the real `cloudflared` | done ([results](cloudflare-2026-12.md)) |
-| 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | our own review is done ([results](security-review-2026-12.md)); somebody else's is left. Releases can be [built, signed and checked](releasing.md) |
+| 7. Security review by somebody who did not write it, signed releases | no open finding of high or critical severity | our own review is done ([results](security-review-2026-12.md)); somebody else's is left. Releases are [built, signed and checked](releasing.md) since 0.0.1 |
 | 8. 0.1, the first release to depend on | steps 1 to 7 | |
 
 [What the two engines can do](engines.md) compares both area by area and ends with what is left before 0.1.
