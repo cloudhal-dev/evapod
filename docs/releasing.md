@@ -17,6 +17,37 @@ that comes from this repository.
 What neither prevents: a harmful change that we merge ourselves without noticing, and a new visitor who gets a
 false list of signers from a repository that was taken over.
 
+## Installing with one line
+
+`install.sh` is a file of each release. It fetches the archive for this machine, checks our signature with the key that is written in it,
+compares the file, and puts `evapod` into `/usr/local/bin`. If anything does not fit, it installs nothing. It does nothing else: no
+service, no change to your shell. **There is no release yet, so this does not work yet:**
+
+```bash
+curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/install.sh | sudo sh
+```
+
+Without `sudo`, into a folder of yours:
+
+```bash
+curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/install.sh | sh -s -- --to "$HOME/.local/bin"
+```
+
+`--version 0.1.0` takes that version; without it, evapod never goes back to an older one. The same line is also the update. It needs
+`curl` and `ssh-keygen` (the package `openssh-client` or `openssh-clients`), and on Linux 64 bits and glibc 2.31 or newer, so not Alpine.
+
+With `sudo` it refuses a folder that others than root can change, because they could then change a program that root runs. It says which
+folder that is. For `/usr/local/bin` it is so where Homebrew runs on a Mac with Intel's processor: leave out `sudo` there. It also refuses to replace a link, which is
+how Homebrew puts its programs there.
+
+**What it does not protect against:** somebody who has taken over our GitHub account.
+
+- They can change the script itself. You run it without having read it, with `sudo` even as root.
+- They can hand out an old release as the newest one. It has our signature, and perhaps a defect that is known by now. An evapod that is there
+  already is not replaced by it, but a first installation cannot know.
+
+To be safe from the first, fetch the archive and check it as below, with an evapod or a list of signers that you had before.
+
 ## Checking a release
 
 Put the file next to `SHA256SUMS` and `SHA256SUMS.sig` from the same release. If you have an evapod already:
@@ -112,7 +143,8 @@ A person makes it on their own machine, with a passphrase, and it never goes to 
 ssh-keygen -t ed25519 -f ~/.ssh/evapod-release -C evapod-release
 ```
 
-The public half goes into `release/signers` with a pull request, as one line, without the comment at its end:
+The public half goes into `release/signers` and into `SIGNERS` in `release/install.sh` with one pull request, as one line, without the comment at
+its end. The checks compare the two:
 
 ```text
 evapod namespaces="evapod-release" ssh-ed25519 AAAA...
