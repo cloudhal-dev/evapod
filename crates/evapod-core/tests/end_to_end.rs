@@ -164,9 +164,22 @@ fn no_panic_goes_unseen() {
     });
 }
 
+/// A test that fails shows what the gateway and the agent said. Some fail only on machines that nobody sits at.
+fn show_the_log_of_a_failure() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(format!(
+            "evapod_core=debug,{}",
+            transport::CONNECTION_EVENTS
+        ))
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
+}
+
 impl Lab {
     async fn new() -> Self {
         no_panic_goes_unseen();
+        show_the_log_of_a_failure();
         let dir = tempfile::tempdir().unwrap();
         write_certificates(dir.path(), &[SITE, "localhost"]);
         Self {
