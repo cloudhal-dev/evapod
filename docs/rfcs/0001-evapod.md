@@ -162,7 +162,8 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 
 ### 7. Requests
 
-- Rules are fixed at the start: a path prefix and an origin on `http://`. What no rule names is a 404.
+- A rule is a path prefix and an origin on `http://`. What no rule names is a 404. Rules come from the file only, and change only when
+  somebody asks for it (section 15).
 - **A path with a dot segment has no origin**, encoded or not. The rule would look at one path and
   the origin might open another. The review of the spike found this.
 - Headers that claim who the visitor is are removed and set again from what the gateway saw. With the `evapod`
@@ -382,6 +383,52 @@ Other ways we looked at:
 
 It is done when a test shows, with delay on the line, that a long download, an upload and a slow HTTP/2 visitor get everything while new visitors go to
 the other agent.
+
+### 15. Changing the configuration of a running agent
+
+*Proposed on 2026-12-30, for [issue 33](https://github.com/cloudhal-dev/evapod/issues/33). Not accepted and not built yet.*
+
+Today a changed path needs a restart. That cuts every WebSocket, for a change that often concerns nobody who is connected.
+
+**`SIGHUP` makes `evapod run` read its file again,** as the gateway does already. `systemctl reload` sends it.
+
+| What has changed in the file | What happens |
+|---|---|
+| The rules of a site | The next request goes by the new ones, also on a connection that is open. Requests under way and WebSockets go on with the old ones. Nobody is cut |
+| A site is new or gone, or its certificate comes from somewhere else | The agent connects to the gateway again with the new sites. The old connections leave as in section 14: requests get up to 30 seconds, and WebSockets are cut |
+| Certificate files have new contents | The same. So a renewed certificate no longer needs a restart |
+| Anything else: the gateway, the key, limits, the connector | Nothing. The log names what needs a restart |
+
+With `cloudflare`, the first two rows both work like the first one: the names are in the DNS at Cloudflare, and `cloudflared` need not know.
+
+**All or nothing.** The whole file is read and checked before anything changes, with the certificates it names. With a mistake in it, the agent
+goes on as before. The log says what is wrong, and so does `evapod status`, until a good file was read.
+
+**A site that is gone** is not served any more: the gateway sends nobody, and its certificate is not renewed. The certificate and its key
+stay in the folder, because a name that comes back should not need another order.
+
+**A new command, `evapod check <file>`,** reads the file of an agent or a gateway in the same way, says what is wrong and changes nothing. A signal has no
+answer, so without this `systemctl reload` would report success for a file that was refused. The service files call it before they send the signal.
+
+**`SIGHUP` in a terminal still ends the agent.** A terminal sends it when somebody closes the window, and nobody expects a page to stay public after
+that. So it means "read again" only when standard input is not a terminal.
+
+**The limits** of section 8 hold for both sets of connections together, and there is one pool of memory. A second change that comes while connections of the one before still
+leave waits until they are gone, 35 seconds at most. So there are never more than two sets, and with 8 connections or fewer in the file both fit into the 16 of a key. With
+more, the gateway makes room by closing connections that leave, as in section 14.
+
+What this does not solve: names still need the gateway's permission, and a new one its DNS record. An older gateway does not know what leaving is, so it sends new
+visitors to the newer connections anyway, but what is under way on the old ones is cut.
+
+Other ways we looked at:
+
+- **Watching the file.** An editor saves half-finished files, and a change should happen when a person wants it.
+- **A command that talks to the running agent.** The status socket only answers questions. If it could change things, whoever reaches it could too.
+- **Always connecting again.** Simpler, with one way instead of two, but it cuts WebSockets for a changed path.
+- **A message to the gateway with the new names.** It would need a new version of the protocol. Connecting again needs none.
+
+It is done when tests show that a request under way finishes while the rules change, that a WebSocket stays open then, that a file with a mistake changes nothing, and
+that a new site is served and a removed one is not.
 
 ## Order of work
 
