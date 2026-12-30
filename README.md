@@ -34,8 +34,14 @@ On Linux (64 bits, glibc 2.31 or newer) and on a Mac. It checks our signature be
 curl -fsSL https://github.com/cloudhal-dev/evapod/releases/latest/download/install.sh | sudo sh
 ```
 
+On a Mac with Homebrew you can take this instead. Homebrew compares the file, but does not look at our signature:
+
+```bash
+brew install cloudhal-dev/tap/evapod
+```
+
 You need it on the server and on your own machine. [Releasing](docs/releasing.md#installing-with-one-line) says how to install without
-`sudo`, what this line does not protect against, and how to check an archive by hand. There is also a [container image](docs/container.md).
+`sudo`, what the first line does not protect against, and how to check an archive by hand. There is also a [container image](docs/container.md).
 
 ## Setting up a site
 
