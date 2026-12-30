@@ -68,6 +68,9 @@ const BLOCKED_UDP: &str = "https://github.com/cloudhal-dev/evapod#networks-that-
 /// For a log filter. The relay's client calls it an error when a connection that has done its work is closed.
 pub const HARMLESS_ERRORS: &str = "iroh::socket::transports::relay=off";
 
+/// For a log: when connections begin and end, and each change of their way.
+pub const CONNECTION_EVENTS: &str = "iroh::_events=debug";
+
 /// X25519 and ML-KEM-768 together (RFC 10024). Who records a connection today cannot read it with a
 /// quantum computer later, and it is never weaker than X25519 alone.
 pub const POST_QUANTUM: NamedGroup = NamedGroup::X25519MLKEM768;
