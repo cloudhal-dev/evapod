@@ -2103,9 +2103,9 @@ async fn the_gateway_passes_on_what_it_has_when_the_agent_is_gone() {
     agent.until(Status::Connected).await;
     let address = gateway.visitor_address();
     // Without room in the kernel it waits in the gateway. With large packets, as inside one machine, the kernel would
-    // give it room for everything.
+    // give it room for everything. macOS takes no more than 512 here.
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket2::SockRef::from(&socket).set_tcp_mss(1000).unwrap();
+    socket2::SockRef::from(&socket).set_tcp_mss(500).unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
     let tcp = socket.connect(address).await.unwrap();
     let mut visitor = lab.handshake_over(tcp, SITE, "http/1.1").await.unwrap();
@@ -2174,9 +2174,18 @@ async fn the_only_agent_takes_visitors_while_it_leaves_and_ends_after_30_seconds
     agent.ended().await;
     let took = start.elapsed().as_secs_f64();
     assert!((29.0..35.0).contains(&took), "{took} s");
-    let (received, end) = read_on(&mut stuck).await;
-    assert!(end.is_err(), "a cut must not look like a normal end");
-    assert!(received < LARGE, "{received} bytes");
+    let read = read_on(&mut stuck);
+    let read = if cfg!(target_os = "macos") {
+        // With plain sockets on a Mac, about half of those who were just reading never heard that the other side had
+        // cut them off. On Linux everybody did, also a Mac that reads from there.
+        timeout(Duration::from_secs(5), read).await.ok()
+    } else {
+        Some(read.await)
+    };
+    if let Some((received, end)) = read {
+        assert!(end.is_err(), "a cut must not look like a normal end");
+        assert!(received < LARGE, "{received} bytes");
+    }
     gateway.shutdown().await;
 }
 
