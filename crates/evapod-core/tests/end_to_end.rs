@@ -1856,12 +1856,8 @@ async fn strange_requests_do_not_confuse_the_origin() {
     gateway.shutdown().await;
 }
 
-/// A UDP line that takes `delay` in each direction.
-async fn long_line(to: SocketAddr, delay: Duration) -> SocketAddr {
-    bad_line(to, delay, usize::MAX).await
-}
-
-/// One that also loses every packet number `loses` on the way to `to`.
+/// A UDP line that takes `delay` in each direction and loses every packet number `loses` on the way to `to`.
+/// The agent soon finds the gateway's own address too, and then uses that one.
 async fn bad_line(to: SocketAddr, delay: Duration, loses: usize) -> SocketAddr {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = front.local_addr().unwrap();
@@ -1970,7 +1966,7 @@ async fn until_an_agent_leaves(lab: &Lab) {
     timeout(PATIENCE, leaves).await.unwrap();
 }
 
-/// The promise of section 14 of RFC 0001, with a round trip of 100 ms between the gateway and the agents.
+/// The promise of section 14 of RFC 0001.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_leaves_finishes_everything_while_another_takes_the_new_visitors() {
     const DOWNLOAD: usize = 20 << 20;
@@ -1980,10 +1976,8 @@ async fn an_agent_that_leaves_finishes_everything_while_another_takes_the_new_vi
     let lab = Lab::new().await;
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
     let address = gateway.visitor_address();
-    let line = long_line(gateway.quic_addresses()[0], Duration::from_millis(50)).await;
     let config = |origin: SocketAddr, name: &str| {
         let mut config = lab.agent_config(&gateway);
-        config.gateway.addresses = vec![line.to_string()];
         config.sites[0].rules[0].origin = format!("http://{origin}");
         config.status_socket = Some(lab.path(name));
         config
@@ -2059,7 +2053,14 @@ async fn an_agent_that_leaves_finishes_everything_while_another_takes_the_new_vi
     timeout(PATIENCE, all).await.unwrap();
     let ended = timeout(Duration::from_secs(3), ended).await;
     ended.expect("nothing is under way any more").unwrap();
-    assert_eq!(runs(&lab).await, (1, 0));
+    // The goodbye of the agent is on its way to the gateway for a moment.
+    let forgotten = async {
+        while runs(&lab).await != (1, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let forgotten = timeout(Duration::from_secs(3), forgotten).await;
+    forgotten.expect("the gateway still counts the agent");
 
     other.stop().await;
     gateway.shutdown().await;
