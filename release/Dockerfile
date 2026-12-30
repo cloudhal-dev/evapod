@@ -10,11 +10,10 @@ ARG TARGETARCH VERSION COMMIT
 LABEL org.opencontainers.image.title="evapod" \
       org.opencontainers.image.description="Your own web server on a public host name, without opening a port" \
       org.opencontainers.image.source="https://github.com/cloudhal-dev/evapod" \
-      org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.revision="$COMMIT"
 COPY $TARGETARCH/evapod /usr/local/bin/evapod
-COPY $TARGETARCH/LICENSE $TARGETARCH/THIRD-PARTY-LICENSES /usr/share/doc/evapod/
+COPY $TARGETARCH/LICENSE $TARGETARCH/THIRD-PARTY-LICENSES $TARGETARCH/COPYRIGHT-library.html IMAGE-SOURCES /usr/share/doc/evapod/
 # A new volume takes over who owns this folder.
 COPY --chown=65532:65532 --chmod=700 data /var/lib/evapod
 ENV NO_COLOR=1

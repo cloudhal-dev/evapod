@@ -29,7 +29,8 @@ configuration files and the protocol between agent and gateway can change with e
   again](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#changing-the-configuration) without a restart, and [finishes what is under
   way](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#stopping-an-agent) when it is stopped. `evapod check` looks for mistakes in a configuration first.
 - `evapod share`: a local port under a secret link, for a few hours.
-- [A container image](https://github.com/cloudhal-dev/evapod/blob/main/docs/container.md) for both processors, without a shell and without root.
+- [A container image](https://github.com/cloudhal-dev/evapod/blob/main/docs/container.md) for both processors, without a shell and without root. It also holds
+  packages of Debian 13 under their own licences; [where their source is](https://github.com/cloudhal-dev/evapod/blob/main/release/IMAGE-SOURCES).
 
 **What we know does not work well**
 
@@ -38,5 +39,8 @@ configuration files and the protocol between agent and gateway can change with e
 - An agent that reaches the gateway in two ways can rarely lose one of its four connections for ten seconds ([79](https://github.com/cloudhal-dev/evapod/issues/79)). A visitor on that
   connection is cut; the agent connects again by itself.
 - A gateway on a Mac does not always tell a visitor at once that it was cut off ([80](https://github.com/cloudhal-dev/evapod/issues/80)). Run the gateway on Linux.
+- 16 addresses that keep their connections open can take all the places a gateway has for visitors ([57](https://github.com/cloudhal-dev/evapod/issues/57)).
+- When a gateway is killed or loses its power, its agents need about 11 seconds to notice ([53](https://github.com/cloudhal-dev/evapod/issues/53)).
+- Not tried or not finished: visitors over IPv6 from the internet, and [a week without a pause](https://github.com/cloudhal-dev/evapod/issues/42).
 - `evapod status` on a gateway sometimes says `way not known` about a connection that works ([70](https://github.com/cloudhal-dev/evapod/issues/70)).
-- Apple has not checked the programs for macOS. What a browser downloads does not start there; `install.sh` and Homebrew work.
+- Apple has not checked the programs for macOS. What a browser downloads does not start there; what `install.sh` fetches does.

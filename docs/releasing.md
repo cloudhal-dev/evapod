@@ -11,7 +11,7 @@ How a release of evapod comes about, and how anybody can check one. The
 | **GitHub's attestation** for each file | built by the workflow in this repository, from this commit | GitHub, for that workflow only |
 
 Somebody who takes over the GitHub account can build something and attach it to a release. Without the key they
-cannot sign it, and every evapod that is installed already refuses it. Somebody who steals the key has no build
+cannot sign it, and `evapod verify` and `install.sh` refuse it. Somebody who steals the key has no build
 that comes from this repository.
 
 What neither prevents: a harmful change that we merge ourselves without noticing, and a new visitor who gets a
@@ -109,7 +109,7 @@ accepts it, and a later one, a minor version, takes it out. The protocol has its
 its own for at least six months (RFC 0001, section 11), so update the gateway first.
 
 There is no calendar. 0.1 comes when nothing is left in its milestone but the release itself, a version 0.0.x when there is something to try and people who did not
-write it have found no reason against it. A high or critical security defect is repaired in a release within 72 hours, also before 0.1.
+write it have found no reason against it. For a high or critical security defect we aim at 72 hours, also before 0.1.
 Only the newest one gets repairs.
 
 [CHANGELOG.md](../CHANGELOG.md) is written by hand, in words for people who use evapod, with the change itself. The section of a

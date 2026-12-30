@@ -1,0 +1,10 @@
+This image holds evapod under the Apache License 2.0, and unchanged packages of Debian 13 under their own licences. Among them are
+glibc (LGPL-2.1 or later), libgcc from GCC 14 (GPL-3 with the GCC Runtime Library Exception) and the certificates of Mozilla (MPL-2.0).
+
+/var/lib/dpkg/status.d       which packages, with their versions and the names of their sources
+/usr/share/doc/*/copyright   their licences; the full texts are in /usr/share/common-licenses
+/usr/share/doc/evapod        the licences of evapod and of what is linked into it
+
+Debian keeps the source of every version: https://snapshot.debian.org/package/<source>/<version>/
+For example https://snapshot.debian.org/package/glibc/2.41-12+deb13u6/
+If you do not get it there, open an issue at https://github.com/cloudhal-dev/evapod/issues and we send it to you.

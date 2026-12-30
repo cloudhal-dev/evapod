@@ -2,7 +2,7 @@
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
   connector means for the rules and for the promise. Section 14 was accepted on 2026-12-30
-  and is built, and so was section 15. Nothing is released.
+  and is built, and so was section 15.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary

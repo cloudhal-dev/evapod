@@ -13,6 +13,7 @@ commit=$(git rev-parse HEAD)
 umask 022
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
+cp release/IMAGE-SOURCES "$context/"
 mkdir "$context/data" "$context/amd64" "$context/arm64"
 tar -xzf "dist/evapod-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$context/amd64" --strip-components 1
 tar -xzf "dist/evapod-$version-aarch64-unknown-linux-gnu.tar.gz" -C "$context/arm64" --strip-components 1

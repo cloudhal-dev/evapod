@@ -7,6 +7,9 @@ The image is `ghcr.io/cloudhal-dev/evapod`. `0.0.1` is one version and never cha
 the early ones, and each of them can need a hand. For the same reason there is no `latest`. It holds evapod on Debian's C library, without a shell and without OpenSSL. It does not hold
 `cloudflared`: for the engine `cloudflare`, use the service.
 
+Debian's packages in it are unchanged and have their own licences, among them LGPL, GPL-3 with GCC's exception, and MPL. The image names
+each package, and [`IMAGE-SOURCES`](../release/IMAGE-SOURCES) says where its source is.
+
 ## The gateway
 
 Make a folder `gateway` with `gateway.toml` from the [README](../README.md#setting-up-a-site) in it, and next to it a file `compose.yaml`.

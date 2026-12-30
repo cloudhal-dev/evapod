@@ -42,7 +42,11 @@ You need it on the server and on your own machine. [Releasing](docs/releasing.md
 We have done this once ourselves over the internet, with a real certificate from Let's Encrypt and a real browser
 ([results](docs/internet-2026-12.md)). Nobody else has tried it yet.
 
-**On the server**, a file `gateway.toml`:
+**Before you begin:** everybody can open this site, and there is no login in front of it. The certificate makes the name public, and
+strangers' programs come within seconds and ask for files such as `.env`. Do not put a development server there. Your web server sees all
+visitors come from `127.0.0.1`, so nothing on it may be open only because somebody comes from the same machine.
+
+**On the server**, a file `gateway.toml`. Its firewall, and the one of its provider, must let in 443 over TCP and UDP, and 80 over TCP:
 
 ```toml
 listen = "0.0.0.0:443"           # visitors, TCP
@@ -56,17 +60,19 @@ addresses = ["gateway.example.com:443"]
 ```
 
 ```bash
-evapod keygen gateway.key
+sudo evapod keygen gateway.key
 ```
 
+On Linux only root may use ports below 1024, so here it is `sudo`. The [service](docs/service.md) does without:
+
 ```bash
-evapod gateway gateway.toml
+sudo evapod gateway gateway.toml
 ```
 
-In a second terminal, as the same user, make a code. It works once and for ten minutes:
+In a second terminal, in the same folder, make a code. It works once and for ten minutes:
 
 ```bash
-evapod gateway invite gateway.toml app.example.com
+sudo evapod gateway invite gateway.toml app.example.com
 ```
 
 Point `app.example.com` to the server in your DNS. Do not open the name before that: your own network may then
@@ -87,7 +93,8 @@ Others can see the commands that you run.
 
 The agent gets a certificate from [Let's Encrypt](https://letsencrypt.org) and renews it by itself. It makes an
 account there, without your name or e-mail address, and accepts [their terms](https://letsencrypt.org/repository/)
-for you. It orders only when the name leads to it, because failed orders count against limits.
+for you. It waits until the name leads to it, because failed orders count against limits. If it cannot see that for
+ten minutes, it tries all the same, and then once a day.
 
 Ctrl-C stops them, and neither starts again with the machine. [Running for good](docs/service.md) has services for Linux and the Mac, so that your sites come
 back when a machine restarts, and says what to keep a copy of. [In containers](docs/container.md) says how it goes with Docker.
@@ -293,4 +300,4 @@ two more that type the commands of a person. Some scripts in `lab/` need macOS, 
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE). evapod does not belong to Cloudflare, Let's Encrypt or the makers of iroh, and none of them has a part in it.

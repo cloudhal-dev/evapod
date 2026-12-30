@@ -3,6 +3,9 @@
 What it takes so that your sites come back by themselves when a machine restarts, and so that you can set up a lost machine
 again. In the guide in the [README](../README.md#setting-up-a-site), evapod ends with the terminal.
 
+`install.sh` has put the program into `/usr/local/bin` already; then leave out the line that does it here. It does not bring the files in
+`service/`. They are in the [archive of the release](releasing.md#checking-a-release), so fetch and unpack that one, and type the commands in its folder.
+
 ## The gateway, on Linux with systemd
 
 Stop the gateway in your terminal. Put the program where the service looks for it, and make a user that can do nothing else:
