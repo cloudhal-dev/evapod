@@ -5,6 +5,15 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 
 ## Unreleased
 
+- **An address without a port is an error now**, under `join.addresses` of a gateway and `addresses` of an agent. Before, `evapod check` said
+  nothing, and only a line in the log of the agent did. If `evapod check` names one, add the port, such as `gateway.example.com:443`.
+- A mistake in a configuration is reported with its line and the name of the field.
+- `evapod gateway invite` says what is wrong with a name. It takes no address such as `https://app.example.com/` any more, for which it made a code that
+  nobody could use.
+- `evapod gateway revoke` takes the right of an agent that joined also while `gateway.toml` has a mistake in it.
+- `evapod status` shows how evapod is doing also while its file has a mistake.
+- A log that goes to a file has no codes for colours. `EVAPOD_LOG` is as before, and `NO_COLOR` turns them off in a terminal.
+
 ## 0.0.1 (2026-12-30)
 
 The first release. **It is for trying evapod, not for a site that somebody depends on.** We have attacked it ourselves

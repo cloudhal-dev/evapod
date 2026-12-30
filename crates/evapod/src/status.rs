@@ -55,7 +55,10 @@ pub struct Expected {
 
 /// An error when nothing answers or when something needs a person, so that a script can tell.
 pub async fn show(file: &Path, as_json: bool, expected: Expected) -> anyhow::Result<()> {
-    let config = config::load_either(file)?;
+    let config = match config::load_either(file) {
+        Ok(config) => config,
+        Err(error) => return show_all_the_same(file, as_json, expected, error).await,
+    };
     let (socket, secret) = match &config {
         Config::Gateway(config) => (&config.status_socket, &config.secret_key_file),
         Config::Agent(config) => match &config.connector {
@@ -79,25 +82,57 @@ pub async fn show(file: &Path, as_json: bool, expected: Expected) -> anyhow::Res
         problems.extend(wrong);
         names = Some(text);
     }
+    tell(&report, &problems, names, as_json)
+}
+
+/// Most mistakes are made in a file that a running evapod has read before. It still works, and whoever asks has to know
+/// that as well as the mistake.
+async fn show_all_the_same(
+    file: &Path,
+    as_json: bool,
+    expected: Expected,
+    mistake: anyhow::Error,
+) -> anyhow::Result<()> {
+    let left = config::remains(file);
+    let socket = match (&left.status_socket, &left.secret_file) {
+        (Some(socket), _) => socket.clone(),
+        (None, Some(secret)) => status::socket(None, secret),
+        (None, None) => return Err(mistake),
+    };
+    let Ok(report) = status::ask(&socket).await else {
+        return Err(mistake);
+    };
+    let domain = left.share_domain.as_deref();
+    let mut problems = problems(&report, domain, expected.standby, now());
+    let what = format!(
+        "evapod is running, but could not start again with its file: {mistake:#}. What the DNS says was not looked at"
+    );
+    problems.insert(0, Problem { about: None, what });
+    tell(&report, &problems, None, as_json)
+}
+
+/// `names` says where the names lead.
+fn tell(
+    report: &Report,
+    problems: &[Problem],
+    names: Option<String>,
+    as_json: bool,
+) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
     let written = if as_json {
-        let problems = &problems;
-        let told = Told {
-            report: &report,
-            problems,
-        };
+        let told = Told { report, problems };
         writeln!(out, "{}", escaped(&serde_json::to_string_pretty(&told)?))
     } else {
         write!(
             out,
             "{}{}",
-            in_words(&report, now()),
+            in_words(report, now()),
             names.unwrap_or_default()
         )
     };
     written.or_else(crate::stdout_error)?;
     if !problems.is_empty() {
-        bail!(list(&problems));
+        bail!(list(problems));
     }
     Ok(())
 }

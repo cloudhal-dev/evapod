@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::{
-    config::{AllowedAgent, GatewayConfig, IngressConfig, LETS_ENCRYPT_STAGING, TransportSettings},
+    config::{
+        AllowedAgent, GatewayConfig, IngressConfig, LETS_ENCRYPT_STAGING, TransportSettings,
+        has_port,
+    },
     files,
     gateway::AllowList,
     ingress::Ingress,
@@ -88,7 +91,33 @@ impl FromStr for Code {
 
 /// Makes a code for these host names. The gateway does not have to run yet.
 pub fn invite(config: &GatewayConfig, hostnames: Vec<String>) -> anyhow::Result<Code> {
+    hostnames.iter().try_for_each(|name| is_host_name(name))?;
     invite_with(config, SecretKey::generate(), hostnames)
+}
+
+/// People also paste the address from their browser.
+fn is_host_name(text: &str) -> anyhow::Result<()> {
+    // Not repeated: before the @ there can be a password.
+    ensure!(
+        !text.contains('@'),
+        "an address with an @ is not a host name, such as app.example.com"
+    );
+    let schemes = ["https://", "http://"];
+    let name = schemes.iter().find_map(|scheme| text.strip_prefix(scheme));
+    let name = name.unwrap_or(text).split(['/', ':', '?', '#']).next();
+    let name = name
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_name = DnsName::try_from(name.as_str()).is_ok();
+    if is_name && text == name {
+        return Ok(());
+    }
+    ensure!(
+        is_name && name.contains('.'),
+        "{text:?} is not a host name, such as app.example.com"
+    );
+    bail!("{text:?} is not only a host name in lower case; name it as {name}")
 }
 
 /// Makes a code for `evapod share`, with a new random name below the gateway's `share_domain`.
@@ -106,8 +135,8 @@ pub fn invite_to_share(config: &GatewayConfig) -> anyhow::Result<Code> {
     ensure!(
         [domain, &hostname]
             .iter()
-            .all(|name| { !name.ends_with('.') && DnsName::try_from(name.as_str()).is_ok() }),
-        "the share_domain {domain:?} is not a host name"
+            .all(|name| is_host_name(name).is_ok()),
+        "the share_domain {domain:?} is not a host name in lower case"
     );
     invite_with(config, key, vec![hostname])
 }
@@ -125,6 +154,7 @@ fn invite_with(
     let state = State::open(&join.state_dir)?;
     let mut agents = config.agents.clone();
     agents.extend(state.load()?.agents);
+    AllowList::new(&agents)?;
     agents.push(AllowedAgent {
         key: key.public(),
         hostnames: hostnames.clone(),
@@ -191,6 +221,14 @@ pub async fn set_up(
     relay_ca_file: Option<&Path>,
 ) -> anyhow::Result<Vec<String>> {
     let code: Code = code.parse()?;
+    ensure!(
+        code.details
+            .addresses
+            .iter()
+            .all(|address| has_port(address)),
+        "the gateway's file has an address without a port under `join.addresses`. Its owner has to correct that and \
+         make a new code"
+    );
     // Everything that can be wrong here is found before the code is used up.
     Ingress::new(&[IngressConfig {
         path: "/".into(),
@@ -302,6 +340,23 @@ mod tests {
         let mut code = code();
         code.details.hostnames = vec!["a.example\u{1b}[2J".into()];
         assert!(code.to_string().parse::<Code>().is_err());
+    }
+
+    /// The agent could not read the file that it writes with this.
+    #[tokio::test]
+    async fn a_code_with_an_address_without_a_port_names_who_has_to_correct_it() {
+        let mut code = code();
+        code.details.addresses.push("gateway.example.com".into());
+        let folder = tempfile::tempdir().unwrap();
+        let new = folder.path().join("agent");
+        let code = code.to_string();
+        let result = set_up(&code, "http://127.0.0.1:1", &new, None).await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("join.addresses") && error.contains("new code"),
+            "{error}"
+        );
+        assert!(!new.exists());
     }
 
     #[test]
