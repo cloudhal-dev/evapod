@@ -86,8 +86,9 @@ nobody has to believe GitHub about them. For macOS we do not promise that.
 With 0.1 evapod goes there as well, so that nobody else can offer something under this name. **Nothing is there yet.**
 
 `cargo binstall evapod` (cargo-binstall 1.31 or newer) fetches the archive of the release and wants both proofs: our signature for that
-archive, and GitHub's attestation. It builds nothing and takes nothing from others when one of them is missing. 1.30 checks only
-our signature, and older ones refuse to install it. It warns about our key because it is of the kind Ed25519, as OpenSSH makes them; that is no sign of a false file.
+archive, and GitHub's attestation that the file comes from our repository. If one of them is missing it fails: it builds nothing and takes nothing from
+others, unless you say so with `--strategies` or `--skip-signatures`. 1.30 checks only our signature, 1.4 to 1.29 refuse to install it,
+**and still older ones check nothing.** It warns about our key because it is of the kind Ed25519, as OpenSSH makes them; that is no sign of a false file.
 
 `cargo install evapod --locked` builds it on your machine. **What it builds does not carry our signature.**
 
@@ -160,7 +161,7 @@ version becomes the text of its release, where only whole addresses work as link
    cargo publish --workspace --locked --dry-run
    ```
 
-   Then make a token on [crates.io](https://crates.io/settings/tokens) that ends the same day and may only do `publish-update` for `evapod` and
+   Then make a token on [crates.io](https://crates.io/settings/tokens) that ends tomorrow (one that ends today has ended already) and may only do `publish-update` for `evapod` and
    `evapod-core`; the first time it needs `publish-new`. The account needs an e-mail address that was confirmed. No workflow gets a token.
 
    ```bash
@@ -175,7 +176,7 @@ version becomes the text of its release, where only whole addresses work as link
    cargo logout
    ```
 
-   Take the token back on the same page. If it stops after `evapod-core`, go on with `cargo publish -p evapod --locked`. Then try
+   Take the token back on the same page at once. If it stops after `evapod-core`, go on with `cargo publish -p evapod --locked`. Then try
    `cargo binstall evapod` on a machine that has none.
 
 ## The key

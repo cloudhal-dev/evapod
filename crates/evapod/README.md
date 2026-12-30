@@ -11,7 +11,7 @@ server of yours, or Cloudflare, and you can move from one to the other.
 signature](https://github.com/cloudhal-dev/evapod/blob/main/docs/releasing.md#checking-a-release) with a key that you had before.
 
 With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) 1.31 or newer you get the same program as from the release. It checks our signature and
-GitHub's proof of where the file was built:
+GitHub's proof that the file comes from our repository:
 
 ```bash
 cargo binstall evapod

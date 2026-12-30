@@ -16,5 +16,5 @@ description: Prepares a release of evapod up to the point where a person has to 
 5. The workflow makes a draft. Check: four archives, the image, `install.sh` and `SHA256SUMS`, the text, and each archive starts on its system.
 6. **The maintainer signs** with `release/sign.sh`, in their own terminal, and publishes. Never open the private key and never ask for the
    passphrase.
-7. **The maintainer publishes on crates.io** too, by hand, with a token that ends the same day. Never ask for the token, and never publish there yourself.
+7. **The maintainer publishes on crates.io** too, by hand, with a token that they take back at once. Never ask for the token, and never publish there yourself.
 8. Afterwards: install it as a new user would, `evapod verify` a file, and update what `docs/` says about versions.

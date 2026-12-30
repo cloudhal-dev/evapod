@@ -67,11 +67,11 @@ crates.io does not allow a package that only holds a name. So the **real** progr
 
 - `evapod`, and `evapod-core` because `evapod` needs it. Its first line says that it is a part of evapod and promises nothing to others who
   build on it.
-- A person publishes, by hand, after the release is signed, with a token that ends the same day. **This does not protect against somebody
+- A person publishes, by hand, after the release is signed, with a token that is taken back the same day. **This does not protect against somebody
   who takes over the GitHub account:** crates.io knows people only by their GitHub login. It only keeps a workflow that was changed
   unnoticed from publishing by itself. So `cargo install` stays weaker than the archive, and the page says that.
-- `cargo binstall evapod` fetches our archive instead of building, and there our key does protect: it can check an SSH signature and GitHub's
-  attestation together. It wants a signature for each archive, in a form of its own, so `release/sign.sh` has to make those too.
+- `cargo binstall evapod` fetches our archive instead of building, and it can check an SSH signature and GitHub's attestation together. That
+  protects against a false archive on GitHub, but not against a false package on crates.io, because the package says which key is ours. It wants a signature for each archive, in a form of its own, so `release/sign.sh` has to make those too.
 - A version can be withdrawn, but stays there. A whole package can be deleted within 72 hours, and later only when hardly anybody uses
   it. Then the name is free again for anybody.
 

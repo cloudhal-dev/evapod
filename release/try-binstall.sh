@@ -83,6 +83,6 @@ echo x >> "$archive"; refuses "a changed archive" key "signature does not match"
 fresh; sign "$archive" stranger; refuses "the signature of a stranger" key "different SSH key"
 fresh; sign "$archive" ours evapod-release; refuses "our signature for another purpose" key "namespace"
 fresh; rm "$archive.sig"; refuses "an archive without a signature" key "\.sig.*404"
-pack "evapod-0.0.0-older-$target"; sign "$archive" ours; refuses "an old archive under a new name" key "evapod"
-rm "$archive"; refuses "no archive for this machine, and it builds none" key "evapod"
+pack "evapod-0.0.0-older-$target"; sign "$archive" ours; refuses "an old archive under a new name" key "bin file .* not found"
+rm "$archive"; refuses "no archive for this machine, and it builds none" key "fallback to cargo-install is disabled"
 exit $failed
