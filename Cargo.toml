@@ -24,7 +24,7 @@ http-body-util = "0.1.5"
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1.13", features = ["client", "http1", "http2", "server"] }
-hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "service", "tokio"] }
 hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1", "ring"] }
 instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "time", "x509-parser"] }
 # Pinned exactly: iroh is being hardened quickly, an update is a reviewed change.
