@@ -17,14 +17,16 @@ case $MODE in
 esac
 sleep 2
 echo "mode: $MODE"; grep -o 'the way to the gateway.*' "$RUN/agent.log"
+failed=0
+try() { lab "$@" || { echo "FAILED  $*"; failed=1; }; }
 for version in h1 h2; do
-  lab headers $VIA_TUNNEL $version
-  lab download $VIA_TUNNEL $version "$SIZE" check
-  lab upload $VIA_TUNNEL $version "$SIZE" check
-  lab sse $VIA_TUNNEL $version 100 50
-  lab parallel $VIA_TUNNEL $version 200 2000
+  try headers $VIA_TUNNEL $version
+  try download $VIA_TUNNEL $version "$SIZE" check
+  try upload $VIA_TUNNEL $version "$SIZE" check
+  try sse $VIA_TUNNEL $version 100 50
+  try parallel $VIA_TUNNEL $version 200 2000
 done
-lab websocket $VIA_TUNNEL 100
+try websocket $VIA_TUNNEL 100
 for stalled in 1 50; do
   echo "memory before: gateway $(memory_kb $GATEWAY_PID) KB, agent $(memory_kb $AGENT_PID) KB"
   lab stall $VIA_TUNNEL $stalled 10 & client=$!
@@ -34,6 +36,8 @@ for stalled in 1 50; do
     [ "$g" -gt $peak_gateway ] && peak_gateway=$g; [ "$a" -gt $peak_agent ] && peak_agent=$a
     sleep 0.5
   done
+  wait $client || { echo "FAILED  stall $stalled"; failed=1; }
   echo "memory at most with $stalled stalled visitors: gateway $peak_gateway KB, agent $peak_agent KB"
 done
 grep -o 'the way to the gateway.*' "$RUN/agent.log" | sort | uniq -c
+exit $failed
