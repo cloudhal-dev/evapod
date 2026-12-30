@@ -110,7 +110,7 @@ pub struct Stay {
 #[derive(Debug, Clone, Copy, Default)]
 struct Now {
     has_asked: bool,
-    /// Requests whose answer the server is still taking from us.
+    /// Requests that we or the origin are still busy with.
     open: usize,
     /// Requests whose answer has not been written to its end. The end can wait for the visitor.
     requests: usize,
@@ -247,25 +247,19 @@ impl Stay {
         confirmed.await;
     }
 
-    /// `is_stream` is for a stream of events.
-    pub fn asks(self: &Arc<Self>, is_stream: bool) -> Request {
+    /// A request begins. The first is for whoever answers it, and the second for its [`Answer`].
+    pub fn asks(self: &Arc<Self>) -> (Request, Unwritten) {
         self.change(|now| {
             now.has_asked = true;
-            match is_stream {
-                true => now.streams += 1,
-                false => {
-                    now.open += 1;
-                    now.requests += 1;
-                }
-            }
+            now.open += 1;
+            now.requests += 1;
         });
-        Request {
+        let (stay, is_stream) = (self.clone(), false);
+        let unwritten = Unwritten {
+            stay: self.clone(),
             is_stream,
-            unwritten: Arc::new(Unwritten {
-                stay: self.clone(),
-                is_stream,
-            }),
-        }
+        };
+        (Request { stay, is_stream }, unwritten)
     }
 }
 
@@ -276,16 +270,33 @@ impl Drop for Stay {
     }
 }
 
-/// One request, until the server has taken the whole answer.
+/// One request, until its answer is there or its origin has sent all of it. What waits for the visitor then does
+/// not keep the connection.
 #[derive(Debug)]
 pub struct Request {
+    stay: Arc<Stay>,
     is_stream: bool,
-    unwritten: Arc<Unwritten>,
+}
+
+impl Request {
+    pub fn stay(&self) -> &Arc<Stay> {
+        &self.stay
+    }
+
+    /// The answer is a stream of events.
+    pub fn becomes_stream(&mut self) {
+        if !std::mem::replace(&mut self.is_stream, true) {
+            self.stay.change(|now| {
+                now.open -= 1;
+                now.streams += 1;
+            });
+        }
+    }
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.unwritten.stay.change(|now| match self.is_stream {
+        self.stay.change(|now| match self.is_stream {
             true => now.streams -= 1,
             false => now.open -= 1,
         });
@@ -294,9 +305,18 @@ impl Drop for Request {
 
 /// The same request, until its answer is written.
 #[derive(Debug)]
-struct Unwritten {
+pub struct Unwritten {
     stay: Arc<Stay>,
     is_stream: bool,
+}
+
+impl Unwritten {
+    /// The answer is a stream of events.
+    pub fn becomes_stream(&mut self) {
+        if !std::mem::replace(&mut self.is_stream, true) {
+            self.stay.change(|now| now.requests -= 1);
+        }
+    }
 }
 
 impl Drop for Unwritten {
@@ -311,18 +331,18 @@ impl Drop for Unwritten {
 /// takes a piece before the visitor has room for it.
 pub struct Answer<B> {
     body: B,
-    request: Request,
+    unwritten: Arc<Unwritten>,
     end: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
     has_ended: bool,
 }
 
 impl<B> Answer<B> {
-    pub fn new(body: B, request: Request) -> Self {
-        let end = request.unwritten.stay.end_of_streams.clone();
-        let end = request.is_stream.then(|| Box::pin(end.cancelled_owned()));
+    pub fn new(body: B, unwritten: Unwritten) -> Self {
+        let end = unwritten.stay.end_of_streams.clone();
+        let end = unwritten.is_stream.then(|| Box::pin(end.cancelled_owned()));
         Self {
             body,
-            request,
+            unwritten: Arc::new(unwritten),
             end,
             has_ended: false,
         }
@@ -346,7 +366,7 @@ impl<B: Body<Data = Bytes> + Unpin> Body for Answer<B> {
             self.has_ended = true;
             return Poll::Ready(None);
         }
-        let unwritten = self.request.unwritten.clone();
+        let unwritten = self.unwritten.clone();
         let frame = Pin::new(&mut self.body).poll_frame(context);
         let hold = |bytes| Bytes::from_owner(Piece(bytes, unwritten));
         frame.map(|frame| frame.map(|frame| frame.map(|frame| frame.map_data(hold))))
@@ -473,7 +493,7 @@ mod tests {
         assert_eq!(takes(stay.said_goodbye()).await, 5);
         let request = async {
             sleep(Duration::from_secs(3)).await;
-            let request = stay.asks(false);
+            let request = stay.asks();
             sleep(Duration::from_secs(60)).await;
             drop(request);
         };
@@ -494,7 +514,7 @@ mod tests {
         };
         let ask = async {
             sleep(Duration::from_secs(22)).await;
-            drop(asks.asks(false));
+            drop(asks.asks());
         };
         let at = |stay: Arc<Stay>, handshake: u64| async move {
             stay.sent_away(start + Duration::from_secs(handshake)).await;
@@ -510,8 +530,7 @@ mod tests {
     async fn a_visitor_that_does_not_read_the_end_of_an_answer_is_idle_until_the_agent_leaves() {
         let leaving = Leaving::default();
         let stay = leaving.arrives();
-        let request = stay.asks(false);
-        let unwritten = request.unwritten.clone();
+        let (request, unwritten) = stay.asks();
         drop(request);
         assert_eq!(takes(stay.idle()).await, 120);
         assert_eq!(takes(stay.said_goodbye()).await, 5);
@@ -537,7 +556,9 @@ mod tests {
         };
         leaving.begin();
         let stay = leaving.arrives();
-        let (request, stream) = (stay.asks(false), stay.asks(true));
+        let (request, mut stream) = (stay.asks(), stay.asks());
+        stream.0.becomes_stream();
+        stream.1.becomes_stream();
         assert_eq!(leaving.under_way(), counts(1, 1, 0));
         assert!(!stay.end_of_streams.is_cancelled());
         drop(request);
@@ -557,7 +578,7 @@ mod tests {
         let leaving = Leaving::default();
         leaving.begin();
         let stay = leaving.arrives();
-        let request = stay.asks(false);
+        let request = stay.asks();
         stay.switches();
         drop(request);
         stay.ends(std::future::pending()).await;
@@ -569,7 +590,7 @@ mod tests {
     async fn a_connection_counts_until_the_gateway_has_confirmed_its_end() {
         let leaving = Leaving::default();
         let stay = leaving.arrives();
-        drop(stay.asks(false));
+        drop(stay.asks());
         let ends = async {
             stay.ends(sleep(Duration::from_secs(4))).await;
             drop(stay);

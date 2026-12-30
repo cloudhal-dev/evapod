@@ -31,7 +31,7 @@ runs out. [Section 5 of the RFC](rfcs/0001-evapod.md) says how a CAA record help
 | Stopping an agent | [lets the requests under way finish](service.md#stopping-an-agent), for up to 30 seconds | lets them finish for up to 30 seconds |
 | UDP is blocked | needs `[relay]` at the gateway, then TCP on port 443 | changes to TCP on port 7844 by itself |
 
-A second agent of evapod that stands by, with the same key on one machine (`lab/standby.sh`, a new visitor every 20 ms):
+A second agent of evapod that stands by, with the same key on one machine and without a relay (`lab/standby.sh`, a new visitor every 20 ms):
 
 | What happens to the agent that serves | New visitors wait |
 |---|---|
@@ -40,7 +40,8 @@ A second agent of evapod that stands by, with the same key on one machine (`lab/
 | it is killed | 11.1 seconds |
 | its network goes silent | 12.0 seconds |
 
-So this is good for updates. After a crash the gateway takes ten seconds to notice, and sends visitors to the dead agent until
+So this is good for updates, but only when the gateway has no `[relay]`: with one, [downloads from the older agent can stop
+moving](service.md#stopping-an-agent). After a crash the gateway takes ten seconds to notice, and sends visitors to the dead agent until
 then. Two agents with one key on two machines were not tried over a real network, and over the relay only the last one that
 connected gets anything. Each also needs a certificate, and only the one that serves can order it.
 

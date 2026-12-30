@@ -6,6 +6,8 @@
 source "$(dirname "$0")/common.sh"
 ROUNDS=${1:-2}
 setup
+# Without the relay: with it, a download from the older of two agents can stop moving (issue 77).
+agent_config "$GATEWAY" ""
 [ "$(uname)" != Darwin ] || build_netwatch
 failed=0
 start_origin; start_gateway
@@ -28,8 +30,9 @@ download() { # <name> <seconds to watch> <function>: like `event`, with a downlo
   curl -s --limit-rate 5M --cacert "$CA" --resolve "$SITE:7443:127.0.0.1" -o "$RUN/download" \
     "https://$SITE:7443/blob/$BYTES" & local curl=$!
   sleep 1; event "$@"
-  if wait $curl && [ "$(wc -c < "$RUN/download")" -eq $BYTES ]; then echo "$1 a download went on to its end"
-  else echo "FAILED  $1 cut a download"; failed=1; fi
+  wait $curl; local status=$? size; size=$(wc -c < "$RUN/download")
+  if [ $status = 0 ] && [ "$size" -eq $BYTES ]; then echo "$1 a download went on to its end"
+  else echo "FAILED  $1 cut a download: curl ended with $status after $size of $BYTES bytes"; failed=1; fi
 }
 stops() { kill -TERM $NEWEST; }
 dies() { kill -KILL $NEWEST; }

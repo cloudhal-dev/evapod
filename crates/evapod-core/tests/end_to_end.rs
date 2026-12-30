@@ -150,7 +150,11 @@ async fn origin() -> SocketAddr {
                 if request.uri().path() == "/public/events" {
                     let first = futures_util::stream::iter([Ok(Frame::data("data: 1\n\n".into()))]);
                     let events = first.chain(futures_util::stream::pending());
-                    return Ok(http::Response::new(BodyExt::boxed(StreamBody::new(events))));
+                    let response = http::Response::builder()
+                        .header("content-type", "text/event-stream; charset=utf-8");
+                    return Ok(response
+                        .body(BodyExt::boxed(StreamBody::new(events)))
+                        .unwrap());
                 }
                 if request.uri().path() == "/public/count" {
                     let body = request.into_body().collect().await;
@@ -1991,7 +1995,8 @@ async fn an_agent_that_leaves_finishes_everything_while_another_takes_the_new_vi
     agent.until(Status::Connected).await;
     assert_eq!(runs(&lab).await, (2, 0));
 
-    let request = format!("GET /public/sized/{DOWNLOAD} HTTP/1.1\r\n");
+    // It asks as if for events, but the answer is none.
+    let request = format!("GET /public/sized/{DOWNLOAD} HTTP/1.1\r\naccept: text/event-stream\r\n");
     let (mut download, start) = begin(&lab, address, &request).await;
     let mut upload = lab.handshake(address, SITE).await.unwrap();
     let request =

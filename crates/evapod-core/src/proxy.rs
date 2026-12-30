@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use http::{
-    Method, Request, Response, StatusCode, Version,
+    HeaderMap, Method, Request, Response, StatusCode, Version,
     header::{ACCEPT, CONTENT_TYPE},
     uri::Scheme,
 };
@@ -45,7 +45,7 @@ use crate::{
     headers,
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
-    leaving::{Answer, Leaving, Stay, Watched},
+    leaving::{self, Answer, Leaving, Stay, Watched},
     limits::{ConnectionCap, Place, WaitingRoom},
     link::{Shared, Visit, tell_nobody},
     origin,
@@ -134,6 +134,8 @@ where
 {
     let mut connection = pin!(connection);
     tokio::select! {
+        // Its own turn first, because a request may have arrived already.
+        biased;
         served = connection.as_mut() => return served.map_err(Into::into),
         () = stay.idle() => {}
         () = stay.sent_away(since) => {}
@@ -151,12 +153,18 @@ where
 }
 
 /// Whether a browser's `EventSource` asks for a stream of events. It has no end, and the browser asks again when
-/// it is cut.
+/// it is cut. Others may ask with the same header for something that has an end, so the answer has to say it too.
 fn is_for_events<B>(request: &Request<B>) -> bool {
     let accepts = request.headers().get(ACCEPT);
     let accepts = accepts.and_then(|accepts| accepts.to_str().ok());
     request.method() == Method::GET
         && accepts.is_some_and(|accepts| accepts.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn is_of_events(headers: &HeaderMap) -> bool {
+    let kind = headers.get(CONTENT_TYPE).map(|kind| kind.as_bytes());
+    let kind = kind.and_then(|kind| kind.split(|byte| *byte == b';').next());
+    kind.is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
 }
 
 #[derive(Debug, Default)]
@@ -262,9 +270,12 @@ impl Proxy {
         let since = Instant::now();
         let service = service_fn(|request| {
             let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.site.clone());
-            let (stay, asked) = (stay.clone(), stay.asks(is_for_events(&request)));
+            let (asked, mut unwritten) = stay.asks();
             async move {
-                let mut response = proxy.answer(request, &visitor, &site, Some(&stay)).await;
+                let mut response = proxy.answer(request, &visitor, &site, Some(asked)).await;
+                if response.extensions_mut().remove::<Events>().is_some() {
+                    unwritten.becomes_stream();
+                }
                 if response.extensions_mut().remove::<Own>().is_some() {
                     let refusal = visitor.refused();
                     response = response.map(|body| {
@@ -275,7 +286,7 @@ impl Proxy {
                         body.boxed()
                     });
                 }
-                Ok::<_, Infallible>(response.map(|body| Answer::new(body, asked)))
+                Ok::<_, Infallible>(response.map(|body| Answer::new(body, unwritten)))
             }
         });
         let io = TokioIo::new(Watched::new(tls, stay.clone()));
@@ -359,7 +370,7 @@ impl Proxy {
         mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
-        stay: Option<&Arc<Stay>>,
+        open: Option<leaving::Request>,
     ) -> Response<Body> {
         // A browser may reuse an HTTP/2 connection for another name on the same certificate. That
         // name can have another agent, so 421 sends it to a connection of its own.
@@ -385,7 +396,7 @@ impl Proxy {
             debug!(address = %visitor.address(), "refused a request: too many are under way");
             return message(StatusCode::SERVICE_UNAVAILABLE);
         };
-        match self.forward(request, visitor, site, stay, place).await {
+        match self.forward(request, visitor, site, open, place).await {
             Ok(Some(response)) => response,
             Ok(None) => message(StatusCode::NOT_FOUND),
             Err(error) => {
@@ -404,7 +415,7 @@ impl Proxy {
         mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
-        stay: Option<&Arc<Stay>>,
+        mut open: Option<leaving::Request>,
         place: Place,
     ) -> anyhow::Result<Option<Response<Body>>> {
         let path = request
@@ -420,6 +431,7 @@ impl Proxy {
             .path_and_query(path)
             .build()?;
 
+        let wants_events = is_for_events(&request);
         let websocket = headers::wants_websocket(request.headers());
         let visitor_side = websocket.then(|| hyper::upgrade::on(&mut request));
         if !visitor.is_request() {
@@ -467,7 +479,7 @@ impl Proxy {
         if switched {
             let visitor_side = visitor_side.context("the origin switched protocols unasked")?;
             let origin_side = hyper::upgrade::on(&mut response);
-            let (visitor, stay) = (visitor.clone(), stay.cloned());
+            let (visitor, stay) = (visitor.clone(), open.map(|open| open.stay().clone()));
             if let Some(stay) = &stay {
                 stay.switches();
             }
@@ -499,11 +511,17 @@ impl Proxy {
         }
         headers::rewrite_response(response.headers_mut(), false);
         *response.version_mut() = Version::default();
+        if wants_events && is_of_events(response.headers()) {
+            response.extensions_mut().insert(Events);
+            if let Some(open) = &mut open {
+                open.becomes_stream();
+            }
+        }
         Ok(Some(response.map(|body| {
             if body.is_end_stream() {
                 body.boxed()
             } else {
-                Passing::answer(visitor.clone(), body, (connection, place)).boxed()
+                Passing::answer(visitor.clone(), body, (connection, place, open)).boxed()
             }
         })))
     }
@@ -536,6 +554,10 @@ fn is_from_visitor(error: &anyhow::Error) -> bool {
     let error = error.downcast_ref::<hyper::Error>();
     error.is_some_and(hyper::Error::is_user)
 }
+
+/// Marks an answer that is a stream of events.
+#[derive(Clone)]
+struct Events;
 
 /// Marks an answer that does not come from the origin.
 #[derive(Clone)]
@@ -670,6 +692,38 @@ mod tests {
         assert!(!request(Method::POST, "text/event-stream"));
     }
 
+    #[test]
+    fn an_answer_says_that_it_is_a_stream_of_events() {
+        let answer = |kind: &'static str| {
+            is_of_events(&HeaderMap::from_iter([(
+                CONTENT_TYPE,
+                kind.parse().unwrap(),
+            )]))
+        };
+        assert!(answer("text/event-stream"));
+        assert!(answer("Text/Event-Stream ; charset=utf-8"));
+        assert!(!answer("application/json"));
+        assert!(!is_of_events(&HeaderMap::new()));
+    }
+
+    /// Both can be there at the same moment. The visitor would have to ask again, and not every one does.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_has_arrived_is_answered_before_the_goodbye() {
+        let request = b"GET / HTTP/1.1\r\nhost: a.example\r\n\r\n";
+        // Without an order between the two, half of these would fail.
+        for _ in 0..20 {
+            let (mut tls, _served, leaving) = visit("http/1.1", 1 << 20).await;
+            tls.write_all(request).await.unwrap();
+            assert_ne!(tls.read(&mut [0; 4096]).await.unwrap(), 0);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tls.write_all(request).await.unwrap();
+            leaving.begin();
+            let mut answer = Vec::new();
+            tls.read_to_end(&mut answer).await.unwrap();
+            assert!(answer.starts_with(b"HTTP/1.1 "), "{answer:?}");
+        }
+    }
+
     /// Everybody has a limited number of places, but nobody may keep them for nothing.
     #[tokio::test(start_paused = true)]
     async fn a_visitor_that_asks_nothing_has_to_go() {
@@ -692,6 +746,31 @@ mod tests {
                 "{protocol} {bytes:?}: {stayed:?}"
             );
         }
+    }
+
+    /// It has got the head of the answer, and answers every sign of life.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_leaves_no_room_for_its_answer_has_to_go() {
+        let (tls, _served, _) = visit("h2", 1 << 20).await;
+        let (mut client, connection) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(0)
+                .handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+        let start = Instant::now();
+        let connection = tokio::spawn(connection);
+        let request = Request::get("https://a.example/").body(Empty::<Bytes>::new());
+        let answer = client.send_request(request.unwrap()).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        let ended = timeout(Duration::from_secs(3600), connection).await;
+        ended.expect("it stays").unwrap().ok();
+        let stayed = start.elapsed();
+        assert!(
+            stayed <= IDLE + GOODBYE + Duration::from_secs(1),
+            "{stayed:?}"
+        );
+        drop(answer);
     }
 
     /// The time stands still while anybody works, so this is a connection that ends at once.

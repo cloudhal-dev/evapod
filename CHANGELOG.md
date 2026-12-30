@@ -8,6 +8,7 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
 - An agent that is stopped finishes the requests under way first, for 30 seconds at most, and tells the gateway, which sends new visitors to
   another agent if there is one. [What it waits for](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#stopping-an-agent). So `evapod run`
   can take longer to end; a second Ctrl-C ends it at once. The gateway needs this version too.
+- A command ends within two seconds of its last word when no DNS server answers. Before, it could take 20 seconds.
 - `evapod run --keep-trying`, for services: an agent that the gateway does not allow any more goes on asking, at last every five
   minutes, instead of being started again every ten seconds. The message says [how it comes
   back](https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#when-the-gateway-does-not-allow-an-agent-any-more).

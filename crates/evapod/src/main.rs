@@ -181,14 +181,14 @@ fn main() -> anyhow::Result<()> {
     match command {
         Command::Gateway(GatewayArguments { command, config }) => match (command, config) {
             (Some(command), _) => change_gateway(command)?,
-            (None, Some(config)) => runtime()?.block_on(gateway(&config))?,
+            (None, Some(config)) => finish(gateway(&config))?,
             (None, None) => unreachable!("clap asks for one of them"),
         },
         Command::Join {
             code,
             origin,
             folder,
-        } => runtime()?.block_on(join(&typed(code)?, &origin, &folder))?,
+        } => finish(join(&typed(code)?, &origin, &folder))?,
         Command::Run {
             keep_trying,
             config,
@@ -197,7 +197,7 @@ fn main() -> anyhow::Result<()> {
             if keep_trying && let ConnectorConfig::Evapod(config) = &mut config.connector {
                 config.keep_trying = Some(LONGEST_PAUSE);
             }
-            runtime()?.block_on(run(config))?;
+            finish(run(config))?;
         }
         Command::Share {
             what,
@@ -207,7 +207,7 @@ fn main() -> anyhow::Result<()> {
             hours,
         } => {
             let code = code.map(typed).transpose()?;
-            runtime()?.block_on(share::share(&what, code.as_deref(), folder, public, hours))?;
+            finish(share::share(&what, code.as_deref(), folder, public, hours))?;
         }
         Command::Status {
             json,
@@ -216,7 +216,7 @@ fn main() -> anyhow::Result<()> {
             config,
         } => {
             let expected = status::Expected { no_dns, standby };
-            runtime()?.block_on(status::show(&config, json, expected))?;
+            finish(status::show(&config, json, expected))?;
         }
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
         Command::Guard {
@@ -353,6 +353,15 @@ async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs `work` to its end. What it leaves behind gets a moment to stop and no more: the system can take 20 seconds
+/// for a name when no DNS server answers, and dropping the runtime would wait for that.
+fn finish<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let runtime = runtime()?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -471,5 +480,25 @@ impl Signals {
         #[cfg(not(unix))]
         signal::ctrl_c().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_ends_although_the_system_still_looks_for_a_name() {
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let ended = finish(async {
+            tokio::task::spawn_blocking(move || waits.recv_timeout(Duration::from_secs(20)));
+            // It has to run already, because one that waits is just dropped.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        });
+        ended.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(go_on);
     }
 }
