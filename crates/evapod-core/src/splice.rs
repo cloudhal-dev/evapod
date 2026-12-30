@@ -24,8 +24,13 @@ pub const CHUNK: usize = 64 * 1024;
 /// Who takes the next piece within this time keeps up. Without it, every fast upload would count as
 /// waiting between two pieces.
 pub const KEEPS_UP: Duration = Duration::from_millis(20);
-/// How long the visitor may keep its half open after the agent has finished.
-const LINGER: Duration = Duration::from_secs(5);
+/// How long the visitor may keep its half open after the agent has finished and everything is written. The kernel
+/// can still have a few megabytes for a slow one.
+const LINGER: Duration = Duration::from_secs(60);
+
+/// How much a visitor may send that nobody takes any more. It is enough for saying what has arrived, and an
+/// upload that was cut off does not go on for nothing.
+const IGNORED: usize = 4 * CHUNK;
 
 /// Where the data of one visitor waits.
 pub struct Room<'a> {
@@ -88,10 +93,23 @@ pub async fn splice(
                 };
                 match written {
                     Ok(()) => {}
-                    // The agent answered without reading everything, for example with a 413. The
-                    // answer may still be on its way down.
-                    Err(WriteError::Stopped) => return Ok(()),
-                    Err(error) => return Err(error.into()),
+                    // The agent answered without reading everything, for example with a 413. Or it has gone.
+                    // What it sent before may still wait here for a slow visitor, and whether that is all of
+                    // it shows on the way down.
+                    Err(WriteError::Stopped | WriteError::Ended(_)) => {
+                        // Closing a socket with unread bytes sends a reset, and then the kernel throws away
+                        // what it still has for the visitor.
+                        let mut ignored = 0;
+                        while ignored < IGNORED {
+                            buffer.clear();
+                            buffer.reserve(CHUNK);
+                            match from_visitor.read_buf(&mut buffer).await? {
+                                0 => break,
+                                length => ignored += length,
+                            }
+                        }
+                        return Ok(());
+                    }
                 }
             }
             send.finish()?;
@@ -119,7 +137,7 @@ pub async fn splice(
                     .await??;
             }
             to_visitor.shutdown().await.or_else(ignore_closed)?;
-            anyhow::Ok(())
+            anyhow::Ok(SockRef::from(to_visitor.as_ref()).send_buffer_size())
         };
         tokio::pin!(up, down);
         let mut up_done = false;
@@ -130,10 +148,15 @@ pub async fn splice(
                     Err(error) => break Err(error),
                 },
                 result = &mut down => {
-                    if result.is_ok() && !up_done {
-                        let _ = timeout(LINGER, up).await;
+                    let kernel = match result {
+                        Ok(kernel) => kernel,
+                        Err(error) => break Err(error),
+                    };
+                    if up_done || timeout(KEEPS_UP, up.as_mut()).await.is_ok() {
+                        break Ok(());
                     }
-                    break result;
+                    let lingers = timeout(LINGER, up);
+                    break room.wait_for(lingers, 0, kernel, Duration::MAX, "").await.map(drop);
                 }
             }
         }

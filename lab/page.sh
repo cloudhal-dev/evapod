@@ -21,7 +21,11 @@ expect() { # <what> <wanted> <got>
 evapod() { "$BIN/evapod" "$@"; }
 port=${ORIGIN##*:}
 home=$RUN/home; mkdir "$home"
-share() { HOME=$home ${WRAPPER:-} "$BIN/evapod" share "$@" > "$RUN/share.out" 2>"$RUN/share.err" & SHARE_PID=$!; }
+share() {
+  # Emptied here, because the shell in the background may do it only after `wait_for` has read the text of the run before.
+  : > "$RUN/share.out"; : > "$RUN/share.err"
+  HOME=$home ${WRAPPER:-} "$BIN/evapod" share "$@" > "$RUN/share.out" 2>"$RUN/share.err" & SHARE_PID=$!
+}
 
 HOME=$home evapod share $port 2>/dev/null; expect "without a code the first time" 1 $?
 code=$(evapod gateway invite "$RUN/gateway.toml" --share 2>/dev/null)

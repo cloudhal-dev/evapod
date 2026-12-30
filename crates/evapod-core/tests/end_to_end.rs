@@ -26,31 +26,31 @@ use evapod_core::{
         GatewayConfig, GatewayRelayConfig, IngressConfig, JoinConfig, LimitsConfig, SiteConfig,
         TransportSettings,
     },
-    connector::Status,
+    connector::{Status, Stop},
     gateway::Gateway,
     join, keys,
     link::{LinkKey, Shared},
     state::State,
     status::{self, AgentReport, Report},
-    transport::{self, Endpoint, PeerKey, RelayUrl, Way},
+    transport::{self, Closed, Connection, Endpoint, PeerKey, RelayUrl, Way},
     wire,
 };
+use futures_util::StreamExt;
 use http::{Request, StatusCode};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::watch,
     task::JoinHandle,
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use tokio_util::sync::CancellationToken;
 
 const SITE: &str = "app.example.com";
 /// More than every buffer between the origin and a visitor can hold.
@@ -66,7 +66,7 @@ struct Lab {
 
 struct RunningAgent {
     status: watch::Receiver<Status>,
-    stop: CancellationToken,
+    stop: Stop,
     task: JoinHandle<anyhow::Result<()>>,
 }
 
@@ -77,12 +77,16 @@ impl RunningAgent {
     }
 
     async fn stop(self) {
-        self.stop.cancel();
-        timeout(PATIENCE, self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        self.stop.at_once();
+        self.ended().await;
+    }
+
+    /// Returns when the agent has ended by itself, and says how long that took.
+    async fn ended(self) -> Duration {
+        let start = std::time::Instant::now();
+        let ended = timeout(PATIENCE + Duration::from_secs(10), self.task).await;
+        ended.expect("the agent does not end").unwrap().unwrap();
+        start.elapsed()
     }
 }
 
@@ -107,7 +111,10 @@ fn write_certificates(dir: &Path, hosts: &[&str]) {
     }
 }
 
-/// Answers with the request's headers, one per line.
+/// Bodies that end when the origin wants, and the ones that have no end.
+type OriginBody = BoxBody<Bytes, Infallible>;
+
+/// Answers with the request's headers, one per line, or what the path asks for.
 async fn origin() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -132,12 +139,29 @@ async fn origin() -> SocketAddr {
                         .status(StatusCode::SWITCHING_PROTOCOLS)
                         .header("connection", "upgrade")
                         .header("upgrade", "websocket");
-                    return Ok(response.body(Full::default()).unwrap());
+                    return Ok(response.body(Empty::new().boxed()).unwrap());
                 }
                 if request.uri().path() == "/public/large" {
                     text = "x".repeat(LARGE);
                 }
-                Ok::<_, Infallible>(http::Response::new(Full::<Bytes>::from(text)))
+                if let Some(size) = request.uri().path().strip_prefix("/public/sized/") {
+                    text = "x".repeat(size.parse().unwrap());
+                }
+                if request.uri().path() == "/public/events" {
+                    let first = futures_util::stream::iter([Ok(Frame::data("data: 1\n\n".into()))]);
+                    let events = first.chain(futures_util::stream::pending());
+                    let response = http::Response::builder()
+                        .header("content-type", "text/event-stream; charset=utf-8");
+                    return Ok(response
+                        .body(BodyExt::boxed(StreamBody::new(events)))
+                        .unwrap());
+                }
+                if request.uri().path() == "/public/count" {
+                    let body = request.into_body().collect().await;
+                    text = format!("received {}", body.map_or(0, |body| body.to_bytes().len()));
+                }
+                let body: OriginBody = Full::<Bytes>::from(text).boxed();
+                Ok::<_, Infallible>(http::Response::new(body))
             });
             tokio::spawn(
                 hyper::server::conn::http1::Builder::new()
@@ -253,7 +277,7 @@ impl Lab {
 
     fn run_agent(&self, config: EvapodConfig) -> RunningAgent {
         let (sender, status) = watch::channel(Status::Connecting);
-        let stop = CancellationToken::new();
+        let stop = Stop::default();
         RunningAgent {
             status,
             stop: stop.clone(),
@@ -275,6 +299,16 @@ impl Lab {
         server_name: &str,
         protocol: &str,
     ) -> anyhow::Result<TlsStream<TcpStream>> {
+        let tcp = TcpStream::connect(gateway).await?;
+        self.handshake_over(tcp, server_name, protocol).await
+    }
+
+    async fn handshake_over(
+        &self,
+        tcp: TcpStream,
+        server_name: &str,
+        protocol: &str,
+    ) -> anyhow::Result<TlsStream<TcpStream>> {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(transport::read_certificates(&self.path("ca.pem"))?);
         let mut config = ClientConfig::builder_with_provider(transport::crypto_provider())
@@ -282,7 +316,6 @@ impl Lab {
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![protocol.into()];
-        let tcp = TcpStream::connect(gateway).await?;
         let name = ServerName::try_from(server_name.to_owned())?;
         Ok(TlsConnector::from(Arc::new(config))
             .connect(name, tcp)
@@ -655,12 +688,20 @@ async fn an_agent_cannot_open_streams_without_end() {
     wire::write_message(send, &request).await.unwrap();
     let answer: wire::Registered = wire::read_message(recv).await.unwrap();
     assert_eq!(answer.accepted, [SITE]);
-    while let Ok(stream) = timeout(Duration::from_millis(500), connection.open()).await {
-        streams.push(stream.unwrap());
-        assert!(streams.len() <= 2, "one to register, and one for that one");
-    }
+    // The library lets it open another one only when the first has ended.
+    streams.clear();
+    let another = timeout(PATIENCE, connection.open()).await.unwrap();
+    let (mut send, _recv) = another.unwrap();
+    send.write_all(b"more").await.unwrap();
+    assert!(is_unexpected(&connection).await);
     endpoint.close().await;
     gateway.shutdown().await;
+}
+
+/// Whether the gateway has closed the connection of an agent that did something strange.
+async fn is_unexpected(connection: &Connection) -> bool {
+    let reason = timeout(PATIENCE, connection.closed()).await.unwrap();
+    matches!(reason, Closed::ByPeer { code, .. } if code == u64::from(wire::close::UNEXPECTED))
 }
 
 /// The same words take visitors over both, so nobody would look for the reason here.
@@ -1812,5 +1853,539 @@ async fn strange_requests_do_not_confuse_the_origin() {
         assert!(told == 1 && seen.contains(wanted), "{headers}: {seen}");
     }
     agent.stop().await;
+    gateway.shutdown().await;
+}
+
+/// A UDP line that takes `delay` in each direction and loses every packet number `loses` on the way to `to`.
+/// The agent soon finds the gateway's own address too, and then uses that one.
+async fn bad_line(to: SocketAddr, delay: Duration, loses: usize) -> SocketAddr {
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let address = front.local_addr().unwrap();
+    /// Passes on to `peer` what `from` receives, in order.
+    fn pass(from: Arc<UdpSocket>, to: Arc<UdpSocket>, peer: SocketAddr, delay: Duration) {
+        let (sender, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 65_536];
+            while let Ok(length) = from.recv(&mut buffer).await {
+                let _ = sender.send((tokio::time::Instant::now(), buffer[..length].to_vec()));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((arrived, packet)) = waiting.recv().await {
+                tokio::time::sleep_until(arrived + delay).await;
+                let _ = to.send_to(&packet, peer).await;
+            }
+        });
+    }
+    let line = front.clone();
+    tokio::spawn(async move {
+        let mut backs = std::collections::HashMap::new();
+        let (mut buffer, mut count) = (vec![0; 65_536], 0_usize);
+        while let Ok((length, peer)) = line.recv_from(&mut buffer).await {
+            count += 1;
+            if count.is_multiple_of(loses) {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(free) = backs.entry(peer) {
+                let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                pass(back.clone(), line.clone(), peer, delay);
+                free.insert(back);
+            }
+            let (back, packet) = (backs[&peer].clone(), buffer[..length].to_vec());
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = back.send_to(&packet, to).await;
+            });
+        }
+    });
+    address
+}
+
+/// An origin that says who it belongs to.
+async fn origin_that_says(text: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |_| async move {
+                Ok::<_, Infallible>(http::Response::new(Full::<Bytes>::from(text)))
+            });
+            let server = hyper::server::conn::http1::Builder::new();
+            tokio::spawn(server.serve_connection(TokioIo::new(stream), service));
+        }
+    });
+    address
+}
+
+type H2 = hyper::client::conn::http2::SendRequest<Empty<Bytes>>;
+
+/// An HTTP/2 visitor that has room for `window` bytes. The task ends with its connection.
+async fn h2(lab: &Lab, gateway: SocketAddr, window: u32) -> (H2, JoinHandle<hyper::Result<()>>) {
+    let tls = lab.handshake_for(gateway, SITE, "h2").await.unwrap();
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(window)
+        .handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    (sender, tokio::spawn(connection))
+}
+
+async fn h2_get(sender: &mut H2, path: &str) -> http::Response<Incoming> {
+    let request = Request::get(format!("https://{SITE}{path}"));
+    let request = request.body(Empty::new()).unwrap();
+    let answer = timeout(PATIENCE, sender.send_request(request)).await;
+    answer.expect("no answer").unwrap()
+}
+
+/// Sends a request over HTTP/1.1 and reads the start of the answer.
+async fn begin(lab: &Lab, gateway: SocketAddr, request: &str) -> (TlsStream<TcpStream>, Vec<u8>) {
+    let mut tls = lab.handshake(gateway, SITE).await.unwrap();
+    let head = format!("{request}host: {SITE}\r\n\r\n");
+    tls.write_all(head.as_bytes()).await.unwrap();
+    let mut start = vec![0; 1024];
+    let length = timeout(PATIENCE, tls.read(&mut start)).await.unwrap();
+    start.truncate(length.unwrap());
+    (tls, start)
+}
+
+/// What the gateway says about the only key.
+async fn runs(lab: &Lab) -> (usize, usize) {
+    match ask(lab, "gateway.key").await.unwrap() {
+        Report::Gateway(report) => (report.agents[0].runs, report.agents[0].leaving_runs),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn until_an_agent_leaves(lab: &Lab) {
+    let leaves = async {
+        while runs(lab).await.1 == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(PATIENCE, leaves).await.unwrap();
+}
+
+/// The promise of section 14 of RFC 0001.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_leaves_finishes_everything_while_another_takes_the_new_visitors() {
+    const DOWNLOAD: usize = 20 << 20;
+    const UPLOAD: usize = 4 << 20;
+    // The agent gets it in one piece, and the visitor has less room. So all of it is taken long before it is written.
+    const SLOW: usize = 5_000;
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let address = gateway.visitor_address();
+    let config = |origin: SocketAddr, name: &str| {
+        let mut config = lab.agent_config(&gateway);
+        config.sites[0].rules[0].origin = format!("http://{origin}");
+        config.status_socket = Some(lab.path(name));
+        config
+    };
+    let standby = origin_that_says("the other agent").await;
+    let mut other = lab.run_agent(config(standby, "other.sock"));
+    other.until(Status::Connected).await;
+    let mut agent = lab.run_agent(config(lab.origin, "agent.sock"));
+    agent.until(Status::Connected).await;
+    assert_eq!(runs(&lab).await, (2, 0));
+
+    // It asks as if for events, but the answer is none.
+    let request = format!("GET /public/sized/{DOWNLOAD} HTTP/1.1\r\naccept: text/event-stream\r\n");
+    let (mut download, start) = begin(&lab, address, &request).await;
+    let mut upload = lab.handshake(address, SITE).await.unwrap();
+    let request =
+        format!("POST /public/count HTTP/1.1\r\nhost: {SITE}\r\ncontent-length: {UPLOAD}\r\n\r\n");
+    upload.write_all(request.as_bytes()).await.unwrap();
+    upload.write_all(&vec![0; UPLOAD / 2]).await.unwrap();
+    let (mut slow, slow_connection) = h2(&lab, address, 1_000).await;
+    let mut slow = h2_get(&mut slow, &format!("/public/sized/{SLOW}")).await;
+    let (_idle, idle_connection) = {
+        let (mut idle, connection) = h2(&lab, address, 1 << 20).await;
+        assert_eq!(h2_get(&mut idle, "/public").await.status(), StatusCode::OK);
+        (idle, connection)
+    };
+
+    agent.stop.gently();
+    // From the first moment on nobody gets an error, whichever agent answers.
+    let start_of_leaving = std::time::Instant::now();
+    while runs(&lab).await != (1, 1) {
+        let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(start_of_leaving.elapsed() < PATIENCE);
+    }
+    for _ in 0..5 {
+        let (status, text) = lab.visit(address, SITE, get("/public")).await.unwrap();
+        assert_eq!((status, &*text), (StatusCode::OK, "the other agent"));
+    }
+
+    let ended = tokio::spawn(agent.ended());
+    let download = async {
+        let (received, end) = read_on(&mut download).await;
+        end.unwrap();
+        let head = start.windows(4).position(|four| four == b"\r\n\r\n");
+        assert_eq!(received + start.len() - head.unwrap() - 4, DOWNLOAD);
+    };
+    let upload = async {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            upload.write_all(&vec![0; UPLOAD / 16]).await.unwrap();
+        }
+        let mut answer = String::new();
+        upload.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.contains(&format!("received {UPLOAD}")), "{answer}");
+        assert!(answer.contains("connection: close"), "{answer}");
+    };
+    let slow = async {
+        // Longer than a goodbye may take.
+        let mut received = 0;
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        while let Some(frame) = slow.body_mut().frame().await {
+            received += frame.unwrap().into_data().map_or(0, |data| data.len());
+        }
+        assert_eq!(received, SLOW);
+        slow_connection.await.unwrap().unwrap();
+    };
+    let idle = async {
+        let ended = timeout(Duration::from_secs(4), idle_connection).await;
+        ended.expect("no goodbye").unwrap().unwrap();
+    };
+    let all = async { tokio::join!(download, upload, slow, idle) };
+    timeout(PATIENCE, all).await.unwrap();
+    let ended = timeout(Duration::from_secs(3), ended).await;
+    ended.expect("nothing is under way any more").unwrap();
+    // The goodbye of the agent is on its way to the gateway for a moment.
+    let forgotten = async {
+        while runs(&lab).await != (1, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let forgotten = timeout(Duration::from_secs(3), forgotten).await;
+    forgotten.expect("the gateway still counts the agent");
+
+    other.stop().await;
+    gateway.shutdown().await;
+}
+
+/// What the agent has written is still on its way for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_leaves_waits_until_the_gateway_has_the_last_byte() {
+    const ALL: usize = 8 << 20;
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let line = bad_line(gateway.quic_addresses()[0], Duration::from_millis(50), 50).await;
+    let mut config = lab.agent_config(&gateway);
+    config.gateway.addresses = vec![line.to_string()];
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let request = format!("GET /public/sized/{ALL} HTTP/1.1\r\n");
+    let (mut download, start) = begin(&lab, gateway.visitor_address(), &request).await;
+
+    agent.stop.gently();
+    let ended = tokio::spawn(agent.ended());
+    // Nothing else keeps the agent by then.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!ended.is_finished());
+    let (received, end) = timeout(PATIENCE, read_on(&mut download)).await.unwrap();
+    end.unwrap();
+    assert!(received + start.len() > ALL, "{received} bytes");
+    let ended = timeout(Duration::from_secs(3), ended).await;
+    ended.expect("nothing is under way any more").unwrap();
+    gateway.shutdown().await;
+}
+
+/// The visitor's line is slow, and the gateway has everything already. So the agent need not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_passes_on_what_it_has_when_the_agent_is_gone() {
+    const ALL: usize = 1 << 20;
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+    // Without room in the kernel it waits in the gateway. With large packets, as inside one machine, the kernel would
+    // give it room for everything. macOS takes no more than 512 here.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket2::SockRef::from(&socket).set_tcp_mss(500).unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let tcp = socket.connect(address).await.unwrap();
+    let mut visitor = lab.handshake_over(tcp, SITE, "http/1.1").await.unwrap();
+    let request = format!("GET /public/sized/{ALL} HTTP/1.1\r\nhost: {SITE}\r\n\r\n");
+    visitor.write_all(request.as_bytes()).await.unwrap();
+    visitor.read_exact(&mut [0; 16]).await.unwrap();
+
+    agent.stop.gently();
+    assert!(agent.ended().await < Duration::from_secs(5));
+    // Nobody is there to take what a visitor sends now, and it must not cut the answer. With HTTP/2 it says all the
+    // time how much more it has room for.
+    let (mut received, mut buffer) = (16, vec![0; 16 << 10]);
+    while received < ALL / 8 * 7 {
+        visitor.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        received += visitor.read(&mut buffer).await.unwrap();
+    }
+    let (rest, end) = read_on(&mut visitor).await;
+    end.unwrap();
+    assert!(received + rest > ALL, "{} bytes", received + rest);
+    gateway.shutdown().await;
+}
+
+/// Otherwise somebody's long download would take the site away for everybody.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_only_agent_takes_visitors_while_it_leaves_and_ends_after_30_seconds() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+    let (mut stuck, _) = begin(&lab, address, "GET /public/large HTTP/1.1\r\n").await;
+
+    agent.stop.gently();
+    let start = std::time::Instant::now();
+    until_an_agent_leaves(&lab).await;
+    let Report::Agent(report) = ask(&lab, "agent.key").await.unwrap() else {
+        panic!("that is no agent");
+    };
+    assert_eq!(report.leaves_after, Some(1));
+    let (status, _) = lab.visit(address, SITE, get("/public")).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let (mut other, _connection) = h2(&lab, address, 1 << 20).await;
+    let answer = h2_get(&mut other, "/public").await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    // They came to nobody else, and would only come back. So these stay until the end.
+    let (mut events, _) = begin(
+        &lab,
+        address,
+        "GET /public/events HTTP/1.1\r\naccept: text/event-stream\r\n",
+    )
+    .await;
+    let socket = "GET /public/stuck HTTP/1.1\r\nconnection: upgrade\r\nupgrade: websocket\r\n";
+    let (mut socket, switched) = begin(&lab, address, socket).await;
+    assert!(switched.starts_with(b"HTTP/1.1 101"));
+    let mut rest = Vec::new();
+    let end = async {
+        tokio::select! {
+            _ = events.read_to_end(&mut rest) => {}
+            _ = socket.read_u8() => {}
+        }
+    };
+    let end = timeout(Duration::from_secs(12), end).await;
+    assert!(end.is_err(), "one of them was cut");
+
+    agent.ended().await;
+    let took = start.elapsed().as_secs_f64();
+    assert!((29.0..35.0).contains(&took), "{took} s");
+    let read = read_on(&mut stuck);
+    let read = if cfg!(target_os = "macos") {
+        // With plain sockets on a Mac, about half of those who were just reading never heard that the other side had
+        // cut them off. On Linux everybody did, also a Mac that reads from there.
+        timeout(Duration::from_secs(5), read).await.ok()
+    } else {
+        Some(read.await)
+    };
+    if let Some((received, end)) = read {
+        assert!(end.is_err(), "a cut must not look like a normal end");
+        assert!(received < LARGE, "{received} bytes");
+    }
+    gateway.shutdown().await;
+}
+
+/// They have no end to wait for, and browsers open them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_with_a_websocket_or_events_does_not_keep_an_agent() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let address = gateway.visitor_address();
+    let events = "GET /public/events HTTP/1.1\r\naccept: text/event-stream\r\n";
+    let (mut events, _) = begin(&lab, address, events).await;
+    let (mut h2, connection) = h2(&lab, address, 1 << 20).await;
+    let request = Request::get(format!("https://{SITE}/public/events"));
+    let request = request.header("accept", "text/event-stream");
+    let h2_events = h2.send_request(request.body(Empty::new()).unwrap());
+    let mut h2_events = h2_events.await.unwrap();
+    let socket = "GET /public/stuck HTTP/1.1\r\nconnection: upgrade\r\nupgrade: websocket\r\n";
+    let (mut socket, _) = begin(&lab, address, socket).await;
+    // A browser opens connections that it may need.
+    let _unused = lab.handshake(address, SITE).await.unwrap();
+
+    agent.stop.gently();
+    let took = agent.ended().await;
+    // The unused one has 5 seconds, and nothing else takes long.
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let mut rest = String::new();
+    events.read_to_string(&mut rest).await.unwrap();
+    assert!(
+        rest.ends_with("0\r\n\r\n"),
+        "a stream has a normal end: {rest:?}"
+    );
+    while let Some(frame) = h2_events.body_mut().frame().await {
+        frame.unwrap();
+    }
+    drop(h2_events);
+    connection.await.unwrap().unwrap();
+    let _ = timeout(PATIENCE, socket.read_u8()).await.unwrap();
+    gateway.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_leaves_ends_at_once_when_it_is_asked_again_or_loses_its_right() {
+    for asked_again in [true, false] {
+        let lab = Lab::new().await;
+        let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+        let mut agent = lab.run_agent(lab.agent_config(&gateway));
+        agent.until(Status::Connected).await;
+        let request = "GET /public/large HTTP/1.1\r\n";
+        let _stuck = begin(&lab, gateway.visitor_address(), request).await;
+        agent.stop.gently();
+        until_an_agent_leaves(&lab).await;
+        match asked_again {
+            true => agent.stop.at_once(),
+            false => gateway.allow(&[]).unwrap(),
+        }
+        let took = agent.ended().await;
+        assert!(took < Duration::from_secs(3), "{asked_again}: {took:?}");
+        gateway.shutdown().await;
+    }
+}
+
+/// The relay brings a key's packets only to the agent that came last. The older one looks alive for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_the_relay_no_visitor_is_lost_when_the_newest_agent_leaves_soon() {
+    let lab = Lab::new().await;
+    let (gateway, config) = relay_only(&lab).await;
+    let with_status = |name: &str| {
+        let mut config = config.clone();
+        config.status_socket = Some(lab.path(name));
+        config
+    };
+    let mut older = lab.run_agent(with_status("older.sock"));
+    older.until(Status::Connected).await;
+    let mut newer = lab.run_agent(with_status("newer.sock"));
+    newer.until(Status::Connected).await;
+    newer.stop.gently();
+    let ended = tokio::spawn(newer.ended());
+    for _ in 0..40 {
+        let visit = lab.visit(gateway.visitor_address(), SITE, get("/public"));
+        let answer = timeout(Duration::from_secs(3), visit).await;
+        let (status, _) = answer.expect("nobody hears it").unwrap();
+        assert_eq!(status, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ended.is_finished());
+    older.stop().await;
+    gateway.shutdown().await;
+}
+
+/// The authority takes the order's connection and says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_leaves_orders_no_certificate() {
+    const NEW: &str = "new.example.com";
+    let lab = Lab::new().await;
+    let mut config = lab.gateway_config();
+    config.agents[0].hostnames.push(NEW.into());
+    let gateway = Gateway::start(config).await.unwrap();
+    let authority = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    let mut site = config.sites[0].clone();
+    site.hostname = NEW.into();
+    site.certificate = CertificateConfig::Acme(AcmeConfig {
+        directory_url: format!("https://{}/dir", authority.local_addr().unwrap()),
+        cache_dir: lab.path("acme"),
+        ca_file: None,
+        check_address: Some(gateway.visitor_address()),
+    });
+    config.sites.push(site);
+    let mut agent = lab.run_agent(config);
+    agent.until(Status::Connected).await;
+    let (mut order, _) = timeout(PATIENCE, authority.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = "GET /public/large HTTP/1.1\r\n";
+    let _stuck = begin(&lab, gateway.visitor_address(), request).await;
+    agent.stop.gently();
+    let mut hello = Vec::new();
+    let ended = timeout(Duration::from_secs(3), order.read_to_end(&mut hello)).await;
+    ended.expect("it goes on").unwrap();
+    let again = timeout(Duration::from_secs(1), authority.accept()).await;
+    assert!(again.is_err(), "it tries again");
+    agent.stop.at_once();
+    agent.ended().await;
+    gateway.shutdown().await;
+}
+
+/// The names of its key change, so it would register again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_leaves_does_not_come_back() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut agent = lab.run_agent(lab.agent_config(&gateway));
+    agent.until(Status::Connected).await;
+    let request = "GET /public/large HTTP/1.1\r\n";
+    let _stuck = begin(&lab, gateway.visitor_address(), request).await;
+    agent.stop.gently();
+    until_an_agent_leaves(&lab).await;
+    let mut allowed = lab.gateway_config().agents;
+    allowed[0].hostnames.push("new.example.com".into());
+    gateway.allow(&allowed).unwrap();
+    let ended = tokio::spawn(agent.ended());
+    while !ended.is_finished() {
+        assert!(gateway.served().is_empty());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ended.await.unwrap() < Duration::from_secs(3));
+    gateway.shutdown().await;
+}
+
+/// What an agent sends on its first stream after the registration, and what the gateway takes it for.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_end_of_its_stream_says_that_an_agent_leaves() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let key = keys::load(&lab.path("agent.key")).unwrap();
+    let settings = TransportSettings::default();
+    let endpoint = Endpoint::dialing(key, None, &settings).await.unwrap();
+    let register = async |run: u64| {
+        let addresses = gateway.quic_addresses();
+        let connection = endpoint.connect(lab.gateway_id, addresses, None).await;
+        let connection = connection.unwrap();
+        let (mut send, mut recv) = connection.open().await.unwrap();
+        let request = serde_json::json!({ "hostnames": [SITE], "run": run });
+        wire::write_message(&mut send, &request).await.unwrap();
+        let _: wire::Registered = wire::read_message(&mut recv).await.unwrap();
+        (connection, send, recv)
+    };
+    let (resets, mut send, mut recv) = register(1).await;
+    send.reset(0);
+    let answer = timeout(Duration::from_millis(500), recv.read_chunk(1)).await;
+    assert!(answer.is_err(), "the gateway took a reset for leaving");
+    assert_eq!(runs(&lab).await, (1, 0));
+
+    let (talks, mut send, _recv) = register(2).await;
+    send.write_all(b"x").await.unwrap();
+    assert!(is_unexpected(&talks).await);
+
+    let (leaves, mut send, mut recv) = register(3).await;
+    send.finish().unwrap();
+    let answer = timeout(PATIENCE, recv.read_chunk(1)).await.unwrap();
+    assert!(answer.unwrap().is_none());
+    assert_eq!(runs(&lab).await, (1, 1));
+    // A connection of the same run that comes later leaves too.
+    let (later, _send, _recv) = register(3).await;
+    assert_eq!(runs(&lab).await, (1, 1));
+    // An agent takes 30 seconds at most. Whoever stays longer only wants to look like one that leaves.
+    let start = std::time::Instant::now();
+    assert!(
+        timeout(Duration::from_secs(30), leaves.closed())
+            .await
+            .is_err()
+    );
+    assert!(is_unexpected(&leaves).await && is_unexpected(&later).await);
+    assert!(start.elapsed() < Duration::from_secs(40));
+    assert_eq!(runs(&lab).await, (1, 0));
+
+    drop((resets, leaves));
+    endpoint.close().await;
     gateway.shutdown().await;
 }

@@ -99,6 +99,32 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.cloudhal-dev.ev
 It starts with the Mac, before anybody logs in. If the disk is encrypted with FileVault, somebody has to type the password
 after each restart first. A Mac that sleeps serves nobody.
 
+## Stopping an agent
+
+An agent that is stopped, restarted or updated by its service first finishes what is under way: downloads, uploads and pages that load. That
+takes a second or two when nobody is connected, about five when a browser keeps a connection that it does not use, and at most 30 seconds. What
+is left then is cut, and the log says how many requests that were. The service files give it 45 seconds. `evapod run` in a terminal does the
+same after Ctrl-C, and a second Ctrl-C ends it at once. `evapod share` always ends at once.
+
+All this is about the `evapod` connector. With `cloudflare`, `cloudflared` finishes the requests in its own way, for up to 30 seconds. A second
+Ctrl-C changes nothing there, and `evapod status` does not show that it stops.
+
+- **It goes on taking visitors meanwhile,** unless another agent with the same key is connected to the gateway. Then that one gets
+  them from the first moment on. So for an update that nobody notices, start the new agent before you stop the old one. The new one needs a
+  copy of the whole folder: the key, and also `acme` if evapod has ordered the certificate. It gets all visitors as soon as it is
+  connected, and without a certificate it can answer nobody.
+- **Do not do that when the gateway has a `[relay]`.** Then downloads from the old agent can stop moving as soon as the new one is there, and
+  they are cut in the end, [also when both reach the gateway over UDP](https://github.com/cloudhal-dev/evapod/issues/77). Restart the service
+  instead. The old agent then takes visitors until it ends, and the site is away only until the new one has connected.
+- **Open WebSockets are cut** at once, and so are streams of events (`EventSource`) as soon as nothing else is left on their connection. They have
+  no end to wait for. Browsers open such a stream again by themselves; for a WebSocket the page has to do it. Those on a connection
+  that begins after the signal, when there is no other agent, stay until the agent ends.
+- `evapod status` shows on both sides that an agent is stopping.
+- **Both sides need this version of evapod.** With an older one on either side an agent stops as before, and cuts what is under way.
+  It does not matter which side you update first.
+
+A gateway that stops cuts every connection. Nobody else could take them.
+
 ## When the gateway does not allow an agent any more
 
 After `evapod gateway revoke`, `evapod run` in a terminal ends and says why. The services go on: they ask the gateway again,

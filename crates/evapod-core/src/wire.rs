@@ -1,7 +1,10 @@
 //! What the gateway and the agent say to each other inside their QUIC connection.
 //!
-//! The agent opens one stream and sends [`Register`]; the gateway answers with [`Registered`].
-//! After that the gateway opens one stream per visitor connection. It starts with a
+//! The agent opens one stream and sends [`Register`]; the gateway answers with [`Registered`]. Both keep
+//! their halves of it open. When the agent ends its half, it is leaving, and the gateway ends its own to
+//! confirm that. A half that is reset says nothing.
+//!
+//! After the registration the gateway opens one stream per visitor connection. It starts with a
 //! [`VisitorHeader`] and then carries the visitor's bytes unchanged, still encrypted by TLS.
 
 use std::net::{IpAddr, SocketAddr};
@@ -11,7 +14,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The application protocol. A change to anything in this file needs a new one.
-pub const ALPN: &[u8] = b"evapod/3";
+pub const ALPN: &[u8] = b"evapod/4";
+/// The one before, which both sides still speak. In it, each side ends its half of the stream right after the
+/// registration, and an agent does not say that it leaves.
+pub const ALPN_BEFORE: &[u8] = b"evapod/3";
 
 /// The most connections one agent keeps, and the most the gateway accepts from one key.
 pub const MAX_CONNECTIONS: u8 = 16;
@@ -20,20 +26,26 @@ pub const MAX_CONNECTIONS: u8 = 16;
 pub mod close {
     pub const SHUTDOWN: u32 = 0;
     pub const UNKNOWN_KEY: u32 = 1;
-    /// The key has [`super::MAX_CONNECTIONS`] already, and none belongs to an older run.
+    /// The key has [`super::MAX_CONNECTIONS`] already, and none can make room.
     pub const TOO_MANY: u32 = 2;
-    /// A newer run of the same key needed the place.
+    /// Another run of the same key needed the place: a newer one, or this one was leaving.
     pub const PUSHED_ASIDE: u32 = 3;
     /// The key may now serve other host names than before. The agent should register again.
     pub const NAMES_CHANGED: u32 = 4;
     /// An invitation could not be used.
     pub const NOT_JOINED: u32 = 5;
+    /// The agent sent something that has no place in the protocol.
+    pub const UNEXPECTED: u32 = 6;
 }
 
 /// Codes sent when a visitor stream is reset.
 pub mod reset {
     pub const VISITOR_GONE: u32 = 1;
     pub const AGENT_GONE: u32 = 2;
+    /// The gateway has found a better agent for this visitor.
+    pub const NOT_NEEDED: u32 = 3;
+    /// An agent gives a connection up and does not leave.
+    pub const NOT_LEAVING: u32 = 4;
 }
 
 const MAX_MESSAGE: usize = 64 * 1024;

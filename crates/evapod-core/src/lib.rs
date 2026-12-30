@@ -20,6 +20,7 @@ pub mod inflow;
 pub mod ingress;
 pub mod join;
 pub mod keys;
+pub mod leaving;
 pub mod limits;
 pub mod link;
 pub mod origin;

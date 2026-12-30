@@ -13,7 +13,11 @@ use std::{
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode, Version, header::CONTENT_TYPE, uri::Scheme};
+use http::{
+    HeaderMap, Method, Request, Response, StatusCode, Version,
+    header::{ACCEPT, CONTENT_TYPE},
+    uri::Scheme,
+};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
     body::{Body as _, Incoming},
@@ -29,8 +33,7 @@ use socket2::SockRef;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::watch,
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -42,6 +45,7 @@ use crate::{
     headers,
     inflow::{H2_WINDOW, ORIGIN_BUFFER, ORIGIN_CHUNK, Passing, Visitor},
     ingress::{Ingress, request_host},
+    leaving::{self, Answer, Leaving, Stay, Watched},
     limits::{ConnectionCap, Place, WaitingRoom},
     link::{Shared, Visit, tell_nobody},
     origin,
@@ -66,10 +70,6 @@ const H2_ANSWER_BUFFER: usize = 32 * 1024;
 const LONGEST_HEAD: usize = CHUNK;
 /// Requests of all visitors under way at once. Each has a connection to its origin.
 pub const MAX_REQUESTS: usize = 4_096;
-/// How long a visitor may stay without a request. Browsers connect again when they need to.
-const IDLE: Duration = Duration::from_secs(120);
-/// After that, how long the connection may take to end by itself.
-const GOODBYE: Duration = Duration::from_secs(5);
 
 /// One host name with its rules.
 #[derive(Debug)]
@@ -118,34 +118,15 @@ pub struct Proxy {
     origins: Client<HttpConnector, Body>,
     counts: Arc<Counts>,
     underway: Arc<ConnectionCap>,
+    leaving: Leaving,
 }
 
-/// One request under way, until its answer has ended. `_busy` is the connection it came on.
-struct Underway {
-    _place: Place,
-    _busy: Option<Busy>,
-}
-
-/// Counts the requests under way on one connection.
-struct Busy(watch::Sender<usize>);
-
-impl Busy {
-    fn new(requests: &watch::Sender<usize>) -> Self {
-        requests.send_modify(|requests| *requests += 1);
-        Self(requests.clone())
-    }
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        self.0.send_modify(|requests| *requests -= 1);
-    }
-}
-
-/// Serves a connection until it ends, or says goodbye once `idle` returns.
-async fn serve_until_idle<C>(
+/// Serves a connection until it ends, or says goodbye when nobody uses it or the agent leaves. `since` is when
+/// its TLS handshake was over.
+async fn serve_until_goodbye<C>(
     connection: C,
-    idle: impl Future<Output = ()>,
+    stay: &Stay,
+    since: Instant,
     say_goodbye: impl FnOnce(Pin<&mut C>),
 ) -> anyhow::Result<()>
 where
@@ -153,25 +134,37 @@ where
 {
     let mut connection = pin!(connection);
     tokio::select! {
+        // Its own turn first, because a request may have arrived already.
+        biased;
         served = connection.as_mut() => return served.map_err(Into::into),
-        () = idle => {}
+        () = stay.idle() => {}
+        () = stay.sent_away(since) => {}
     }
     say_goodbye(connection.as_mut());
-    // A visitor who answers nothing any more would otherwise stay.
-    let _ = timeout(GOODBYE, connection).await;
+    tokio::select! {
+        served = connection.as_mut() => return served.map_err(Into::into),
+        // A visitor who answers nothing any more would otherwise stay.
+        () = stay.said_goodbye() => {}
+    }
+    if stay.is_let_go() {
+        return connection.await.map_err(Into::into);
+    }
     Ok(())
 }
 
-/// Returns when there has been no request for a while.
-async fn idle(mut requests: watch::Receiver<usize>) {
-    loop {
-        // The sender lives as long as the connection.
-        let _ = requests.wait_for(|requests| *requests == 0).await;
-        let next = requests.wait_for(|requests| *requests > 0);
-        if timeout(IDLE, next).await.is_err() {
-            return;
-        }
-    }
+/// Whether a browser's `EventSource` asks for a stream of events. It has no end, and the browser asks again when
+/// it is cut. Others may ask with the same header for something that has an end, so the answer has to say it too.
+fn is_for_events<B>(request: &Request<B>) -> bool {
+    let accepts = request.headers().get(ACCEPT);
+    let accepts = accepts.and_then(|accepts| accepts.to_str().ok());
+    request.method() == Method::GET
+        && accepts.is_some_and(|accepts| accepts.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn is_of_events(headers: &HeaderMap) -> bool {
+    let kind = headers.get(CONTENT_TYPE).map(|kind| kind.as_bytes());
+    let kind = kind.and_then(|kind| kind.split(|byte| *byte == b';').next());
+    kind.is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
 }
 
 #[derive(Debug, Default)]
@@ -210,7 +203,12 @@ impl Proxy {
                 .build(connector),
             counts: Arc::default(),
             underway: ConnectionCap::new(MAX_REQUESTS, limit.0.get()),
+            leaving: Leaving::default(),
         }
+    }
+
+    pub fn leaving(&self) -> &Leaving {
+        &self.leaving
     }
 
     pub fn visitors(&self) -> VisitorCounts {
@@ -223,19 +221,20 @@ impl Proxy {
     }
 
     /// Serves one visitor connection until it ends or is cut. The address of `visitor` must come
-    /// from the gateway or, in a direct setup, from the socket.
+    /// from the gateway or, in a direct setup, from the socket. `stay` comes from [`Leaving::arrives`].
     pub async fn serve<IO>(
         &self,
         io: IO,
         visitor: Arc<Visitor>,
         site: Arc<TlsSite>,
+        stay: &Arc<Stay>,
     ) -> anyhow::Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let _counted = Counted::new(&self.counts);
         tokio::select! {
-            served = self.serve_until_the_end(io, visitor.clone(), site) => served,
+            served = self.serve_until_the_end(io, visitor.clone(), site, stay) => served,
             reason = visitor.cut() => bail!(reason),
         }
     }
@@ -245,6 +244,7 @@ impl Proxy {
         io: IO,
         visitor: Arc<Visitor>,
         site: Arc<TlsSite>,
+        stay: &Arc<Stay>,
     ) -> anyhow::Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -267,12 +267,15 @@ impl Proxy {
         }
 
         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-        let requests = watch::Sender::new(0);
+        let since = Instant::now();
         let service = service_fn(|request| {
             let (proxy, visitor, site) = (self.clone(), visitor.clone(), site.site.clone());
-            let busy = Some(Busy::new(&requests));
+            let (asked, mut unwritten) = stay.asks();
             async move {
-                let mut response = proxy.answer(request, &visitor, &site, busy).await;
+                let mut response = proxy.answer(request, &visitor, &site, Some(asked)).await;
+                if response.extensions_mut().remove::<Events>().is_some() {
+                    unwritten.becomes_stream();
+                }
                 if response.extensions_mut().remove::<Own>().is_some() {
                     let refusal = visitor.refused();
                     response = response.map(|body| {
@@ -283,10 +286,10 @@ impl Proxy {
                         body.boxed()
                     });
                 }
-                Ok::<_, Infallible>(response)
+                Ok::<_, Infallible>(response.map(|body| Answer::new(body, unwritten)))
             }
         });
-        let (io, idle) = (TokioIo::new(tls), idle(requests.subscribe()));
+        let io = TokioIo::new(Watched::new(tls, stay.clone()));
         // What TLS has agreed on, and not what the first bytes look like.
         if is_h2 {
             let mut server = server::conn::http2::Builder::new(TokioExecutor::new());
@@ -298,7 +301,7 @@ impl Proxy {
                 .max_send_buf_size(H2_ANSWER_BUFFER)
                 .keep_alive_interval(Duration::from_secs(30));
             let connection = server.serve_connection(io, service);
-            serve_until_idle(connection, idle, |connection| {
+            serve_until_goodbye(connection, stay, since, |connection| {
                 connection.graceful_shutdown();
             })
             .await
@@ -306,7 +309,7 @@ impl Proxy {
             let mut server = server::conn::http1::Builder::new();
             server.timer(TokioTimer::new()).max_buf_size(LONGEST_HEAD);
             let connection = server.serve_connection(io, service).with_upgrades();
-            serve_until_idle(connection, idle, |connection| {
+            serve_until_goodbye(connection, stay, since, |connection| {
                 connection.graceful_shutdown();
             })
             .await
@@ -367,7 +370,7 @@ impl Proxy {
         mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
-        busy: Option<Busy>,
+        open: Option<leaving::Request>,
     ) -> Response<Body> {
         // A browser may reuse an HTTP/2 connection for another name on the same certificate. That
         // name can have another agent, so 421 sends it to a connection of its own.
@@ -393,11 +396,7 @@ impl Proxy {
             debug!(address = %visitor.address(), "refused a request: too many are under way");
             return message(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let underway = Underway {
-            _place: place,
-            _busy: busy,
-        };
-        match self.forward(request, visitor, site, underway).await {
+        match self.forward(request, visitor, site, open, place).await {
             Ok(Some(response)) => response,
             Ok(None) => message(StatusCode::NOT_FOUND),
             Err(error) => {
@@ -416,7 +415,8 @@ impl Proxy {
         mut request: Request<Incoming>,
         visitor: &Arc<Visitor>,
         site: &Site,
-        underway: Underway,
+        mut open: Option<leaving::Request>,
+        place: Place,
     ) -> anyhow::Result<Option<Response<Body>>> {
         let path = request
             .uri()
@@ -431,6 +431,7 @@ impl Proxy {
             .path_and_query(path)
             .build()?;
 
+        let wants_events = is_for_events(&request);
         let websocket = headers::wants_websocket(request.headers());
         let visitor_side = websocket.then(|| hyper::upgrade::on(&mut request));
         if !visitor.is_request() {
@@ -478,10 +479,19 @@ impl Proxy {
         if switched {
             let visitor_side = visitor_side.context("the origin switched protocols unasked")?;
             let origin_side = hyper::upgrade::on(&mut response);
-            let visitor = visitor.clone();
+            let (visitor, stay) = (visitor.clone(), open.map(|open| open.stay().clone()));
+            if let Some(stay) = &stay {
+                stay.switches();
+            }
             // `serve` ends with the switch, so this has to look after the cut itself.
             tokio::spawn(async move {
-                let _underway = underway;
+                let _place = place;
+                let leaves = async {
+                    match &stay {
+                        Some(stay) => stay.socket_ends().await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let copy = async {
                     let (Ok(visitor), Ok(origin)) = tokio::join!(visitor_side, origin_side) else {
                         return;
@@ -492,6 +502,7 @@ impl Proxy {
                 tokio::select! {
                     () = copy => {}
                     reason = visitor.cut() => debug!(reason, "cut a WebSocket"),
+                    () = leaves => debug!("cut a WebSocket: this agent is leaving"),
                 }
             });
             headers::rewrite_response(response.headers_mut(), true);
@@ -500,11 +511,17 @@ impl Proxy {
         }
         headers::rewrite_response(response.headers_mut(), false);
         *response.version_mut() = Version::default();
+        if wants_events && is_of_events(response.headers()) {
+            response.extensions_mut().insert(Events);
+            if let Some(open) = &mut open {
+                open.becomes_stream();
+            }
+        }
         Ok(Some(response.map(|body| {
             if body.is_end_stream() {
                 body.boxed()
             } else {
-                Passing::answer(visitor.clone(), body, (connection, underway)).boxed()
+                Passing::answer(visitor.clone(), body, (connection, place, open)).boxed()
             }
         })))
     }
@@ -537,6 +554,10 @@ fn is_from_visitor(error: &anyhow::Error) -> bool {
     let error = error.downcast_ref::<hyper::Error>();
     error.is_some_and(hyper::Error::is_user)
 }
+
+/// Marks an answer that is a stream of events.
+#[derive(Clone)]
+struct Events;
 
 /// Marks an answer that does not come from the origin.
 #[derive(Clone)]
@@ -572,11 +593,19 @@ mod tests {
     use super::*;
     use crate::{
         config::{CertificateConfig, CertificateFiles},
+        leaving::{GOODBYE, IDLE},
         transport::{self, crypto_provider},
     };
 
-    /// How long a visitor may stay who sends `bytes` and then nothing. The time is not real.
-    async fn stays(protocol: &str, bytes: &[u8]) -> Duration {
+    /// A visitor over a line that holds `room` bytes, after its handshake.
+    async fn visit(
+        protocol: &str,
+        room: usize,
+    ) -> (
+        tokio_rustls::client::TlsStream<tokio::io::DuplexStream>,
+        AbortOnDropHandle<anyhow::Result<()>>,
+        Leaving,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let files = CertificateFiles {
             cert_file: dir.path().join("a.pem"),
@@ -601,11 +630,13 @@ mod tests {
             shared: None,
         });
 
-        let (near, far) = duplex(1 << 20);
+        let (near, far) = duplex(room);
         let visitor = Visitor::new([192, 0, 2, 1].into(), WaitingRoom::new(1 << 30), 1 << 20);
         let proxy = Proxy::new(RequestLimit::default());
-        let served =
-            tokio::spawn(async move { proxy.serve(far, visitor, site.unwrap().into()).await });
+        let (stay, site) = (proxy.leaving().arrives(), site.unwrap().into());
+        let leaving = proxy.leaving().clone();
+        let served = tokio::spawn(async move { proxy.serve(far, visitor, site, &stay).await });
+        let served = AbortOnDropHandle::new(served);
         let mut client = ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -614,14 +645,83 @@ mod tests {
         client.alpn_protocols = vec![protocol.into()];
         let name = ServerName::try_from("a.example").unwrap();
         let client = tokio_rustls::TlsConnector::from(Arc::new(client));
-        let mut tls = client.connect(name, near).await.unwrap();
+        (client.connect(name, near).await.unwrap(), served, leaving)
+    }
+
+    /// How long a visitor may stay who sends `bytes` and then nothing. The time is not real.
+    async fn stays(protocol: &str, bytes: &[u8]) -> Duration {
+        let (mut tls, _served, _) = visit(protocol, 1 << 20).await;
         tls.write_all(bytes).await.unwrap();
         let start = Instant::now();
         let mut answer = Vec::new();
         let read = tls.read_to_end(&mut answer);
         timeout(Duration::from_secs(3600), read).await.ok();
-        served.abort();
         start.elapsed()
+    }
+
+    /// The end of an answer can wait behind TLS, where the server does not see it any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_goodbye_does_not_cut_the_end_of_an_answer_that_nobody_has_read_yet() {
+        let (mut tls, _served, leaving) = visit("http/1.1", 32).await;
+        // The agent's handshake ends only when somebody reads its last words, and they do not fit in the line.
+        let nothing = timeout(Duration::from_secs(1), tls.read(&mut [0])).await;
+        assert!(nothing.is_err());
+        let request = b"GET / HTTP/1.1\r\nhost: a.example\r\n\r\n";
+        tls.write_all(request).await.unwrap();
+        tls.flush().await.unwrap();
+        leaving.begin();
+        tokio::time::sleep(20 * GOODBYE).await;
+        assert_eq!(leaving.under_way().requests, 1);
+        let mut answer = String::new();
+        let read = timeout(GOODBYE, tls.read_to_string(&mut answer)).await;
+        read.expect("it does not end").unwrap();
+        // It comes in pieces, and this is the last one.
+        assert!(answer.ends_with("0\r\n\r\n"), "{answer}");
+    }
+
+    #[test]
+    fn a_browsers_event_source_asks_for_events() {
+        let request = |method: Method, accepts: &str| {
+            let request = Request::builder().method(method).header(ACCEPT, accepts);
+            is_for_events(&request.body(()).unwrap())
+        };
+        assert!(request(Method::GET, "text/event-stream"));
+        // These take other answers too, and those have an end.
+        assert!(!request(Method::GET, "text/html, text/event-stream"));
+        assert!(!request(Method::GET, "*/*"));
+        assert!(!request(Method::POST, "text/event-stream"));
+    }
+
+    #[test]
+    fn an_answer_says_that_it_is_a_stream_of_events() {
+        let answer = |kind: &'static str| {
+            is_of_events(&HeaderMap::from_iter([(
+                CONTENT_TYPE,
+                kind.parse().unwrap(),
+            )]))
+        };
+        assert!(answer("text/event-stream"));
+        assert!(answer("Text/Event-Stream ; charset=utf-8"));
+        assert!(!answer("application/json"));
+        assert!(!is_of_events(&HeaderMap::new()));
+    }
+
+    /// Both can be there at the same moment. The visitor would have to ask again, and not every one does.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_has_arrived_is_answered_before_the_goodbye() {
+        let request = b"GET / HTTP/1.1\r\nhost: a.example\r\n\r\n";
+        // Without an order between the two, half of these would fail.
+        for _ in 0..20 {
+            let (mut tls, _served, leaving) = visit("http/1.1", 1 << 20).await;
+            tls.write_all(request).await.unwrap();
+            assert_ne!(tls.read(&mut [0; 4096]).await.unwrap(), 0);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tls.write_all(request).await.unwrap();
+            leaving.begin();
+            let mut answer = Vec::new();
+            tls.read_to_end(&mut answer).await.unwrap();
+            assert!(answer.starts_with(b"HTTP/1.1 "), "{answer:?}");
+        }
     }
 
     /// Everybody has a limited number of places, but nobody may keep them for nothing.
@@ -646,6 +746,31 @@ mod tests {
                 "{protocol} {bytes:?}: {stayed:?}"
             );
         }
+    }
+
+    /// It has got the head of the answer, and answers every sign of life.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_leaves_no_room_for_its_answer_has_to_go() {
+        let (tls, _served, _) = visit("h2", 1 << 20).await;
+        let (mut client, connection) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(0)
+                .handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+        let start = Instant::now();
+        let connection = tokio::spawn(connection);
+        let request = Request::get("https://a.example/").body(Empty::<Bytes>::new());
+        let answer = client.send_request(request.unwrap()).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        let ended = timeout(Duration::from_secs(3600), connection).await;
+        ended.expect("it stays").unwrap().ok();
+        let stayed = start.elapsed();
+        assert!(
+            stayed <= IDLE + GOODBYE + Duration::from_secs(1),
+            "{stayed:?}"
+        );
+        drop(answer);
     }
 
     /// The time stands still while anybody works, so this is a connection that ends at once.

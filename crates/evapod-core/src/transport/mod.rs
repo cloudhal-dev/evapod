@@ -26,8 +26,8 @@ use iroh::{
     TransportAddr,
     dns::DnsResolver,
     endpoint::{
-        Builder, ConnectError, ConnectingError, ConnectionError, IncomingAddr, PathList,
-        PortmapperConfig, QuicTransportConfig, VarInt, presets,
+        Builder, ConnectError, ConnectOptions, ConnectingError, ConnectionError, IncomingAddr,
+        PathList, PortmapperConfig, QuicTransportConfig, VarInt, presets,
     },
     tls::CaTlsConfig,
 };
@@ -56,8 +56,7 @@ pub use stream::{ReadError, RecvStream, SendStream, WriteError};
 
 /// The most visitor connections one connection of an agent carries at once.
 const MAX_VISITOR_STREAMS: u32 = 4_096;
-/// An agent opens one stream, to register. What it sent on more of them would wait in the gateway's
-/// memory, and nobody would read it.
+/// An agent opens one stream, to register. The gateway closes the connection when there is another one.
 const MAX_AGENT_STREAMS: u32 = 1;
 
 /// How long a gateway may take to answer.
@@ -227,7 +226,8 @@ impl Endpoint {
         settings: &TransportSettings,
     ) -> anyhow::Result<Self> {
         let mut builder = builder(key, relay, settings, MAX_AGENT_STREAMS)?
-            .alpns(vec![wire::ALPN.to_vec()])
+            // An agent that knows both gets the first.
+            .alpns(vec![wire::ALPN.to_vec(), wire::ALPN_BEFORE.to_vec()])
             .clear_ip_transports()
             .bind_addr(address)?;
         let mut addresses = address.to_string();
@@ -269,11 +269,34 @@ impl Endpoint {
             target = target.with_relay_url(url.0.clone());
         }
         anyhow::ensure!(!target.is_empty(), "no address of the gateway is known");
-        match timeout(DIAL, self.0.connect(target, wire::ALPN)).await {
+        let before = vec![wire::ALPN_BEFORE.to_vec()];
+        let options = ConnectOptions::new().with_additional_alpns(before);
+        let dial = async {
+            let connecting = self.0.connect_with_opts(target, wire::ALPN, options);
+            Ok(connecting.await?.await?)
+        };
+        match timeout(DIAL, dial).await {
             Ok(Ok(connection)) => Ok(Connection(connection)),
             Ok(Err(error)) if !is_silence(&error) => Err(error.into()),
             _ => bail!(no_answer(&addresses, relay)),
         }
+    }
+
+    /// Like an agent of the version before.
+    #[cfg(test)]
+    pub async fn connect_as_before(
+        &self,
+        peer: PeerKey,
+        address: SocketAddr,
+    ) -> anyhow::Result<Connection> {
+        let target = EndpointAddr::new(peer.0).with_ip_addr(address);
+        Ok(Connection(self.0.connect(target, wire::ALPN_BEFORE).await?))
+    }
+
+    /// From now on like a gateway of the version before.
+    #[cfg(test)]
+    pub fn listen_as_before(&self) {
+        self.0.set_alpns(vec![wire::ALPN_BEFORE.to_vec()]);
     }
 
     /// The next peer that dials, or `None` once the endpoint is closed. A UDP sender has proved its
@@ -381,6 +404,11 @@ impl Connection {
     /// Differs from every other connection of this process.
     pub fn id(&self) -> usize {
         self.0.stable_id()
+    }
+
+    /// Whether the other side knows what it means when an agent leaves.
+    pub fn knows_leaving(&self) -> bool {
+        self.0.alpn() == wire::ALPN
     }
 
     pub async fn open(&self) -> Result<(SendStream, RecvStream), Closed> {

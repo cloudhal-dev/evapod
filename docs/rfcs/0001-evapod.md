@@ -2,7 +2,7 @@
 
 - Status: **Accepted**, 2026-12-28, with two corrections: sections 1 and 6 now say what the `cloudflare`
   connector means for the rules and for the promise. Section 14 was accepted on 2026-12-30
-  and is not built yet. Nothing is released.
+  and is built. Nothing is released.
 - Evidence: [the spike report](../spike-2026-12.md). "Spike §n" below points into it.
 
 ## Summary
@@ -184,7 +184,7 @@ need a certificate on the gateway. We keep the promise and accept the ugly page.
 | New visitors per address | 50 per second, with a burst of 200; four times that for an IPv6 /48 |
 | Requests under way at the agent | 4,096 in total, 256 per IPv4 address or IPv6 /64, 1,024 per IPv6 /48; more get 503 |
 | First line and headers of an HTTP/1.1 request | 64 KB, or up to 128 KB if they come at once |
-| A connection without a request | ended by the agent after 120 s |
+| A connection without a request | ended by the agent after 120 s in which no answer has moved either |
 | A visitor that vanished without a word | noticed after about two minutes |
 | Connections per key | 16 |
 | Window per visitor | 2 MiB |
@@ -311,7 +311,8 @@ way of its own, and evapod waits for it already.
 1. On `SIGTERM` or Ctrl-C, `evapod run` tells the gateway: **I am leaving**.
 2. The gateway notes that for the whole run, whichever connection it hears it on. From then on this run comes last for new visitors: first the
    newest run that is not leaving, then the other ones. So another agent that stands by gets them at once. After it has
-   opened a stream for a visitor the gateway looks again, and takes the next agent if this one has begun to leave.
+   opened a stream for a visitor the gateway looks again, and takes the next agent if this one has begun to leave. An older agent behind the relay
+   does not count: it hears nothing as long as a newer one uses the relay too, and the gateway cannot see whether that one does.
 3. The agent finishes what is under way and says goodbye to its visitors, so that they come back on a new connection.
 4. It ends when nothing is under way, but not within a second of the gateway's confirmation, because a visitor may still be on the way to it. At the
    latest it ends 30 seconds after the signal. What is left then is cut, and the log says how many requests
@@ -328,8 +329,10 @@ a restart take the whole 30 seconds, and whoever came last is cut at the end, as
 - A new visitor, until the first answer. Browsers do not always try again when a new connection closes without one. This has its limit in the
   time for the TLS handshake and 5 seconds after it, because browsers also open connections that they do not use.
 - A goodbye, until it is over: for HTTP/2 one round trip, and at most 5 seconds.
-- **Not** a WebSocket, and not a stream of events that a browser's `EventSource` has asked for (`GET` with `Accept: text/event-stream`). They have
-  no end to wait for, so one open page would make every stop take 30 seconds. When nothing else is left on a connection, the agent ends them. Browsers
+- **Not** a WebSocket, and not a stream of events that a browser's `EventSource` has asked for (`GET` with `Accept: text/event-stream`, and an answer
+  with that `Content-Type`). They have
+  no end to wait for, so one open page would make every stop take 30 seconds. When nothing else is left on a connection, the agent ends them. Those that begin on
+  a connection that came after the signal stay until the agent ends: no other agent was there for them, and they would only come back again and again. Browsers
   open such a stream again by themselves, and a page with a WebSocket has to be able to. Other answers without an end do count, such as a
   camera's picture.
 
@@ -340,11 +343,13 @@ long as one round trip to the visitor.
 **What ends without waiting:**
 
 - **`evapod share`.** Whoever presses Ctrl-C there wants the page to be gone.
+- **An agent that takes longer than 35 seconds.** The gateway closes its connections then. Otherwise somebody with a stolen key could stay for good
+  and look like an agent that stops. Now they have to come back every 35 seconds, and the log of the gateway shows each time.
 - **A key without rights.** Revoking cuts a leaving agent as fast as any other. Its connections stay in the list of the key and count among the 16. When a
   place is needed, those of a leaving run go first, also for an older run. That is the one exception to section 4.
 - **A second signal,** for somebody who does not want to wait.
 
-An agent that leaves makes no new connections to the gateway, also when the names of its key change, and orders no certificates. Leaving cannot be
+An agent that leaves begins no new connections to the gateway, also when the names of its key change, and orders no certificates. Leaving cannot be
 taken back: the same key comes back as a new run. `evapod status` shows it on both sides, and does not end with an error because of it.
 
 **The protocol becomes `evapod/4`.** The change is small: the agent keeps its half of the stream open on which it has registered. When it ends that
@@ -362,8 +367,9 @@ notices that only after 10 more.
 What this does not solve:
 
 - **A gateway that stops** still cuts everybody. It has nobody to pass them to.
-- **An update by starting a second agent first, over the relay.** There only the agent that connected last gets anything, so the older one
-  loses its visitors before it is told to stop.
+- **An update by starting a second agent first, when the gateway has a relay.** The relay delivers only to the agent that connected last. An older
+  one that needs it loses its visitors before it is told to stop. One that reaches the gateway over UDP can lose downloads too, because
+  iroh chooses one way for each key and not for each connection ([issue 77](https://github.com/cloudhal-dev/evapod/issues/77)). Such an agent is restarted instead.
 - **Standing by needs a certificate** (section 5). A visitor who is sent to an agent without one gets an error, as today.
 - **A machine that shuts down** stops the web server too, and nothing says which one goes first.
 

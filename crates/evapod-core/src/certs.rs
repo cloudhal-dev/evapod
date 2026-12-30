@@ -183,6 +183,13 @@ impl HostCertificate {
         }
     }
 
+    /// Orders none and renews none from now on. What is there stays.
+    pub fn stop_orders(&self) {
+        if let Some(acme) = self.acme() {
+            acme.task.abort();
+        }
+    }
+
     fn acme(&self) -> Option<&Acme> {
         match &self.source {
             Source::Files { .. } => None,
@@ -252,6 +259,23 @@ mod tests {
 
     use super::*;
     use crate::transport::POST_QUANTUM;
+
+    #[tokio::test]
+    async fn no_certificate_is_ordered_after_the_orders_were_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = CertificateConfig::Acme(crate::config::AcmeConfig {
+            directory_url: "https://127.0.0.1:1/dir".into(),
+            cache_dir: folder.path().join("acme"),
+            ca_file: None,
+            check_address: None,
+        });
+        let certificate = HostCertificate::new("app.example.com", &config, HTTP_ALPN).unwrap();
+        let task = &certificate.acme().unwrap().task;
+        assert!(!task.is_finished());
+        certificate.stop_orders();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(task.is_finished());
+    }
 
     fn write_private(path: &std::path::Path, text: &str) {
         std::fs::write(path, text).unwrap();

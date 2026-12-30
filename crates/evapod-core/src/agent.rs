@@ -13,7 +13,7 @@ use futures_util::{StreamExt, future::try_join_all};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -21,31 +21,39 @@ use tracing::{debug, error, info, warn};
 use crate::{
     bandwidth::Bandwidth,
     config::{BandwidthConfig, EvapodConfig, GatewayAddress},
-    connector::Status,
+    connector::{Status, Stop},
     inflow::{self, Reader, Visitor},
     keys,
+    leaving::{Leaving, Stay},
     limits::{self, WaitingRoom},
     proxy::{Proxy, TlsSite},
     state::now,
     status::{self, AgentReport, Health, Report, SiteReport, plain},
     transport::{Closed, Connection, Endpoint, RecvStream, Relay, SendStream, resolve},
-    wire::{self, Register, Registered, VisitorHeader, close},
+    wire::{self, Register, Registered, VisitorHeader, close, reset},
 };
 
 const REGISTER: Duration = Duration::from_secs(10);
 const HEADER: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LONGEST_RETRY: Duration = Duration::from_secs(5);
+/// How long an agent that leaves may take to finish what is under way. The service files allow 45 seconds.
+const LEAVE: Duration = Duration::from_secs(30);
+/// How long it waits until the gateway knows. On a very bad line that can take longer.
+const CONFIRM: Duration = Duration::from_secs(2);
+/// After that, a visitor may still be on the way here.
+const LAST_VISITORS: Duration = Duration::from_secs(1);
 /// The same words for a key that was never known, so nobody learns more than that.
 const REFUSED: &str = "the gateway does not allow this agent's key. Its owner can allow it again, or give you a new code \
     for a new folder: \
     https://github.com/cloudhal-dev/evapod/blob/main/docs/service.md#when-the-gateway-does-not-allow-an-agent-any-more";
 
-/// Serves the sites until `stop`. It returns early only for an error that retrying cannot fix.
+/// Serves the sites until `stop`, and then finishes what is under way. It returns early only for an error that
+/// retrying cannot fix.
 pub async fn run(
     config: EvapodConfig,
     status: watch::Sender<Status>,
-    stop: CancellationToken,
+    stop: Stop,
 ) -> anyhow::Result<()> {
     let secret_key = keys::load(&config.secret_key_file)?;
     ensure!(!config.sites.is_empty(), "the configuration names no site");
@@ -77,6 +85,7 @@ pub async fn run(
         bandwidth: Bandwidth::new(&config.bandwidth),
         keep_trying: config.keep_trying,
         is_back: Notify::new(),
+        gateway_knows: CancellationToken::new(),
         // A later start has a higher number, as far as the clock is right.
         run: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
         state: Mutex::new(State {
@@ -90,8 +99,9 @@ pub async fn run(
     let socket = status::socket(config.status_socket.as_deref(), &config.secret_key_file);
     let connections = (0..config.connections.get()).map(|_| agent.keep_connected());
     let result = tokio::select! {
+        // An agent that leaves makes no new ones, so this ends when it has lost all.
         result = try_join_all(connections) => result.map(|_| ()),
-        () = stop.cancelled() => Ok(()),
+        () = agent.leave(&stop) => Ok(()),
         () = status::serve(socket, || Report::Agent(agent.tell())) => unreachable!("it never ends"),
     };
     // Sends the close, so the gateway stops choosing this agent at once.
@@ -111,6 +121,8 @@ struct Agent {
     keep_trying: Option<Duration>,
     /// Tells the other connections when one comes up.
     is_back: Notify,
+    /// Cancelled when the gateway has confirmed that this agent leaves.
+    gateway_knows: CancellationToken,
     run: u64,
     state: Mutex<State>,
     status: watch::Sender<Status>,
@@ -175,16 +187,68 @@ impl Agent {
             sites,
             visitors: self.proxy.visitors(),
             bandwidth: self.limits,
+            leaves_after: self
+                .leaving()
+                .has_begun()
+                .then(|| self.leaving().under_way().requests),
         }
+    }
+
+    fn leaving(&self) -> &Leaving {
+        self.proxy.leaving()
+    }
+
+    /// Waits for `stop`. Then it tells the gateway and returns when nothing is under way any more, or when the time
+    /// is up.
+    async fn leave(&self, stop: &Stop) {
+        stop.asked().await;
+        let knows = {
+            let state = self.state.lock().expect("no panic while held");
+            state.links.iter().any(|(link, _)| link.knows_leaving())
+        };
+        // Without a connection nothing can be finished. And a gateway of the version before would go on
+        // sending every new visitor here.
+        if !knows || stop.is_at_once() {
+            return;
+        }
+        for site in self.sites.values() {
+            site.certificate.stop_orders();
+        }
+        self.leaving().begin();
+        let seconds = LEAVE.as_secs();
+        info!(
+            "leaving: finishing what is under way, for {seconds} seconds at most. A second signal ends it at once"
+        );
+        let finished = async {
+            if timeout(CONFIRM, self.gateway_knows.cancelled())
+                .await
+                .is_err()
+            {
+                warn!("the gateway has not confirmed that this agent leaves");
+            }
+            sleep(LAST_VISITORS).await;
+            self.leaving().finished().await;
+        };
+        let why = tokio::select! {
+            () = finished => return info!("everything under way is finished"),
+            () = sleep(LEAVE) => "the time is up",
+            () = stop.asked_at_once() => "asked to stop at once",
+        };
+        let left = self.leaving().under_way();
+        warn!(
+            requests = left.requests,
+            unconfirmed = left.unconfirmed,
+            "{why}: cut the requests under way, and the connections whose end the gateway has not confirmed"
+        );
     }
 
     /// Keeps one of the connections.
     async fn keep_connected(&self) -> anyhow::Result<()> {
         let mut pause = FIRST_RETRY;
-        loop {
+        while !self.leaving().has_begun() {
             self.report(Status::Connecting, |_| {});
             let (is_refused, problem) = match self.connect().await {
-                Ok((connection, accepted)) => {
+                Ok((connection, accepted, line)) => {
                     pause = FIRST_RETRY;
                     self.report(Status::Connected, |state| {
                         state.links.push((connection.clone(), accepted));
@@ -192,10 +256,14 @@ impl Agent {
                         state.is_refused = false;
                     });
                     self.is_back.notify_waiters();
-                    let reason = self.serve(&connection).await;
+                    let reason = self.serve(&connection, line).await;
                     self.report(Status::Waiting, |state| {
                         state.links.retain(|(link, _)| link.id() != connection.id());
                     });
+                    if self.leaving().has_begun() {
+                        warn!(%reason, "lost a connection to the gateway while leaving");
+                        break;
+                    }
                     if is_closed_with(&reason, close::UNKNOWN_KEY) {
                         (true, REFUSED.into())
                     } else if is_closed_with(&reason, close::PUSHED_ASIDE) {
@@ -224,10 +292,12 @@ impl Agent {
             let is_back = self.is_back.notified();
             let longest = self.note(is_refused, &problem)?;
             tokio::select! {
-                () = tokio::time::sleep(pause.min(longest)) => pause = (pause * 2).min(longest),
+                () = sleep(pause.min(longest)) => pause = (pause * 2).min(longest),
                 () = is_back => pause = FIRST_RETRY,
+                () = self.leaving().begun() => {}
             }
         }
+        Ok(())
     }
 
     /// Remembers why there is no connection. Returns the longest pause before the next try, or an error if
@@ -256,15 +326,17 @@ impl Agent {
     }
 
     /// Returns the host names that the gateway accepted, too.
-    async fn connect(&self) -> anyhow::Result<(Connection, Vec<String>)> {
+    async fn connect(&self) -> anyhow::Result<(Connection, Vec<String>, Line)> {
         // Resolved on every try, so a gateway that moved is found again.
         let addresses = resolve(&self.gateway.addresses).await;
         let connection = self
             .endpoint
             .connect(self.gateway.id, addresses, self.gateway.relay_url.as_ref())
             .await?;
+        // Once it has registered, a visitor can be on the way here. So from then on it is finished.
+        ensure!(!self.leaving().has_begun(), "this agent is leaving");
         let answer = timeout(REGISTER, self.register(&connection)).await;
-        let answer = match answer.context("it takes too long").flatten() {
+        let (answer, line) = match answer.context("it takes too long").flatten() {
             Ok(answer) => answer,
             // The reason for a refusal is on the connection, not on the stream.
             Err(error) => match connection.close_reason() {
@@ -280,25 +352,45 @@ impl Agent {
             "the gateway accepted no host name"
         );
         info!(accepted = ?answer.accepted, "connected to the gateway");
-        Ok((connection, answer.accepted))
+        Ok((connection, answer.accepted, line))
     }
 
-    async fn register(&self, connection: &Connection) -> anyhow::Result<Registered> {
-        let (mut send, mut recv) = connection.open().await?;
+    async fn register(&self, connection: &Connection) -> anyhow::Result<(Registered, Line)> {
+        let (send, recv) = connection.open().await?;
+        let mut line = Line {
+            send,
+            recv,
+            is_over: false,
+        };
         let request = Register {
             hostnames: self.sites.keys().cloned().collect(),
             run: self.run,
         };
-        wire::write_message(&mut send, &request).await?;
-        wire::read_message(&mut recv).await
+        wire::write_message(&mut line.send, &request).await?;
+        let answer = wire::read_message(&mut line.recv).await?;
+        if !connection.knows_leaving() {
+            line.end();
+        }
+        Ok((answer, line))
     }
 
-    async fn serve(&self, connection: &Connection) -> Closed {
+    async fn serve(&self, connection: &Connection, mut line: Line) -> Closed {
         let mut visitors = JoinSet::new();
         let mut ways = connection.ways();
         let mut current = None;
+        let mut waits_for_gateway = false;
         loop {
             tokio::select! {
+                () = self.leaving().begun(), if !line.is_over => {
+                    line.end();
+                    waits_for_gateway = true;
+                }
+                heard = line.recv.read_chunk(1), if waits_for_gateway => {
+                    waits_for_gateway = false;
+                    if let Ok(None) = heard {
+                        self.gateway_knows.cancel();
+                    }
+                }
                 Some(way) = ways.next() => {
                     if current.as_ref() != Some(&way) {
                         info!("the way to the gateway: {way}");
@@ -310,9 +402,11 @@ impl Agent {
                         let (proxy, sites) = (self.proxy.clone(), self.sites.clone());
                         let (room, window) = (self.waiting_room.clone(), self.stream_window);
                         let bandwidth = self.bandwidth.clone();
+                        let stay = self.leaving().arrives();
                         visitors.spawn(async move {
                             let visitor = |address| Visitor::new(address, room, window);
-                            let served = serve_visitor(proxy, &sites, visitor, bandwidth, send, recv);
+                            let served =
+                                serve_visitor(proxy, &sites, visitor, bandwidth, send, recv, &stay);
                             if let Err(error) = served.await {
                                 debug!(error = format!("{error:#}"), "a visitor connection ended early");
                             }
@@ -322,6 +416,31 @@ impl Agent {
                 },
                 Some(_) = visitors.join_next() => {}
             }
+        }
+    }
+}
+
+/// The stream on which this agent has registered.
+struct Line {
+    send: SendStream,
+    recv: RecvStream,
+    is_over: bool,
+}
+
+impl Line {
+    /// Says that this agent leaves, or with the version before that it has registered.
+    fn end(&mut self) {
+        self.is_over = true;
+        // An error means that the connection has ended.
+        let _ = self.send.finish();
+    }
+}
+
+impl Drop for Line {
+    /// The stream would end by itself, and the gateway would take that for leaving.
+    fn drop(&mut self) {
+        if !self.is_over {
+            self.send.reset(reset::NOT_LEAVING);
         }
     }
 }
@@ -337,6 +456,7 @@ async fn serve_visitor(
     bandwidth: Bandwidth,
     send: SendStream,
     mut recv: RecvStream,
+    stay: &Arc<Stay>,
 ) -> anyhow::Result<()> {
     let header = timeout(HEADER, VisitorHeader::read(&mut recv))
         .await
@@ -345,8 +465,11 @@ async fn serve_visitor(
         .get(&header.server_name)
         .with_context(|| format!("no site {:?} here", header.server_name))?;
     let visitor = visitor(header.address.ip());
+    let confirmed = send.confirmed();
     let reader = Reader::new(visitor.clone(), recv, send.stopped());
     // An upload that waits for its turn waits in the room, like one that waits for its origin.
     let io = bandwidth.limit(tokio::io::join(reader, send));
-    proxy.serve(io, visitor, site.clone()).await
+    proxy.serve(io, visitor, site.clone(), stay).await?;
+    stay.ends(confirmed).await;
+    Ok(())
 }

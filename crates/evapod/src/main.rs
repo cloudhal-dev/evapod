@@ -17,7 +17,7 @@ use clap_complete::Shell;
 use evapod_core::{
     cloudflared::guard,
     config::{self, AgentConfig, ConnectorConfig, GatewayConfig},
-    connector::{Connector, Status},
+    connector::{Connector, Status, Stop},
     gateway::Gateway,
     join, keys,
     limits::raise_open_files,
@@ -26,7 +26,6 @@ use evapod_core::{
     transport::{self, PeerKey},
 };
 use tokio::{signal, sync::watch};
-use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -198,7 +197,7 @@ fn main() -> anyhow::Result<()> {
             if keep_trying && let ConnectorConfig::Evapod(config) = &mut config.connector {
                 config.keep_trying = Some(LONGEST_PAUSE);
             }
-            runtime()?.block_on(run(config, std::future::pending()))?;
+            finish(run(config))?;
         }
         Command::Share {
             what,
@@ -208,7 +207,7 @@ fn main() -> anyhow::Result<()> {
             hours,
         } => {
             let code = code.map(typed).transpose()?;
-            runtime()?.block_on(share::share(&what, code.as_deref(), folder, public, hours))?;
+            finish(share::share(&what, code.as_deref(), folder, public, hours))?;
         }
         Command::Status {
             json,
@@ -217,7 +216,7 @@ fn main() -> anyhow::Result<()> {
             config,
         } => {
             let expected = status::Expected { no_dns, standby };
-            runtime()?.block_on(status::show(&config, json, expected))?;
+            finish(status::show(&config, json, expected))?;
         }
         Command::Keygen { file } => println!("{}", keys::create(&file)?),
         Command::Guard {
@@ -354,6 +353,16 @@ async fn join(code: &str, origin: &str, folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs `work` to its end. What it leaves behind gets a moment to stop and no more: the system can take 20 seconds
+/// for a name when no DNS server answers, and dropping the runtime would wait for that. A write that takes longer is
+/// lost, so this is not for the commands that store rights and invitations.
+fn finish<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let runtime = runtime()?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -364,9 +373,10 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 async fn gateway(file: &Path) -> anyhow::Result<()> {
     let config: GatewayConfig = config::load(file)?;
     ask_for_files(config.limits.max_visitors);
+    let mut signals = Signals::new()?;
     let gateway = Gateway::start(config).await?;
     tokio::select! {
-        result = stop_signal() => result?,
+        result = signals.next() => result?,
         result = reload_on_signal(file, &gateway) => result?,
     }
     gateway.shutdown().await;
@@ -406,13 +416,30 @@ fn ask_for_files(needed: usize) {
     }
 }
 
-/// Runs the connector until a signal comes. `meanwhile` goes on next to it.
-/// Until a signal comes, `meanwhile` ends, or the connector gives up.
-async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow::Result<()> {
+/// Runs the connector until a signal comes and what is under way is finished, or until it gives up. A second
+/// signal is for somebody who does not want to wait.
+async fn run(config: AgentConfig) -> anyhow::Result<()> {
+    let stop = Stop::default();
+    let mut signals = Signals::new()?;
+    let asked = async {
+        signals.next().await?;
+        stop.gently();
+        signals.next().await?;
+        stop.at_once();
+        anyhow::Ok(())
+    };
+    run_until(config, &stop, asked).await
+}
+
+/// Runs the connector until it ends. `meanwhile` goes on next to it and can tell it to `stop`.
+async fn run_until(
+    config: AgentConfig,
+    stop: &Stop,
+    meanwhile: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
     // With `cloudflared`, each request also has a connection from there.
     ask_for_files(2 * MAX_REQUESTS);
     let (status, mut changes) = watch::channel(Status::Connecting);
-    let stop = CancellationToken::new();
     let connector = Connector::from(config.connector).run(status, stop.clone());
     tokio::spawn(async move {
         while changes.changed().await.is_ok() {
@@ -422,23 +449,57 @@ async fn run(config: AgentConfig, meanwhile: impl Future<Output = ()>) -> anyhow
     tokio::pin!(connector);
     tokio::select! {
         result = &mut connector => return result,
-        result = stop_signal() => result?,
-        () = meanwhile => {}
+        result = meanwhile => result?,
     }
-    stop.cancel();
     connector.await
 }
 
-async fn stop_signal() -> anyhow::Result<()> {
+/// The signals that ask to stop. As long as this is there, none is missed.
+struct Signals {
     #[cfg(unix)]
-    {
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = signal::ctrl_c() => result?,
-            _ = terminate.recv() => {}
-        }
+    terminate: signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: signal::unix::signal(signal::unix::SignalKind::terminate())?,
+            #[cfg(unix)]
+            interrupt: signal::unix::signal(signal::unix::SignalKind::interrupt())?,
+        })
     }
-    #[cfg(not(unix))]
-    signal::ctrl_c().await?;
-    Ok(())
+
+    async fn next(&mut self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+        #[cfg(not(unix))]
+        signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_ends_although_the_system_still_looks_for_a_name() {
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let ended = finish(async {
+            tokio::task::spawn_blocking(move || waits.recv_timeout(Duration::from_secs(20)));
+            // It has to run already, because one that waits is just dropped.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        });
+        ended.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(go_on);
+    }
 }

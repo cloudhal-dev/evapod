@@ -2,6 +2,7 @@
 //! the agent registered for it. It has no certificate for the sites and cannot read the traffic.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
@@ -16,8 +17,9 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::watch,
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -31,8 +33,13 @@ use crate::{
     splice::{Room, splice},
     state::{State, now},
     status::{self, GatewayReport, RelayReport, Report, ServingAgent},
-    transport::{Connection, Endpoint, Incoming, PeerKey, Relay, RelayServer, SecretKey},
-    wire::{self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close},
+    transport::{
+        Closed, Connection, Endpoint, Incoming, PeerKey, RecvStream, Relay, RelayServer, SecretKey,
+        SendStream, Way,
+    },
+    wire::{
+        self, Join, Joined, MAX_CONNECTIONS, Register, Registered, VisitorHeader, close, reset,
+    },
 };
 
 const AGENT_HANDSHAKE: Duration = Duration::from_secs(10);
@@ -43,6 +50,9 @@ const KEEP_ALIVE: TcpKeepalive = TcpKeepalive::new()
     .with_time(Duration::from_secs(60))
     .with_interval(Duration::from_secs(15))
     .with_retries(4);
+/// How long an agent may be leaving. It takes 30 seconds itself. Without this limit, somebody with a stolen key could
+/// stay for good and would look like an agent that stops.
+const LEAVING: Duration = Duration::from_secs(35);
 const WATCH_STATE: Duration = Duration::from_secs(1);
 /// Agent handshakes under way at once. More are refused, so a flood cannot pile them up, and one
 /// address cannot keep all agents out. Over the relay the key counts as the address. An agent begins up to
@@ -100,6 +110,26 @@ impl AllowList {
 struct Served {
     run: u64,
     connection: Connection,
+    leaves: Leaves,
+}
+
+/// Since when a run leaves, if it does. All its connections have the same one.
+type Leaves = Arc<watch::Sender<Option<Instant>>>;
+
+impl Served {
+    fn is_leaving(&self) -> bool {
+        self.leaves.borrow().is_some()
+    }
+
+    /// `has_relay` is whether this gateway has one.
+    fn standing(&self, has_relay: bool) -> Standing {
+        Standing {
+            run: self.run,
+            is_leaving: self.is_leaving(),
+            // The way is not always known.
+            by_relay: has_relay && !matches!(self.connection.way(), Some(Way::Direct(_))),
+        }
+    }
 }
 
 /// Who may serve what, and who does: the connections of agents, by what is asked of them. The newest
@@ -177,14 +207,20 @@ impl Shared {
             .iter()
             .map(|(key, names)| {
                 let served = agents.by_key.get(key).map_or(&[][..], Vec::as_slice);
-                let runs: HashSet<_> = served.iter().map(|served| served.run).collect();
+                let runs = |leaving| {
+                    let runs = served
+                        .iter()
+                        .filter(|served| served.is_leaving() == leaving);
+                    runs.map(|served| served.run).collect::<HashSet<_>>().len()
+                };
                 let mut hostnames: Vec<_> = names.iter().cloned().collect();
                 hostnames.sort();
                 ServingAgent {
                     key: *key,
                     hostnames,
                     links: served.iter().map(|s| (&s.connection).into()).collect(),
-                    runs: runs.len(),
+                    runs: runs(false),
+                    leaving_runs: runs(true),
                 }
             })
             .collect();
@@ -538,7 +574,7 @@ async fn forward_visitor(
         agents.by_name.get(&hello.server_name).cloned()
     };
     let turn = shared.turn.fetch_add(1, Ordering::Relaxed);
-    let Some(candidates) = candidates else {
+    let Some(mut candidates) = candidates else {
         refuse(stream, hello::ALERT_UNRECOGNIZED_NAME).await;
         anyhow::bail!("no agent serves {:?}", hello.server_name);
     };
@@ -547,13 +583,28 @@ async fn forward_visitor(
         server_name: hello.server_name,
     }
     .encode();
-    for agent in order(candidates, |served| served.run, turn) {
+    let standing = |served: &Served| served.standing(shared.relay.is_some());
+    loop {
+        candidates = order(candidates, standing, turn);
+        if candidates.is_empty() {
+            break;
+        }
+        let agent = candidates.remove(0);
         let opened = timeout(OPEN_STREAM, async {
             let (mut send, recv) = agent.connection.open().await?;
             send.write_all(&header).await?;
             anyhow::Ok((send, recv))
         });
-        if let Ok(Ok((send, recv))) = opened.await {
+        if let Ok(Ok((mut send, recv))) = opened.await {
+            // It may have begun to leave meanwhile. Nothing of the visitor has been read yet, so another one
+            // can take the connection. If none does, this one comes back, as the last.
+            let run = agent.run;
+            let is_better = |other: &Served| standing(other).rank(run) > Rank::Leaving;
+            if agent.is_leaving() && candidates.iter().any(is_better) {
+                send.reset(reset::NOT_NEEDED);
+                candidates.push(agent);
+                continue;
+            }
             let stall = Duration::from_millis(shared.limits.stall_timeout_ms);
             let room = Room {
                 room: &shared.waiting_room,
@@ -567,18 +618,65 @@ async fn forward_visitor(
     anyhow::bail!("no agent took the connection")
 }
 
-/// The order in which to try the connections of a host name. Those of the newest run take turns at
-/// being first. Older runs come last: an agent that was killed looks alive until its idle timeout.
+/// What decides who gets a new visitor.
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    run: u64,
+    is_leaving: bool,
+    by_relay: bool,
+}
+
+/// Which connections come first, the best last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// The relay brings a key's packets only to the agent that came last. So as long as that is there, an older one
+    /// hears nothing, although it looks alive until its idle timeout.
+    Deaf,
+    Leaving,
+    Serving,
+}
+
+impl Standing {
+    /// `newest` is the newest run that is connected.
+    fn rank(self, newest: u64) -> Rank {
+        match self {
+            Self {
+                by_relay: true,
+                run,
+                ..
+            } if run < newest => Rank::Deaf,
+            Self {
+                is_leaving: true, ..
+            } => Rank::Leaving,
+            _ => Rank::Serving,
+        }
+    }
+}
+
+/// The order in which to try the connections of a host name. Those of the newest run that is not leaving take
+/// turns at being first. Older runs come after it: an agent that was killed looks alive until its idle timeout.
 /// An older run stays older when it reconnects.
-fn order<T>(mut candidates: Vec<T>, run: impl Fn(&T) -> u64, turn: usize) -> Vec<T> {
-    let Some(newest) = candidates.iter().map(&run).max() else {
-        return candidates;
+fn order<T>(candidates: Vec<T>, standing: impl Fn(&T) -> Standing, turn: usize) -> Vec<T> {
+    // Asked once for each, because a run can begin to leave at any moment.
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .map(|one| (standing(&one), one))
+        .collect();
+    let newest = candidates.iter().map(|(standing, _)| standing.run).max();
+    let rank = |standing: Standing| (standing.rank(newest.unwrap_or_default()), standing.run);
+    let ranked = candidates
+        .into_iter()
+        .rev()
+        .map(|(standing, one)| (rank(standing), one));
+    let mut candidates: Vec<_> = ranked.collect();
+    let Some(first) = candidates.iter().map(|(rank, _)| *rank).max() else {
+        return Vec::new();
     };
-    candidates.reverse();
-    candidates.sort_by_key(|candidate| run(candidate) != newest);
-    let same = candidates.iter().filter(|c| run(c) == newest).count();
+    candidates.sort_by_key(|(rank, _)| (*rank != first, Reverse(rank.0)));
+    let same = candidates.iter().filter(|(rank, _)| *rank == first);
+    let same = same.count();
     candidates[..same].rotate_left(turn % same);
-    candidates
+    candidates.into_iter().map(|(_, one)| one).collect()
 }
 
 /// Tells a visitor why there is no answer. The ClientHello is still unread, and closing a socket
@@ -610,10 +708,11 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
         agents.spawn(async move {
             match timeout(AGENT_HANDSHAKE, admit_agent(incoming, shared)).await {
                 Ok(Ok(None)) => {}
-                Ok(Ok(Some((connection, _registration)))) => {
+                Ok(Ok(Some((registration, stream)))) => {
                     drop(place);
-                    let reason = connection.closed().await;
-                    info!(agent = %connection.peer().short(), %reason, "an agent left");
+                    let reason = registration.until_closed(stream).await;
+                    let agent = registration.connection.peer();
+                    info!(agent = %agent.short(), %reason, "a connection of an agent ended");
                 }
                 Ok(Err(error)) => warn!(error = format!("{error:#}"), "refused an agent"),
                 Err(_) => warn!("an agent did not register in time"),
@@ -622,10 +721,14 @@ async fn accept_agents(endpoint: Endpoint, shared: Arc<Shared>) {
     }
 }
 
+/// The stream on which an agent has registered.
+type Line = (SendStream, RecvStream);
+
+/// Returns the stream when the agent will say on it that it leaves.
 async fn admit_agent(
     incoming: Incoming,
     shared: Arc<Shared>,
-) -> anyhow::Result<Option<(Connection, Registration)>> {
+) -> anyhow::Result<Option<(Registration, Option<Line>)>> {
     let connection = incoming.accept().await?;
     let key = connection.peer();
     let known = || {
@@ -652,9 +755,12 @@ async fn admit_agent(
         }
     };
     wire::write_message(&mut send, &answer).await?;
-    send.finish()?;
     info!(agent = %key.short(), accepted = ?answer.accepted, refused = ?answer.refused, "an agent registered");
-    Ok(Some((connection, registration)))
+    if connection.knows_leaving() {
+        return Ok(Some((registration, Some((send, recv)))));
+    }
+    send.finish()?;
+    Ok(Some((registration, None)))
 }
 
 /// Serves somebody who dialed with the key of an invitation.
@@ -709,6 +815,7 @@ fn give_rights(
 struct Registration {
     shared: Arc<Shared>,
     connection: Connection,
+    leaves: Leaves,
 }
 
 impl Registration {
@@ -719,10 +826,6 @@ impl Registration {
         request: Register,
     ) -> Result<(Self, Registered), (u32, &'static str)> {
         let run = request.run;
-        let served = Served {
-            run,
-            connection: connection.clone(),
-        };
         let mut agents = shared.agents.write().expect("no panic while held");
         // It had rights when it came, and may have waited until they were gone.
         if !agents.allowed.knows(&connection.peer()) {
@@ -731,24 +834,32 @@ impl Registration {
         let answer = agents.allowed.check(&connection.peer(), request.hostnames);
         let same_key = agents.by_key.entry(connection.peer()).or_default();
         if same_key.len() >= MAX_CONNECTIONS.into() {
-            let runs: Vec<_> = same_key.iter().map(|served| served.run).collect();
+            let runs = same_key.iter().map(|s| (s.run, s.is_leaving()));
             let too_many = (close::TOO_MANY, "this key has too many connections");
-            let old = to_push_aside(&runs, run).ok_or(too_many)?;
+            let old = to_push_aside(&runs.collect::<Vec<_>>(), run).ok_or(too_many)?;
             let old = same_key[old].connection.clone();
-            warn!(agent = %old.peer().short(), "a newer run of an agent pushed an older one aside");
+            warn!(agent = %old.peer().short(), "another run of an agent took the place of this one");
             old.close(
                 close::PUSHED_ASIDE,
-                "a newer run of this key took the place",
+                "another run of this key took the place",
             );
             agents.remove(&old);
         }
         let same_key = agents.by_key.entry(connection.peer()).or_default();
-        if !same_key.is_empty() && same_key.iter().all(|other| other.run != run) {
+        let same_run = same_key.iter().find(|other| other.run == run);
+        let leaves = same_run.map(|other| other.leaves.clone());
+        if leaves.is_none() && same_key.iter().any(|other| !other.is_leaving()) {
             warn!(
                 agent = %connection.peer().short(),
                 "this key is connected twice: a restart looks like this for a moment, a stolen key too"
             );
         }
+        let leaves = leaves.unwrap_or_default();
+        let served = Served {
+            run,
+            connection: connection.clone(),
+            leaves: leaves.clone(),
+        };
         same_key.push(served.clone());
         for hostname in &answer.accepted {
             let same_name = agents.by_name.entry(hostname.clone()).or_default();
@@ -758,16 +869,81 @@ impl Registration {
         let registration = Self {
             shared,
             connection: connection.clone(),
+            leaves,
         };
         Ok((registration, answer))
     }
+
+    /// Waits for the end of the connection. Meanwhile the agent may say that it leaves, and nothing else.
+    async fn until_closed(&self, line: Option<Line>) -> Closed {
+        let agent = self.connection.peer();
+        let (mut send, mut recv) = line.unzip();
+        let unexpected = || {
+            let reason = "an agent opens one stream, and says no more on it than that it leaves";
+            self.connection.close(close::UNEXPECTED, reason);
+        };
+        let too_long = async {
+            let mut leaves = self.leaves.subscribe();
+            // The sender lives as long as `self`.
+            let since = leaves.wait_for(Option::is_some).await.map(|since| *since);
+            let since = since.ok().flatten().unwrap_or_else(Instant::now);
+            sleep(LEAVING.saturating_sub(since.elapsed())).await;
+            let reason = "it takes too long to leave";
+            warn!(agent = %agent.short(), "closing a connection of an agent: {reason}");
+            self.connection.close(close::UNEXPECTED, reason);
+            std::future::pending::<()>().await;
+        };
+        let mut too_long = std::pin::pin!(too_long);
+        loop {
+            let listen = async {
+                match &mut recv {
+                    Some(recv) => recv.read_chunk(1).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                reason = self.connection.closed() => return reason,
+                // What it sends there would wait in the memory, and nobody would read it.
+                Ok(_) = self.connection.accept() => unexpected(),
+                () = &mut too_long => {}
+                heard = listen => {
+                    // The first answer counts: after an error the library calls it a normal end.
+                    recv = None;
+                    match heard {
+                        Ok(None) => {
+                            // It says so on each of its connections.
+                            let is_first = self.leaves.send_if_modified(|since| {
+                                let is_first = since.is_none();
+                                since.get_or_insert_with(Instant::now);
+                                is_first
+                            });
+                            if is_first {
+                                info!(agent = %agent.short(), "an agent is leaving");
+                            }
+                            // Dropping it ends it, and that is the answer.
+                            drop(send.take());
+                        }
+                        Ok(Some(_)) => unexpected(),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Which connection of a key makes room for one of `run`: the oldest of the oldest run. A run never
-/// pushes a newer one aside, or two of them would take each other's place for ever.
-fn to_push_aside(runs: &[u64], run: u64) -> Option<usize> {
-    let (index, oldest) = runs.iter().enumerate().min_by_key(|(_, run)| **run)?;
-    (*oldest < run).then_some(index)
+/// Which connection of a key makes room for one of `run`. For each it gets the run and whether that is
+/// leaving. First goes the oldest run that leaves, and after those the oldest of all, but only for a newer one: if
+/// a run could push a newer one aside, two of them would take each other's place for ever. A run that leaves
+/// itself gets no place of another.
+fn to_push_aside(runs: &[(u64, bool)], run: u64) -> Option<usize> {
+    if runs.contains(&(run, true)) {
+        return None;
+    }
+    let rank = |(run, is_leaving): (u64, bool)| (!is_leaving, run);
+    let all = runs.iter().enumerate();
+    let (index, (oldest, is_leaving)) = all.min_by_key(|(_, run)| rank(**run))?;
+    (*is_leaving || *oldest < run).then_some(index)
 }
 
 impl Drop for Registration {
@@ -784,8 +960,110 @@ mod tests {
     use super::*;
     use crate::{
         config::{CertificateConfig, CertificateFiles, GatewayRelayConfig, TransportSettings},
+        connector::{Status, Stop},
         transport::{Relay, RelayUrl},
     };
+
+    /// A gateway for one agent, on this machine only, and a function that finds its files.
+    async fn small() -> (Gateway, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["gateway", "agent"] {
+            crate::keys::create(&dir.path().join(name)).unwrap();
+        }
+        let agent = crate::keys::load(&dir.path().join("agent")).unwrap();
+        let gateway = Gateway::start(GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            quic_listen: "127.0.0.1:0".parse().unwrap(),
+            redirect_listen: None,
+            secret_key_file: dir.path().join("gateway"),
+            status_socket: None,
+            relay: None,
+            join: None,
+            limits: LimitsConfig::default(),
+            transport: TransportSettings::default(),
+            agents: vec![AllowedAgent {
+                key: agent.public(),
+                hostnames: vec!["app.example.com".into()],
+            }],
+        });
+        (gateway.await.unwrap(), dir)
+    }
+
+    /// Its stream ends right after the registration, and the gateway must not take that for leaving.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_of_the_version_before_is_served_as_before() {
+        let (gateway, dir) = small().await;
+        let key = crate::keys::load(&dir.path().join("agent")).unwrap();
+        let settings = TransportSettings::default();
+        let agent = Endpoint::dialing(key, None, &settings).await.unwrap();
+        let address = gateway.quic_addresses()[0];
+        let connection = agent.connect_as_before(gateway.id(), address).await;
+        let connection = connection.unwrap();
+        let (mut send, mut recv) = connection.open().await.unwrap();
+        let register = Register {
+            hostnames: vec!["app.example.com".into()],
+            run: 1,
+        };
+        wire::write_message(&mut send, &register).await.unwrap();
+        send.finish().unwrap();
+        let answer: Registered = wire::read_message(&mut recv).await.unwrap();
+        assert_eq!(answer.accepted, register.hostnames);
+        // The gateway ends its half as well, and that is all.
+        assert!(recv.read_chunk(1).await.unwrap().is_none());
+        assert!(
+            timeout(Duration::from_millis(300), connection.closed())
+                .await
+                .is_err()
+        );
+        let agents = gateway.shared.tell(gateway.id(), 0).agents;
+        assert_eq!((agents[0].runs, agents[0].leaving_runs), (1, 0));
+        agent.close().await;
+        gateway.shutdown().await;
+    }
+
+    /// It would go on sending every new visitor to an agent that leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_does_not_wait_when_its_gateway_is_of_the_version_before() {
+        let (gateway, dir) = small().await;
+        gateway.endpoint.listen_as_before();
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(["app.example.com".to_owned()]).unwrap();
+        let certificate = certificate.self_signed(&key).unwrap().pem();
+        std::fs::write(dir.path().join("cert"), certificate).unwrap();
+        // The file is there already, so its rights stay as they are.
+        crate::keys::create(&dir.path().join("key")).unwrap();
+        std::fs::write(dir.path().join("key"), key.serialize_pem()).unwrap();
+        let config = serde_json::json!({
+            "secret_key_file": dir.path().join("agent"),
+            "gateway": {
+                "id": gateway.id().to_string(),
+                "addresses": [gateway.quic_addresses()[0].to_string()],
+            },
+            "site": [{
+                "hostname": "app.example.com",
+                "certificate": {
+                    "from": "files",
+                    "cert_file": dir.path().join("cert"),
+                    "key_file": dir.path().join("key"),
+                },
+                "ingress": [],
+            }],
+        });
+        let config = serde_json::from_value(config).unwrap();
+        let (sender, mut status) = tokio::sync::watch::channel(Status::Connecting);
+        let stop = Stop::default();
+        let agent = tokio::spawn(crate::agent::run(config, sender, stop.clone()));
+        let connected = status.wait_for(|status| *status == Status::Connected);
+        timeout(Duration::from_secs(10), connected)
+            .await
+            .unwrap()
+            .unwrap();
+        stop.gently();
+        // It would wait three seconds: until the gateway confirms, and for the last visitors.
+        let ended = timeout(Duration::from_millis(2_500), agent).await;
+        ended.expect("it waits").unwrap().unwrap();
+        gateway.shutdown().await;
+    }
 
     /// Everybody on the relay comes from no address.
     #[tokio::test(flavor = "multi_thread")]
@@ -887,22 +1165,65 @@ mod tests {
     fn connections_of_the_newest_run_take_turns() {
         // Run 1 is still there while run 2 has three connections, and has just reconnected once.
         let all = vec![(1, 'a'), (2, 'c'), (2, 'd'), (2, 'e'), (1, 'b')];
-        let tried = |turn| -> String {
-            let order = order(all.clone(), |(run, _)| *run, turn);
-            order.into_iter().map(|(_, name)| name).collect()
+        let of_all = |turn| tried(&all, None, turn);
+        assert_eq!(of_all(0), "edcba");
+        assert_eq!(of_all(1), "dceba");
+        assert_eq!(of_all(2), "cedba");
+        assert_eq!(of_all(3), "edcba");
+        assert_eq!(tried(&[], None, 1), "");
+    }
+
+    /// The names of the connections in their order, when one of the runs leaves.
+    fn tried(all: &[(u64, char)], leaving: Option<u64>, turn: usize) -> String {
+        let standing = |(run, name): &(u64, char)| Standing {
+            run: *run,
+            is_leaving: leaving == Some(*run),
+            by_relay: name.is_uppercase(),
         };
-        assert_eq!(tried(0), "edcba");
-        assert_eq!(tried(1), "dceba");
-        assert_eq!(tried(2), "cedba");
-        assert_eq!(tried(3), "edcba");
-        assert!(order(Vec::<(u64, char)>::new(), |(run, _)| *run, 1).is_empty());
+        let order = order(all.to_vec(), standing, turn);
+        order.into_iter().map(|(_, name)| name).collect()
+    }
+
+    #[test]
+    fn a_run_that_leaves_comes_last() {
+        let all = [(3, 'x'), (3, 'y'), (1, 'a'), (2, 'b'), (2, 'c')];
+        assert_eq!(tried(&all, Some(3), 0), "cbayx");
+        assert_eq!(tried(&all, Some(3), 1), "bcayx");
+        assert_eq!(tried(&all, Some(1), 0), "yxcba");
+        // The only one goes on, and its connections take turns.
+        assert_eq!(tried(&all[..2], Some(3), 0), "yx");
+        assert_eq!(tried(&all[..2], Some(3), 1), "xy");
+    }
+
+    /// The relay brings nothing to it as long as the newer one is there, also when that leaves.
+    #[test]
+    fn an_older_run_behind_the_relay_comes_after_one_that_leaves() {
+        assert_eq!(tried(&[(1, 'A'), (2, 'B')], Some(2), 0), "BA");
+        assert_eq!(tried(&[(1, 'a'), (2, 'B')], Some(2), 0), "aB");
+        assert_eq!(tried(&[(1, 'A'), (2, 'b')], Some(1), 0), "bA");
+        // This is an update: the older one leaves, and the newer one hears.
+        assert_eq!(tried(&[(1, 'A'), (2, 'B')], Some(1), 0), "BA");
+        assert_eq!(tried(&[(1, 'A'), (2, 'B')], None, 0), "BA");
     }
 
     #[test]
     fn only_a_newer_run_pushes_a_connection_aside() {
-        assert_eq!(to_push_aside(&[2, 1, 1], 3), Some(1));
-        assert_eq!(to_push_aside(&[2, 2], 2), None);
-        assert_eq!(to_push_aside(&[2, 3], 1), None);
+        let stay = |runs: &[u64]| -> Vec<_> { runs.iter().map(|run| (*run, false)).collect() };
+        assert_eq!(to_push_aside(&stay(&[2, 1, 1]), 3), Some(1));
+        assert_eq!(to_push_aside(&stay(&[2, 2]), 2), None);
+        assert_eq!(to_push_aside(&stay(&[2, 3]), 1), None);
+    }
+
+    #[test]
+    fn a_run_that_leaves_makes_room_first_also_for_an_older_one() {
+        assert_eq!(
+            to_push_aside(&[(1, false), (3, true), (2, true)], 4),
+            Some(2)
+        );
+        assert_eq!(to_push_aside(&[(2, false), (3, true)], 2), Some(1));
+        // It takes nothing from the others itself.
+        assert_eq!(to_push_aside(&[(1, false), (3, true)], 3), None);
+        assert_eq!(to_push_aside(&[(1, true), (3, true)], 3), None);
     }
 
     #[test]

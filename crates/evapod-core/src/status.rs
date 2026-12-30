@@ -51,8 +51,12 @@ pub struct ServingAgent {
     pub key: PeerKey,
     pub hostnames: Vec<String>,
     pub links: Vec<Link>,
-    /// More than one is what a restart looks like, and also what a stolen key looks like.
+    /// Without those that leave. More than one is what a restart looks like, and also what a stolen key
+    /// looks like.
     pub runs: usize,
+    /// They finish what is under way, and get new visitors only when there is no other.
+    #[serde(default)]
+    pub leaving_runs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +67,9 @@ pub struct AgentReport {
     pub sites: Vec<SiteReport>,
     pub visitors: VisitorCounts,
     pub bandwidth: BandwidthConfig,
+    /// Set when the agent is leaving: how many requests it still has to finish.
+    #[serde(default)]
+    pub leaves_after: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,13 +11,15 @@ use anyhow::{Context, bail, ensure};
 use evapod_core::{
     certs::CertificateState,
     config::{self, AgentConfig, CertificateConfig, ConnectorConfig, EvapodConfig, IngressConfig},
-    connector::Status,
+    connector::{Status, Stop},
     ingress::Ingress,
     join,
     link::{LinkKey, Shared},
     status::{self, AgentReport, Report},
 };
 use tokio::{net::TcpStream, time::timeout};
+
+use crate::Signals;
 
 /// How often it looks for something new to say.
 const LOOK: Duration = Duration::from_millis(250);
@@ -82,11 +84,18 @@ pub async fn share(
     let time = Duration::from_secs(60 * 60) * hours;
     let telling = timeout(time, tell(socket, config.clone(), origin, public, hours));
     let connector = ConnectorConfig::Evapod(config);
-    let time_is_up = async {
-        let _ = telling.await;
-        eprintln!("The time is up.");
+    let stop = Stop::default();
+    let mut signals = Signals::new()?;
+    // Then the page shall be gone, and nobody waits for a visitor.
+    let until_it_ends = async {
+        tokio::select! {
+            result = signals.next() => result?,
+            _ = telling => eprintln!("The time is up."),
+        }
+        stop.at_once();
+        anyhow::Ok(())
     };
-    let ended = crate::run(AgentConfig { connector }, time_is_up).await;
+    let ended = crate::run_until(AgentConfig { connector }, &stop, until_it_ends).await;
     ended.with_context(|| {
         format!(
             "not shared any more. If the gateway took this address back, move {} away and ask for \
@@ -278,6 +287,7 @@ mod tests {
             }],
             visitors: VisitorCounts::default(),
             bandwidth: BandwidthConfig::default(),
+            leaves_after: None,
         };
         assert_eq!(stage(&report), Stage::Connecting(None));
         report.health.state = Status::Connected;
