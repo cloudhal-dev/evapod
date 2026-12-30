@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 real=${1:+$(cd "$1" && pwd)}
 work=$(cd "$(mktemp -d)" && pwd -P)
 server=
-trap '[ -z "$server" ] || { kill "$server"; wait "$server" 2>/dev/null || true; }; chmod -R u+w "${work:?}"; rm -rf "${work:?}"' EXIT
+trap '[ -z "$server" ] || { kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; }; chmod -R u+w "${work:?}"; rm -rf "${work:?}"' EXIT
 failed=0
 ok() { echo "ok      $1"; }
 bad() { echo "FAILED  $1"; sed 's/^/        /' "$work/said"; failed=1; }
@@ -63,7 +63,7 @@ os.chdir(sys.argv[1])
 # Not HTTPServer: it asks the DNS for its own name first, and some machines wait long for that.
 class Server(socketserver.ThreadingTCPServer): daemon_threads = True
 server = Server(("127.0.0.1", 0), Handler)
-print(server.server_port, flush=True)
+print(server.server_address[1], flush=True)
 server.serve_forever()
 P
 www=$work/www; echo 0.2.0 > "$www/latest"; : > "$www/how"
