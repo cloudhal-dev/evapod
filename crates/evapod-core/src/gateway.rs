@@ -848,13 +848,16 @@ mod tests {
 
         // It never says what it wants to serve, so each of these keeps its place for a while.
         let hostile = agent("hostile").await;
+        let began = Instant::now();
         let connections =
             (0..=MAX_HANDSHAKES_PER_ADDRESS).map(|_| hostile.connect(gateway.id(), [], Some(&url)));
         let connections = futures_util::future::join_all(connections).await;
         let held: Vec<_> = connections.into_iter().flatten().collect();
-        assert!(held.len() >= MAX_HANDSHAKES_PER_ADDRESS, "{}", held.len());
-        // One try and no clock. On a machine that needs longer for the above than a place is kept, places are
-        // free again. Then this shows nothing, but it does not fail either.
+        // On a machine that needs longer than that for so many, places are free again. Then this test shows
+        // nothing, but it does not fail either.
+        if began.elapsed() < AGENT_HANDSHAKE {
+            assert_eq!(held.len(), MAX_HANDSHAKES_PER_ADDRESS);
+        }
         let other = agent("other").await;
         let connected = other.connect(gateway.id(), [], Some(&url)).await;
         connected.expect("there is a place left for the other agent");
