@@ -53,6 +53,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_util::sync::CancellationToken;
 
 const SITE: &str = "app.example.com";
 /// More than every buffer between the origin and a visitor can hold.
@@ -1983,10 +1984,25 @@ async fn strange_requests_do_not_confuse_the_origin() {
 /// A UDP line that takes `delay` in each direction and loses every packet number `loses` on the way to `to`.
 /// The agent soon finds the gateway's own address too, and then uses that one.
 async fn bad_line(to: SocketAddr, delay: Duration, loses: usize) -> SocketAddr {
+    bad_line_until(CancellationToken::new(), to, delay, loses).await
+}
+
+/// After `cut` nothing gets through any more, in no direction.
+async fn bad_line_until(
+    cut: CancellationToken,
+    to: SocketAddr,
+    delay: Duration,
+    loses: usize,
+) -> SocketAddr {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = front.local_addr().unwrap();
     /// Passes on to `peer` what `from` receives, in order.
-    fn pass(from: Arc<UdpSocket>, to: Arc<UdpSocket>, peer: SocketAddr, delay: Duration) {
+    fn pass(
+        from: Arc<UdpSocket>,
+        to: Arc<UdpSocket>,
+        peer: SocketAddr,
+        delay: Duration,
+    ) -> JoinHandle<()> {
         let (sender, mut waiting) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut buffer = vec![0; 65_536];
@@ -1999,7 +2015,7 @@ async fn bad_line(to: SocketAddr, delay: Duration, loses: usize) -> SocketAddr {
                 tokio::time::sleep_until(arrived + delay).await;
                 let _ = to.send_to(&packet, peer).await;
             }
-        });
+        })
     }
     let line = front.clone();
     tokio::spawn(async move {
@@ -2007,12 +2023,17 @@ async fn bad_line(to: SocketAddr, delay: Duration, loses: usize) -> SocketAddr {
         let (mut buffer, mut count) = (vec![0; 65_536], 0_usize);
         while let Ok((length, peer)) = line.recv_from(&mut buffer).await {
             count += 1;
-            if count.is_multiple_of(loses) {
+            if count.is_multiple_of(loses) || cut.is_cancelled() {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(free) = backs.entry(peer) {
                 let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-                pass(back.clone(), line.clone(), peer, delay);
+                let back_again = pass(back.clone(), line.clone(), peer, delay);
+                let cut = cut.clone();
+                tokio::spawn(async move {
+                    cut.cancelled().await;
+                    back_again.abort();
+                });
                 free.insert(back);
             }
             let (back, packet) = (backs[&peer].clone(), buffer[..length].to_vec());
@@ -2472,6 +2493,26 @@ async fn an_agent_that_leaves_does_not_mind_a_refusal() {
         agent.ended().await;
         gateway.allow(&lab.gateway_config().agents).await.unwrap();
     }
+    gateway.shutdown().await;
+}
+
+/// Without a limit it waits for nine times as long as its first packet and the answer were under way, here 13 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_ends_soon_after_a_slow_line_was_cut() {
+    const DELAY: Duration = Duration::from_millis(750);
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    let mut config = lab.agent_config(&gateway);
+    let cut = CancellationToken::new();
+    let line = bad_line_until(cut.clone(), gateway.quic_addresses()[0], DELAY, usize::MAX).await;
+    config.gateway.addresses = vec![line.to_string()];
+    let agent = lab.run_agent(config);
+    // It has heard from the gateway twice then, so it knows how slow the line is. But it has no other way yet.
+    tokio::time::sleep(DELAY * 5).await;
+    cut.cancel();
+    agent.stop.at_once();
+    let took = agent.ended().await;
+    assert!(took < Duration::from_secs(8), "{took:?}");
     gateway.shutdown().await;
 }
 

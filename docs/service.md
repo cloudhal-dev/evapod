@@ -163,6 +163,8 @@ takes a second or two when nobody is connected, about five when a browser keeps 
 is left then is cut, and the log says how many requests that were. The service files give it 45 seconds. `evapod run` in a terminal does the
 same after Ctrl-C, and a second Ctrl-C ends it at once. `evapod share` always ends at once.
 
+In any case the agent then waits until the gateway has confirmed the end. That takes a moment, and 5 seconds at most when the line is slow.
+
 All this is about the `evapod` connector. With `cloudflare`, `cloudflared` finishes the requests in its own way, for up to 30 seconds. A second
 Ctrl-C changes nothing there, and `evapod status` does not show that it stops.
 

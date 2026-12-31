@@ -12,6 +12,7 @@ mod stream;
 use std::{
     collections::BTreeSet,
     fmt,
+    mem::ManuallyDrop,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     str::FromStr,
@@ -62,6 +63,9 @@ const MAX_AGENT_STREAMS: u32 = 1;
 /// How long a gateway may take to answer.
 const DIAL: Duration = Duration::from_secs(10);
 const LOOKUP: Duration = Duration::from_secs(5);
+/// How long the other sides may take to hear that an endpoint closes. A connection that is just being made needs 3
+/// seconds. QUIC would wait longer when the first packets were slow, and up to a minute.
+const CLOSE: Duration = Duration::from_secs(5);
 const BLOCKED_UDP: &str = "https://github.com/cloudhal-dev/evapod#networks-that-block-udp";
 
 /// For a log filter. The relay's client calls it an error when a connection that has done its work is closed.
@@ -313,10 +317,22 @@ impl Endpoint {
         }
     }
 
-    /// Closes every connection and waits until the other sides know. The UDP port is free a moment
-    /// after that.
+    /// Closes every connection and waits until the other sides know, but not for long. The UDP port is free a moment
+    /// after that. Only when it did not wait to the end, the port can stay in use for up to a minute.
     pub async fn close(&self) {
-        self.0.close().await;
+        // When the process ends before the endpoint has closed, this one is not dropped. Dropping it would log an
+        // error that says that nobody closed it.
+        let endpoint = ManuallyDrop::new(self.0.clone());
+        // It tells the other sides first. After that it only waits for their answers, and tells them again.
+        let closes = tokio::spawn(async move {
+            endpoint.close().await;
+            drop(ManuallyDrop::into_inner(endpoint));
+        });
+        if timeout(CLOSE, closes).await.is_err() {
+            warn!(
+                "the other side has not confirmed the end of a connection; not waiting any longer"
+            );
+        }
     }
 }
 
