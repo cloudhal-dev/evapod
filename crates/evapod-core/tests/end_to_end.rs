@@ -2496,7 +2496,7 @@ async fn an_agent_that_leaves_does_not_mind_a_refusal() {
     gateway.shutdown().await;
 }
 
-/// Without a limit it waits for nine times as long as the first packet and its answer were under way, and up to a minute.
+/// Without a limit it waits for nine times as long as its first packet and the answer were under way, here 13 seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_ends_soon_after_a_slow_line_was_cut() {
     const DELAY: Duration = Duration::from_millis(750);
@@ -2508,7 +2508,7 @@ async fn an_agent_ends_soon_after_a_slow_line_was_cut() {
     config.gateway.addresses = vec![line.to_string()];
     let agent = lab.run_agent(config);
     // It has heard from the gateway twice then, so it knows how slow the line is. But it has no other way yet.
-    tokio::time::sleep(DELAY * 4 + Duration::from_millis(400)).await;
+    tokio::time::sleep(DELAY * 5).await;
     cut.cancel();
     agent.stop.at_once();
     let took = agent.ended().await;

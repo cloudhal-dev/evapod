@@ -33,8 +33,8 @@ use tracing_subscriber::EnvFilter;
 
 /// Often enough for somebody who gives a right back, and seldom enough for the log and the gateway.
 const LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
-/// How long the end of the program waits for a slow disk. An agent can need 30 seconds before that, and the system kills
-/// a service after 45.
+/// How long the end of the program waits for a slow disk. An agent can need 37 seconds before that: 30 for requests, 5
+/// for its goodbye, and 2 for what still runs. The system kills a service after 45.
 const WRITES: Duration = Duration::from_secs(5);
 
 /// A tunnel with your own gateway (an early version, for trying).
