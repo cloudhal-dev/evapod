@@ -105,7 +105,17 @@ pub async fn run(
     };
     // Sends the close, so the gateway stops choosing this agent at once.
     endpoint.close().await;
-    result
+    match result {
+        // It can hear of a refusal in the same moment, before its connections know that it leaves.
+        Err(error) if stop.is_asked() => {
+            warn!(
+                error = format!("{error:#}"),
+                "the agent was told to stop, and ends"
+            );
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 struct Agent {
@@ -604,6 +614,10 @@ impl Agent {
                     }
                 },
             };
+            // An error here would also cut what the other connections still finish.
+            if run.leaving.has_begun() {
+                break;
+            }
             // From here on it hears of another connection that comes up.
             let is_back = self.is_back.notified();
             let longest = self.note(is_refused, &problem)?;

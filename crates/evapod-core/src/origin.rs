@@ -236,7 +236,7 @@ async fn watch(known: Weak<Origin>, site: String) {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
 
@@ -247,13 +247,34 @@ mod tests {
         (listener, origin.into())
     }
 
+    /// A clock that is stopped for a whole test jumps while the system is still busy with a connection, and the
+    /// connection is given up. This one goes on, and only jumps here.
+    async fn jump(by: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    }
+
+    /// Ten times as fast as the clock, which leaves half a second for a connection.
+    async fn wait_for<T>(what: impl Future<Output = T>) -> T {
+        let start = std::time::Instant::now();
+        let mut what = std::pin::pin!(what);
+        loop {
+            match timeout(Duration::from_millis(100), &mut what).await {
+                Ok(done) => return done,
+                Err(_) => jump(Duration::from_millis(900)).await,
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "it never comes");
+        }
+    }
+
     async fn until(what: impl Fn() -> bool) {
-        let wait = async {
+        wait_for(async {
             while !what() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        };
-        timeout(10 * LOOK_AGAIN, wait).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -267,26 +288,25 @@ mod tests {
         });
         let error = origin.takes_connections().await.unwrap_err();
         assert!(error.to_string().contains("at once"), "{error:#}");
-        let (listener, origin) = listening().await;
-        drop(listener);
+        let origin = Origin::parse("http://127.0.0.1:1").unwrap();
         let error = origin.takes_connections().await.unwrap_err();
         assert!(format!("{error:#}").contains("cannot connect"), "{error:#}");
     }
 
     #[tokio::test]
     async fn it_is_down_until_it_takes_connections_again() {
-        let (listener, origin) = listening().await;
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        // Nobody else gets this port, and it takes no connections yet.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let origin = Arc::new(Origin::parse(&format!("http://{address}")).unwrap());
         drop(origin.asked("app.example.com"));
         until(|| origin.down().is_some()).await;
         assert_eq!(origin.down().unwrap().origin, address.to_string());
 
-        // From here on the clock jumps whenever nothing else is left to do.
-        tokio::time::pause();
-        tokio::time::sleep(3 * LOOK_AGAIN).await;
+        let _ = timeout(3 * LOOK_AGAIN, wait_for(std::future::pending::<()>())).await;
         assert!(origin.down().is_some());
-        let _listener = TcpListener::bind(address).await.unwrap();
+        let _listener = socket.listen(16).unwrap();
         until(|| origin.down().is_none()).await;
         until(|| !origin.seen(|seen| seen.is_watched)).await;
     }
@@ -294,14 +314,10 @@ mod tests {
     #[tokio::test]
     async fn a_failure_after_a_look_is_not_forgotten() {
         let (listener, origin) = listening().await;
-        tokio::time::pause();
         drop(origin.asked("app.example.com"));
         let _first = listener.accept().await.unwrap();
         drop(origin.asked("app.example.com"));
-        let _second = timeout(3 * LOOK_AGAIN, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
+        let _second = wait_for(listener.accept()).await.unwrap();
         until(|| !origin.seen(|seen| seen.is_watched)).await;
     }
 
@@ -327,10 +343,10 @@ mod tests {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         });
-        tokio::time::pause();
         for _ in 0..600 {
             drop(origin.asked("app.example.com"));
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            jump(Duration::from_millis(98)).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let looks = looks.load(std::sync::atomic::Ordering::Relaxed);
         assert!((3..=7).contains(&looks), "{looks} looks in a minute");

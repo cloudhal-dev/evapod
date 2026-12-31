@@ -16,6 +16,7 @@ What somebody who uses evapod notices, newest first. How versions are numbered i
   connections of others until the disk was done.
 - `evapod join` and `evapod share` keep the new folder when the gateway's answer did not come, and say how to go on. Before, they removed the
   key, although the gateway may have let the agent in already.
+- An agent that is told to stop while the gateway takes its key's rights away ends without an error.
 - A log that goes to a file has no codes for colours. `EVAPOD_LOG` is as before, and `NO_COLOR` turns them off in a terminal.
 
 ## 0.0.1 (2026-12-30)

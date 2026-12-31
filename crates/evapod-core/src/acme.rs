@@ -937,10 +937,7 @@ mod tests {
         assert_eq!(elsewhere.meet_ourselves().await, problem);
 
         // Nobody at all.
-        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = nobody.local_addr().unwrap();
-        drop(nobody);
-        let elsewhere = self::keeper(folder.path(), Some(address));
+        let elsewhere = self::keeper(folder.path(), Some(([127, 0, 0, 1], 1).into()));
         let met = elsewhere.meet_ourselves().await;
         assert!(matches!(met, Err(NotReached::Nobody(_))), "{met:?}");
     }
