@@ -47,7 +47,7 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::watch,
     task::JoinHandle,
     time::timeout,
@@ -126,7 +126,9 @@ type OriginBody = BoxBody<Bytes, Infallible>;
 
 /// Answers with the request's headers, one per line, or what the path asks for.
 async fn origin() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = small_socket().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1024).unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -210,33 +212,10 @@ fn show_the_log_of_a_failure() {
         .try_init();
 }
 
-/// A connection ends after ten seconds without a word. A machine that stands still for so long ends all of them, and
-/// then a test fails although evapod did what it should. So whoever reads the failure has to know.
-fn say_when_the_machine_stood_still() {
-    const LONG: Duration = Duration::from_secs(1);
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        std::thread::spawn(|| {
-            loop {
-                let start = std::time::Instant::now();
-                std::thread::sleep(Duration::from_millis(100));
-                let away = start.elapsed();
-                if away > LONG {
-                    // `eprintln` would hide it behind the test that began first.
-                    let now = time::OffsetDateTime::now_utc();
-                    let text = format!("the tests stood still for {away:.1?} until {now}\n");
-                    let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
-                }
-            }
-        });
-    });
-}
-
 impl Lab {
     async fn new() -> Self {
         no_panic_goes_unseen();
         show_the_log_of_a_failure();
-        say_when_the_machine_stood_still();
         let dir = tempfile::tempdir().unwrap();
         write_certificates(dir.path(), &[SITE, "localhost"]);
         Self {
@@ -340,7 +319,8 @@ impl Lab {
         server_name: &str,
         protocol: &str,
     ) -> anyhow::Result<TlsStream<TcpStream>> {
-        let tcp = TcpStream::connect(gateway).await?;
+        let socket = small_socket()?;
+        let tcp = socket.connect(gateway).await?;
         self.handshake_over(tcp, server_name, protocol).await
     }
 
@@ -1483,6 +1463,16 @@ async fn visitors_left(lab: &Lab, wanted: usize) {
     left.unwrap_or_else(|_| panic!("there are never {wanted} visitors"));
 }
 
+/// What nobody reads waits in memory that all of the system's connections share. On GitHub's Macs all of them stood still
+/// for seconds, also those of another program, just when it was nearly full and the system got more. Every test at that
+/// time fails then. So visitors and web servers here leave less of it than usual.
+fn small_socket() -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(64 << 10)?;
+    socket.set_send_buffer_size(64 << 10)?;
+    Ok(socket)
+}
+
 /// For visitors that did not read when they were cut off. When both sides are on one Mac, about one in five never
 /// hears of it, also with plain sockets and without evapod. On Linux everybody does. Whoever says something
 /// afterwards hears it.
@@ -2091,6 +2081,18 @@ async fn runs(lab: &Lab) -> (usize, usize) {
     }
 }
 
+/// One of them is enough for [`Status::Connected`]. An agent that is stopped while it still makes others takes up to 3
+/// seconds longer to end.
+async fn until_all_are_connected(gateway: &Gateway, config: &EvapodConfig) {
+    let all = usize::from(config.connections.get());
+    let connected = async {
+        while gateway.connections(SITE) != all {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, connected).await.unwrap();
+}
+
 async fn until_an_agent_leaves(lab: &Lab) {
     let leaves = async {
         while runs(lab).await.1 == 0 {
@@ -2164,6 +2166,8 @@ async fn an_agent_that_leaves_finishes_everything_while_another_takes_the_new_vi
             tokio::time::sleep(Duration::from_millis(200)).await;
             upload.write_all(&vec![0; UPLOAD / 16]).await.unwrap();
         }
+        // Without it the last bytes can stay in the visitor's TLS, when the socket was full.
+        upload.flush().await.unwrap();
         let mut answer = String::new();
         upload.read_to_string(&mut answer).await.unwrap();
         assert!(answer.contains(&format!("received {UPLOAD}")), "{answer}");
@@ -2369,8 +2373,9 @@ async fn an_agent_that_leaves_ends_at_once_when_it_is_asked_again_or_loses_its_r
     for asked_again in [true, false] {
         let lab = Lab::new().await;
         let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
-        let mut agent = lab.run_agent(lab.agent_config(&gateway));
-        agent.until(Status::Connected).await;
+        let config = lab.agent_config(&gateway);
+        let agent = lab.run_agent(config.clone());
+        until_all_are_connected(&gateway, &config).await;
         let request = "GET /public/large HTTP/1.1\r\n";
         let _stuck = begin(&lab, gateway.visitor_address(), request).await;
         agent.stop.gently();
@@ -2451,13 +2456,34 @@ async fn an_agent_that_leaves_orders_no_certificate() {
     gateway.shutdown().await;
 }
 
+/// Some of its connections are still being made then, and hear that the key is not allowed. That is no error of an agent
+/// that was told to stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_leaves_does_not_mind_a_refusal() {
+    let lab = Lab::new().await;
+    let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
+    for _ in 0..8 {
+        let mut config = lab.agent_config(&gateway);
+        config.connections = wire::MAX_CONNECTIONS.try_into().unwrap();
+        let mut agent = lab.run_agent(config);
+        agent.until(Status::Connected).await;
+        agent.stop.gently();
+        gateway.allow(&[]).await.unwrap();
+        agent.ended().await;
+        gateway.allow(&lab.gateway_config().agents).await.unwrap();
+    }
+    gateway.shutdown().await;
+}
+
 /// The names of its key change, so it would register again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_leaves_does_not_come_back() {
     let lab = Lab::new().await;
     let gateway = Gateway::start(lab.gateway_config()).await.unwrap();
-    let mut agent = lab.run_agent(lab.agent_config(&gateway));
-    agent.until(Status::Connected).await;
+    let config = lab.agent_config(&gateway);
+    let agent = lab.run_agent(config.clone());
+    // One that has asked to register before the agent leaves is still finished.
+    until_all_are_connected(&gateway, &config).await;
     let request = "GET /public/large HTTP/1.1\r\n";
     let _stuck = begin(&lab, gateway.visitor_address(), request).await;
     agent.stop.gently();
@@ -2941,12 +2967,12 @@ async fn renewed_certificate_files_are_shown_and_nobody_is_cut() {
 async fn a_file_that_does_not_answer_stops_nobody() {
     let (lab, gateway) = lab_with_three_names().await;
     let address = gateway.visitor_address();
-    let mut agent = lab.run_agent(with_sites(&lab, &gateway, &[SITE]));
-    agent.until(Status::Connected).await;
+    let mut config = with_sites(&lab, &gateway, &[SITE]);
+    let agent = lab.run_agent(config.clone());
+    until_all_are_connected(&gateway, &config).await;
     let blocks = lab.path("blocks");
     let made = std::process::Command::new("mkfifo").arg(&blocks).status();
     assert!(made.unwrap().success());
-    let mut config = with_sites(&lab, &gateway, &[SITE]);
     let CertificateConfig::Files(files) = &mut config.sites[0].certificate else {
         panic!("it has files");
     };
