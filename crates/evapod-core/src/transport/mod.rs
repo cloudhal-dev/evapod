@@ -62,10 +62,14 @@ const MAX_AGENT_STREAMS: u32 = 1;
 /// How long a gateway may take to answer.
 const DIAL: Duration = Duration::from_secs(10);
 const LOOKUP: Duration = Duration::from_secs(5);
+/// How long the other sides may take to hear that an endpoint closes. A connection that is just being made needs 3
+/// seconds. QUIC would wait longer when the first packets were slow, and up to a minute.
+const CLOSE: Duration = Duration::from_secs(5);
 const BLOCKED_UDP: &str = "https://github.com/cloudhal-dev/evapod#networks-that-block-udp";
 
-/// For a log filter. The relay's client calls it an error when a connection that has done its work is closed.
-pub const HARMLESS_ERRORS: &str = "iroh::socket::transports::relay=off";
+/// For a log filter. The relay's client calls it an error when a connection that has done its work is closed, and the
+/// endpoint when [`Endpoint::close`] did not wait any longer.
+pub const HARMLESS_ERRORS: &str = "iroh::socket=off";
 
 /// For a log: when connections begin and end, and each change of their way.
 pub const CONNECTION_EVENTS: &str = "iroh::_events=debug";
@@ -313,10 +317,15 @@ impl Endpoint {
         }
     }
 
-    /// Closes every connection and waits until the other sides know. The UDP port is free a moment
+    /// Closes every connection and waits until the other sides know, but not for long. The UDP port is free a moment
     /// after that.
     pub async fn close(&self) {
-        self.0.close().await;
+        // It tells them first. After that it only waits for their answers, and tells them again.
+        if timeout(CLOSE, self.0.close()).await.is_err() {
+            warn!(
+                "the other side has not confirmed the end of a connection; not waiting any longer"
+            );
+        }
     }
 }
 
